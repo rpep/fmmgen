@@ -40,6 +40,30 @@ jobs:
           path: junit/results.xml
           reporter: java-junit
 
+  vulkan:
+    # On a CPU, by Mesa's software renderer: right or wrong results, but nothing about the drivers of real GPUs.
+    runs-on: ubuntu-24.04
+    name: Vulkan on a software renderer
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: '3.12'
+      - name: Install package and dependencies
+        run: uv sync --all-groups
+      - name: Install Vulkan
+        run: sudo apt-get update && sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers glslc
+      - name: Tests
+        env:
+          # Fail, rather than skip, if there is no Vulkan device.
+          FMMGEN_REQUIRE_VULKAN: "1"
+        run: |
+          uv run python -c "import fmmgen; print(fmmgen.available_targets()['vulkan'])"
+          uv run pytest tests/test_vulkan.py tests/test_kifmm.py tests/test_targets.py tests/test_units.py tests/test_runtime.py -rs --durations=10
+
   package:
     # The wheel as users get it: installed away from the source tree, then used to compile and run an FMM.
     strategy:
