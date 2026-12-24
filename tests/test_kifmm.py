@@ -74,7 +74,7 @@ def test_manifest_and_stale_shaders(tmp_path):
     assert man.tiers == ["pass"] and man.functions == []
     assert man.layouts[4] == {"multipole": 112, "local": 112, "source": 2, "output": 8}
     assert {f.name for f in tmp_path.iterdir()} == set(man.files) | {"ops.json"}
-    assert f"ops_KI_{SHADERS[0]}_5.comp" in man.files
+    assert f"ops_KI_{SHADERS['to_surface']}_5.comp" in man.files
     # sin and cos of Vulkan are too inaccurate, and pow() of a negative base is undefined.
     kernel = (tmp_path / "ops_KI_P2P.comp").read_text().split("VALUE kernelValue")[1]
     assert not any(f in kernel for f in ("sin(", "cos(", "pow("))

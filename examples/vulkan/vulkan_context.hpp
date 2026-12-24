@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -51,6 +52,16 @@ struct Pipeline {
 inline bool has_extension(const std::vector<VkExtensionProperties> &list, const char *name) {
   for (const auto &e : list) if (std::strcmp(e.extensionName, name) == 0) return true;
   return false;
+}
+
+//! What brings a kernel with extreme values, such as one in SI units, within the range of a float. H: of the
+//! tree's root; size: of the kernel at a distance.
+inline double kernel_factor(double H, double (*size)(double)) {
+  // At a typical distance between neighbours, at a short one, and at one where any decay is over.
+  const double typical = H * size(std::ldexp(H, -5)), close = H * size(std::ldexp(H, -10));
+  for (double v : {typical, H * size(std::ldexp(H, -20))}) if (v > 1e-12 && v < 1e12) return 1.0;
+  const double v = typical > 1e-36 * close ? typical : close;   // a kernel that decays quickly has only close pairs
+  return v > 0.0 && std::isfinite(v) && std::isfinite(1.0 / v) ? 1.0 / v : 1.0;
 }
 
 //! Instance, device and queue. Everything a solver allocates comes from here.

@@ -346,9 +346,9 @@ class InterpolationBackend(Backend):
 
     For any real three-dimensional kernel that is smooth away from r = 0, with charges or higher multipoles as
     sources. The order is the number of grid points along the edge of a cell, so it is not comparable with
-    that of the other backends. CPU only, in double precision.
+    that of the other backends. `targets` has "vulkan" for compute shaders for the GPU, up to order 8.
 
-    It has no operators to call one at a time. examples/kifmm/interpolation.cpp is its driver.
+    It has no operators to call one at a time. examples/kifmm holds the drivers.
     """
 
     name = "interpolation"
@@ -381,13 +381,16 @@ class InterpolationBackend(Backend):
             raise ValueError("the interpolation backend has no compressed or planar variants")
         if prefix or language not in ("c", "c++"):
             raise NotImplementedError("the interpolation backend has no prefixes, and no Fortran output")
-        if targets not in ("cpu", ["cpu"], ("cpu",)):
-            raise ValueError("the interpolation backend runs on the CPU only")
+        targets = [targets] if isinstance(targets, str) else list(targets)
+        if not targets or set(targets) - {"cpu", "vulkan"}:
+            raise ValueError("the interpolation backend runs on 'cpu' and 'vulkan'")
         orders = sorted(orders) if orders is not None else [order]
-        files = write_interpolation(problem.kernel, name, orders, problem.source_order, src_dir or include_dir or ".")
+        files = write_interpolation(problem.kernel, name, orders, problem.source_order, src_dir or include_dir or ".",
+                                    targets)
         return Manifest(self.name, problem.kernel.name, language, orders, problem.source_order, 1, list(self.tiers),
-                        files, [], {p: self.layout(problem, p).__dict__ for p in orders}, list(self.dependencies),
-                        options={"targets": ["cpu"]})
+                        files, [], {p: self.layout(problem, p).__dict__ for p in orders},
+                        [*self.dependencies, *(["vulkan"] if "vulkan" in targets else [])],
+                        options={"targets": targets})
 
 
 _REGISTRY = {}

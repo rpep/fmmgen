@@ -101,7 +101,7 @@ struct VulkanFMM<D>::Impl {
     if (!(H > 0)) H = 1.0;
     for (size_t k = 0; k <= tree.order + FMMGEN_SOURCEORDER + 2; k++) H_pow.push_back(std::pow(H, (double)k));
     h.resize(nc);
-    if (near->size) factor = kernel_factor(near->size);
+    if (near->size) factor = kernel_factor(H, near->size);
 
     Buffer cell = buffer(16 * nc), body = buffer(16 * np), range = buffer(8 * nc), leaf = buffer(4 * nt);
     Buffer low = accurate ? buffer(16 * np) : Buffer();
@@ -196,15 +196,6 @@ struct VulkanFMM<D>::Impl {
     const uint32_t *leaf_of = leaf.as<uint32_t>();
     vk->record(p2p, split(nt, P2P_PER_SUBMIT, most, [&](size_t m) { return targets[leaf_of[m]]; }, tree.separate),
                timers, "P2P");
-  }
-
-  //! What brings a kernel with extreme values, such as one in SI units, within the range of a float.
-  double kernel_factor(double (*size)(double)) const {
-    // At a typical distance between neighbours, at a short one, and at one where any decay is over.
-    const double typical = H * size(std::ldexp(H, -5)), close = H * size(std::ldexp(H, -10));
-    for (double v : {typical, H * size(std::ldexp(H, -20))}) if (v > 1e-12 && v < 1e12) return 1.0;
-    const double v = typical > 1e-36 * close ? typical : close;   // a kernel that decays quickly has only close pairs
-    return v > 0.0 && std::isfinite(v) && std::isfinite(1.0 / v) ? 1.0 / v : 1.0;
   }
 
   void solve(double *out) {

@@ -144,7 +144,7 @@ for 100,000 dipoles at order 6 takes, in ms on an M2 Pro:
 | `"cartesian"` (default) | any | charges, dipoles, ... | CPU, GPU |
 | `"spherical"` | Laplace | charges | CPU |
 | `"kernel-independent"` | Laplace, Yukawa, Helmholtz | charges, dipoles, ... | CPU, GPU |
-| `"interpolation"` | any real one | charges, dipoles, ... | CPU |
+| `"interpolation"` | any real one | charges, dipoles, ... | CPU, GPU |
 
 Times for one solve and relative errors of the field, for 100000 random charges in a cube on an M2 Pro (8+4 CPU
 cores, 19 GPU cores), with the best of the `ncrit` values tried:
@@ -161,6 +161,8 @@ cores, 19 GPU cores), with the best of the `ncrit` values tried:
 | interpolation, CPU | 6 | 46 ms, 1e-5 | 77 ms, 1e-5 |
 | interpolation, CPU | 8 | 88 ms, 4e-7 | 125 ms, 6e-7 |
 | interpolation, CPU | 12 | 121 ms, 2e-9 | 335 ms, 2e-9 |
+| interpolation, GPU | 6 | 6 ms, 1e-5 | 6 ms, 1e-5 |
+| interpolation, GPU | 8 | 9 ms, 5e-6 | 10 ms, 6e-6 |
 
 For 100000 random dipoles or quadrupoles (`source_order=1` or `2`), with the larger error of the potential and the field:
 

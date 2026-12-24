@@ -3,7 +3,12 @@
 #include "lattice.hpp"
 #if defined FMMGEN_INTERPOLATION
 #include "kifmm/interpolation.hpp"
+#if defined FMMGEN_VULKAN
+#include "kifmm/vulkan_interpolation.hpp"
+typedef VulkanInterpolationFMM FMM;
+#else
 typedef InterpolationFMM FMM;
+#endif
 typedef InterpolationFMM Exact;
 #elif defined FMMGEN_VULKAN
 #include "kifmm/kifmm.hpp"

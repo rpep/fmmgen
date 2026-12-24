@@ -47,8 +47,10 @@ _HEADERS = ("tree.hpp", "calculate.hpp", "utils.hpp", "variant.hpp")
 _VULKAN = ("vulkan/vulkan_fmm.cpp", "vulkan/vulkan_fmm.hpp", "vulkan/vulkan_context.hpp")
 _KIFMM = ("kifmm/kifmm.cpp", "kifmm/kifmm_tree.cpp", "kifmm/kifmm_operators.cpp")
 _KIFMM_HEADERS = ("kifmm/kifmm.hpp", "kifmm/kifmm_tree.hpp", "kifmm/kifmm_operators.hpp", "kifmm/vulkan_kifmm.hpp",
-                  "kifmm/fft_factors.hpp", "kifmm/fft_m2l.hpp", "kifmm/interpolation.hpp")
+                  "kifmm/fft_factors.hpp", "kifmm/fft_m2l.hpp", "kifmm/interpolation.hpp",
+                  "kifmm/vulkan_solver.hpp", "kifmm/vulkan_interpolation.hpp")
 _KIFMM_VULKAN = "kifmm/vulkan_kifmm.cpp"
+_INTERPOLATION_VULKAN = "kifmm/vulkan_interpolation.cpp"
 _INTERPOLATION = ("kifmm/interpolation.cpp", "kifmm/kifmm_tree.cpp")
 # Let the compiler vectorise loops over particles; unlike -ffast-math these change no results.
 _VECTOR = ("-O3", "-fopenmp-simd", "-fno-math-errno", "-fno-trapping-math")
@@ -249,7 +251,7 @@ def _cache_key(kernel, options, cc, extra):
     for f in sorted(_PACKAGE.glob("*.py")):
         h.update(f.read_bytes())
     for name in dict.fromkeys((*_SOURCES, *_HEADERS, *_VULKAN, *_KIFMM, *_KIFMM_HEADERS, _KIFMM_VULKAN,
-                               *_INTERPOLATION, "capi.cpp", "kifmm_capi.cpp", "guarded.hpp",
+                               *_INTERPOLATION, _INTERPOLATION_VULKAN, "capi.cpp", "kifmm_capi.cpp", "guarded.hpp",
                                "lattice.hpp", "serial/omp.h")):
         h.update(_cpp(name).read_bytes())
     described = None
@@ -272,7 +274,7 @@ def _compile(d, kernel, options, cc, vulkan):
     own_tree = kifmm or options["backend"] == "interpolation"
     kw = dict(compress=options["compress"]) if options["compress"] else {}
     if vulkan:
-        kw["targets"] = ("vulkan",) if kifmm else ("cpu", "vulkan")
+        kw["targets"] = ("vulkan",) if own_tree else ("cpu", "vulkan")
     if not own_tree:
         kw.update(potential=options["potential"], field=options["field"])
     with open(os.devnull, "w") as quiet, redirect_stdout(quiet):
@@ -293,7 +295,7 @@ def _compile(d, kernel, options, cc, vulkan):
     elif own_tree:
         flags.append("-DFMMGEN_INTERPOLATION")
     if vulkan:
-        sources.append(_cpp(_KIFMM_VULKAN if kifmm else "vulkan/vulkan_fmm.cpp"))
+        sources.append(_cpp(_KIFMM_VULKAN if kifmm else _INTERPOLATION_VULKAN if own_tree else "vulkan/vulkan_fmm.cpp"))
 
     def run(command):
         r = subprocess.run([str(c) for c in command], cwd=d, capture_output=True, text=True)
@@ -386,8 +388,8 @@ class FMM:
         "kernel-independent": densities on a surface, for Laplace, `fmmgen.kernel.yukawa` and
         `fmmgen.kernel.helmholtz`, with any source order. Its order means something else: it runs from 2 to 16,
         or to 10 with target="vulkan", and 6 gives about 1e-6. With `helmholtz`, which is complex, so are the results.
-        "interpolation": values on a grid, for any real kernel and source order on the CPU. Its order, from 2 to 12,
-        is the number of grid points along an edge: 8 gives about 1e-6 and 12 about 1e-8.
+        "interpolation": values on a grid, for any real kernel and source order. Its order, from 2 to 12, or to 8 with
+        target="vulkan", is the number of grid points along an edge: 8 gives about 1e-6 and 12 about 1e-8.
 
     The first use of a combination generates and compiles the operators, which takes from seconds to
     minutes, growing quickly with the order; after that they are loaded from `cache_directory()`.
@@ -418,8 +420,8 @@ class FMM:
         if kifmm:
             if dim != 3 or accurate:
                 raise ValueError("backend='kernel-independent' needs dim=3, and has no accurate option")
-        if backend == "interpolation" and (dim != 3 or target != "cpu"):
-            raise ValueError("backend='interpolation' needs dim=3 and target='cpu'")
+        if backend == "interpolation" and (dim != 3 or accurate):
+            raise ValueError("backend='interpolation' needs dim=3, and has no accurate option")
         if backend == "spherical" and (kernel is not None or source_order or target != "cpu"):
             raise ValueError("backend='spherical' needs the Laplace kernel, source_order=0 and target='cpu'")
         if target == "vulkan":
@@ -459,7 +461,7 @@ class FMM:
 
         theta: opening angle, 0.4 by default; smaller is more accurate and slower. The kernel-independent
         and interpolation backends have none. ncrit: most particles in a leaf, by default 64. Those backends
-        use 256, or 128 on the CPU up to order 8.
+        use 128 or 256, depending on the order and the target.
         """
         if self.backend in _OWN_TREE and theta is not None:
             raise ValueError(f"the {self.backend} backend has no opening angle: change the order instead")
@@ -469,7 +471,9 @@ class FMM:
     def _default_ncrit(self):
         if self.backend not in _OWN_TREE:
             return 64
-        return 128 if self.target == "cpu" and self.order <= 8 else 256
+        if self.target == "vulkan":
+            return 128 if self.backend == "interpolation" and self.order <= 6 else 256
+        return 128 if self.order <= 8 else 256
 
     def __call__(self, positions, sources, **options):
         """Build a tree and solve once. See `build` and `Tree`."""
