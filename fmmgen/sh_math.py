@@ -48,7 +48,7 @@ Two M2L variants:
     (J. Phys. Chem. 100, 6342 (1996), with the 1998 erratum), which needs only
     the 3x3 rotation matrix and has no pole singularity. Rotation-based
     translation: Cheng, Greengard, Rokhlin, J. Comput. Phys. 155, 468 (1999);
-    White and Head-Gordon, J. Chem. Phys. 101, 6593 (1994).
+    White and Head-Gordon, J. Chem. Phys. 105, 5061 (1996).
 
 Truncation: trunc="box" keeps all (j, n) <= p in M2L (classic); trunc="total"
 keeps j + n <= p (same asymptotic error order, about a third of the work).

@@ -138,7 +138,7 @@ fmm = fmmgen.FMM(order=8, kernel=power_law(2.5), backend="interpolation")
 phi, field = fmm(x, q)
 ```
 
-This is a black-box FMM (Fong and Darve [6]): it replaces the kernel by its interpolant on a grid in each cell, and needs
+This is a black-box FMM ([Fong and Darve, 2009](https://github.com/rpep/fmmgen/blob/master/REFERENCES.md)): it replaces the kernel by its interpolant on a grid in each cell, and needs
 only the kernel's values. So it takes any kernel, compiles in seconds at every order, and is often the fastest backend
 on a CPU. `order` is the number of grid points along the edge of a cell, from 2 to 12. The points are evenly spaced, for
 M2L to be done by FFT, and that has a limit: beyond 12 rounding errors grow again. The best errors are
@@ -160,8 +160,8 @@ waves = fmmgen.FMM(order=6, kernel=helmholtz(5.0), backend="kernel-independent")
 phi, field = waves(x, q + 0j)      # exp(i k r) / r: complex charges and results
 ```
 
-This is a different method, which represents each cell by densities on a surface around it (Ying, Biros and Zorin
-[5]) and does M2L by FFT. `order` is the number of points along an edge of that surface. On the CPU it runs from 2 to
+This is a different method, which represents each cell by densities on a surface around it ([Ying, Biros and Zorin,
+2004](https://github.com/rpep/fmmgen/blob/master/REFERENCES.md)) and does M2L by FFT. `order` is the number of points along an edge of that surface. On the CPU it runs from 2 to
 16, in double precision, and each step gains about a digit: 6 gives about 1e-6 and 16 about 1e-13. On a GPU every
 stage runs there, in single precision, and it stops at 10; errors level off at about 1e-6, which order 6 reaches.
 
@@ -267,7 +267,7 @@ harmonic_derivs = True
 # Nterms(p) = C(p+3,3) of the uncompressed form. This substantially reduces
 # the cost of M2L, the dominant operator at high expansion order, at the
 # cost of extra work in S2M/M2M/L2P. Currently supports source_order 0 or 1
-# only. See fmmgen.harmonic for the underlying identity, and [4] below.
+# only. See fmmgen.harmonic for the underlying identity, and REFERENCES.md.
 compress = False
 
 # Where the operators should run. "cuda" writes CUDA '__device__' functions instead of plain
@@ -519,19 +519,8 @@ the box size up to about 4).
 
 ## References
 
-The code was developed with particular reference to the following academic papers.
-
-[1] Visscher, P. B., & Apalkov, D. M. (2010). Simple recursive implementation of fast multipole method. Journal of Magnetism and Magnetic Materials, 322(2), 275-281. https://doi.org/10.1016/j.jmmm.2009.09.033
-
-[2] Coles, J. P., & Masella, M. (2015). The fast multipole method and point dipole moment polarizable force fields. The Journal of Chemical Physics, 142(2), 24109. https://doi.org/10.1063/1.4904922
-
-[3] Beatson, R. and Greengard, L. (1997) A short course on fast multipole methods. In "Wavelets, Multilevel Methods and Elliptic PDEs", Oxford University Press, ISBN 0 19 850190 0
-
-[4] Coles, J. P., & Bieri, F. (2020). An optimizing symbolic algebra approach for generating fast multipole method operators. Computer Physics Communications, 251, 107081. https://doi.org/10.1016/j.cpc.2019.107081 (arXiv:1811.06332) - the `compress` option is fmmgen's implementation of the traceless/trace-free Cartesian tensor reduction discussed here.
-
-[5] Ying, L., Biros, G., & Zorin, D. (2004). A kernel-independent adaptive fast multipole algorithm in two and three dimensions. Journal of Computational Physics, 196(2), 591-626. https://doi.org/10.1016/j.jcp.2003.11.021 - the `kernel-independent` backend. Inspired by exafmm-t: Wang, T., Yokota, R., & Barba, L. A. (2021). ExaFMM: a high-performance fast multipole method library with C++ and Python interfaces. Journal of Open Source Software, 6(61), 3145. https://doi.org/10.21105/joss.03145
-
-[6] Fong, W., & Darve, E. (2009). The black-box fast multipole method. Journal of Computational Physics, 228(23), 8712-8725. https://doi.org/10.1016/j.jcp.2009.08.031 - the `interpolation` backend, but on evenly spaced points.
+The papers and software that the methods here come from are in [REFERENCES.md](https://github.com/rpep/fmmgen/blob/master/REFERENCES.md), by the part of fmmgen that
+uses them. The Cartesian operators, with which it began, follow Visscher and Apalkov (2010) and Coles and Masella (2015).
 
 In addition, I would also point anyone interested in the Fast Multipole Method to the [video tutorial series](https://www.youtube.com/playlist?list=PLpa6_YduENMF080NikNninGG-7e1hK1eQ) of Dr. Rio Yokota of the Tokyo Institute of Technology for an overview and short course developing the 2-D method in a step-by-step way.
 
