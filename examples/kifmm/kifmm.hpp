@@ -9,7 +9,8 @@
 class KIFMM {
 public:
   //! x: three coordinates per particle; ncrit: most particles in a leaf; order: 2 or more.
-  KIFMM(const double *x, size_t n, size_t ncrit, size_t order);
+  //! y: m points at which to evaluate, instead of at the particles.
+  KIFMM(const double *x, size_t n, size_t ncrit, size_t order, const double *y = nullptr, size_t m = 0);
   ~KIFMM();
   KIFMM(const KIFMM &) = delete;
   KIFMM &operator=(const KIFMM &) = delete;
@@ -20,7 +21,7 @@ public:
   void solve(const double *q, double *F);
 
   //! The exact sum, for comparison.
-  static void direct(const double *x, size_t n, const double *q, double *F);
+  static void direct(const double *x, size_t n, const double *q, double *F, const double *y = nullptr, size_t m = 0);
 
 private:
   struct Impl;

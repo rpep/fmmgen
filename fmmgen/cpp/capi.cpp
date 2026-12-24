@@ -4,6 +4,7 @@
 // variant is a global in the tree code, so calls into one library must not
 // overlap; fmmgen.runtime holds a lock.
 #include "guarded.hpp"
+#include "lattice.hpp"
 #include "tree.hpp"
 #include "variant.hpp"
 #include "operators.h"
@@ -24,17 +25,18 @@ struct Solver {
 
 template <int D>
 struct TreeSolver : Solver {
-  std::vector<double> positions, sources;   // the tree keeps pointers into both
+  std::vector<double> positions, targets, sources;   // the tree keeps pointers into the first and last
   FMMVariantKind kind;
   Tree<D> tree;
 #ifdef FMMGEN_VULKAN
   std::unique_ptr<VulkanFMM<D>> gpu;
 #endif
 
-  TreeSolver(const double *x, size_t n, size_t ncrit, size_t order, double theta, FMMVariantKind k, int use_gpu)
-      : positions(x, x + D * n), sources(FMMGEN_SOURCESIZE * n, 0.0), kind(k) {
+  TreeSolver(const double *x, size_t n, size_t ncrit, size_t order, double theta, FMMVariantKind k, int use_gpu,
+             const double *y, size_t m)
+      : positions(x, x + D * n), targets(y, y + D * m), sources(FMMGEN_SOURCESIZE * n, 0.0), kind(k) {
     fmm_select(kind);
-    tree = build_tree<D>(positions.data(), sources.data(), n, ncrit, order, theta);
+    tree = build_tree<D>(positions.data(), sources.data(), n, ncrit, order, theta, m ? targets.data() : nullptr, m);
 #ifdef FMMGEN_VULKAN
     if (use_gpu) gpu.reset(new VulkanFMM<D>(tree, use_gpu == 2));
 #else
@@ -58,15 +60,17 @@ struct TreeSolver : Solver {
 
 extern "C" {
 
+// targets: m positions at which to evaluate; with m = 0, the particles' own.
 // gpu: 0 none, 1 Vulkan, 2 Vulkan with the accurate P2P.
 int fmmgen_create(void **handle, int dim, const double *x, size_t n, size_t ncrit, size_t order, double theta,
-                  int compressed, int gpu, char *error, size_t length) {
+                  int compressed, int gpu, const double *targets, size_t m, char *error, size_t length) {
   return guarded(error, length, [&] {
     if (dim == 2)
-      *handle = static_cast<Solver *>(new TreeSolver<2>(x, n, ncrit, order, theta, FMMVariantKind::Planar, gpu));
+      *handle = static_cast<Solver *>(new TreeSolver<2>(x, n, ncrit, order, theta, FMMVariantKind::Planar, gpu,
+                                                         targets, m));
     else
       *handle = static_cast<Solver *>(new TreeSolver<3>(
-          x, n, ncrit, order, theta, compressed ? FMMVariantKind::Compressed : FMMVariantKind::Full, gpu));
+          x, n, ncrit, order, theta, compressed ? FMMVariantKind::Compressed : FMMVariantKind::Full, gpu, targets, m));
   });
 }
 

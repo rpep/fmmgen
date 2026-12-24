@@ -14,7 +14,8 @@
 class VulkanKIFMM {
 public:
   //! x: three coordinates per particle; ncrit: most particles in a leaf; order: 2 or more.
-  VulkanKIFMM(const double *x, size_t n, size_t ncrit, size_t order);
+  //! y: m points at which to evaluate, instead of at the particles.
+  VulkanKIFMM(const double *x, size_t n, size_t ncrit, size_t order, const double *y = nullptr, size_t m = 0);
   ~VulkanKIFMM();
   VulkanKIFMM(const VulkanKIFMM &) = delete;
   VulkanKIFMM &operator=(const VulkanKIFMM &) = delete;

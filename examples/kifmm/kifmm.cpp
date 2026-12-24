@@ -76,16 +76,17 @@ inline void evaluate(const Bodies &from, size_t begin, size_t end, double x, dou
 
 }  // namespace
 
-void KIFMM::direct(const double *x, size_t n, const double *q, double *F) {
+void KIFMM::direct(const double *x, size_t n, const double *q, double *F, const double *y, size_t m) {
+  if (!y) y = x, m = n;
   Bodies all(n);
   for (size_t i = 0; i < n; i++) {
     all.x[i] = x[3*i]; all.y[i] = x[3*i + 1]; all.z[i] = x[3*i + 2];
     for (int c = 0; c < NQ; c++) all.q[c][i] = q[NQ*i + c];
   }
   #pragma omp parallel for
-  for (size_t i = 0; i < n; i++) {
+  for (size_t i = 0; i < m; i++) {
     double sum[4 * NC] = {};
-    evaluate<true>(all, 0, n, x[3*i], x[3*i + 1], x[3*i + 2], 1.0, sum);
+    evaluate<true>(all, 0, n, y[3*i], y[3*i + 1], y[3*i + 2], 1.0, sum);
     std::copy(sum, sum + 4 * NC, F + 4 * NC * i);
   }
 }
@@ -128,7 +129,8 @@ struct KIFMM::Impl {
   std::vector<std::vector<double>> surfaces[2];   // x, y, z per level, of the inner and the outer surface
   std::vector<double> up, down;             // per cell: densities, check potentials
 
-  Impl(const double *x, size_t n, size_t ncrit, size_t order) : tree(build_octree(x, n, ncrit)), bodies(n) {
+  Impl(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t count)
+      : tree(build_octree(x, n, ncrit, y, count)), bodies(n) {
     lists = build_lists(tree, 6 * ((uint32_t)order - 1) * ((uint32_t)order - 1) + 2);
     for (size_t m = 0; m < n; m++) {
       bodies.x[m] = tree.body[m][0]; bodies.y[m] = tree.body[m][1]; bodies.z[m] = tree.body[m][2];
@@ -184,10 +186,10 @@ struct KIFMM::Impl {
       for (size_t k = 0; k < n; k++) parts[c][k] = density[2*k + c];
       from.q[c] = parts[c].data();
     }
-    const Span to = tree.cells[leaf].bodies;
+    const Span to = tree.cells[leaf].targets;
     const double s[3] = {shift(leaf, cell, 0), shift(leaf, cell, 1), shift(leaf, cell, 2)};
     for (uint32_t m = to.begin; m < to.end; m++)
-      evaluate<true>(from, 0, n, bodies.x[m] + s[0], bodies.y[m] + s[1], bodies.z[m] + s[2], tree.H,
+      evaluate<true>(from, 0, n, tree.target[m][0] + s[0], tree.target[m][1] + s[1], tree.target[m][2] + s[2], tree.H,
                      &out[(size_t)4 * NC * (m - to.begin)]);
   }
 
@@ -196,8 +198,8 @@ struct KIFMM::Impl {
     {
       std::vector<double> check(op->stride * NC), half(op->stride * NC);
       #pragma omp for schedule(dynamic, 8)
-      for (size_t i = 0; i < lists.leaves.size(); i++) {
-        const uint32_t c = lists.leaves[i], level = tree.cells[c].level;
+      for (size_t i = 0; i < lists.sources.size(); i++) {
+        const uint32_t c = lists.sources[i], level = tree.cells[c].level;
         if (level < FAR_LEVEL) continue;
         std::fill(check.begin(), check.end(), 0.0);
         to_surface(c, c, 1, check.data());
@@ -229,9 +231,9 @@ struct KIFMM::Impl {
         #pragma omp for schedule(dynamic, 8)
         for (uint32_t c = tree.levels[level]; c < tree.levels[level + 1]; c++) {
           const OctreeCell &cell = tree.cells[c];
-          if (cell.leaf() || !cell.bodies.size()) continue;
+          if (cell.leaf() || !cell.targets.size()) continue;
           for (uint32_t o = 0; o < 8; o++)
-            if (tree.cells[cell.child + o].bodies.size())
+            if (tree.cells[cell.child + o].targets.size())
               multiply(matrix(level, L2L + o), op->surface, op->stride, 1.0, row(down, c), row(down, cell.child + o), true);
         }
       }
@@ -262,15 +264,15 @@ struct KIFMM::Impl {
       #pragma omp for schedule(dynamic, 4)
       for (size_t i = 0; i < lists.leaves.size(); i++) {
         const uint32_t leaf = lists.leaves[i], level = tree.cells[leaf].level;
-        const Span to = tree.cells[leaf].bodies;
+        const Span to = tree.cells[leaf].targets;
         out.assign((size_t)4 * NC * to.size(), 0.0);
         for (uint32_t j = lists.near.offsets[i]; j < lists.near.offsets[i + 1]; j++) {
           const uint32_t from = lists.near.values[j];
           const Span span = tree.cells[from].bodies;
           const double s[3] = {shift(leaf, from, 0), shift(leaf, from, 1), shift(leaf, from, 2)};
           for (uint32_t m = to.begin; m < to.end; m++)
-            evaluate<true>(bodies, span.begin, span.end, bodies.x[m] + s[0], bodies.y[m] + s[1],
-                           bodies.z[m] + s[2], tree.H, &out[(size_t)4 * NC * (m - to.begin)]);
+            evaluate<true>(bodies, span.begin, span.end, tree.target[m][0] + s[0], tree.target[m][1] + s[1],
+                           tree.target[m][2] + s[2], tree.H, &out[(size_t)4 * NC * (m - to.begin)]);
         }
         for (uint32_t j = lists.far.offsets[i]; far && j < lists.far.offsets[i + 1]; j++)
           to_points(lists.far.values[j], leaf, 0, row(up, lists.far.values[j]), parts, out);
@@ -282,14 +284,15 @@ struct KIFMM::Impl {
         }
         for (uint32_t m = to.begin; m < to.end; m++)
           for (int k = 0; k < 4 * NC; k++)
-            F[(size_t)4 * NC * tree.original[m] + k] = out[(size_t)4 * NC * (m - to.begin) + k]
+            F[(size_t)4 * NC * tree.target_original[m] + k] = out[(size_t)4 * NC * (m - to.begin) + k]
                                                        * (k < NC ? potential : field);
       }
     }
   }
 };
 
-KIFMM::KIFMM(const double *x, size_t n, size_t ncrit, size_t order) : impl(new Impl(x, n, ncrit, order)) {}
+KIFMM::KIFMM(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t m)
+    : impl(new Impl(x, n, ncrit, order, y, m)) {}
 KIFMM::~KIFMM() = default;
 void KIFMM::solve(const double *q, double *F) { impl->solve(q, F); }
 

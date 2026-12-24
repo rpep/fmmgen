@@ -8,6 +8,9 @@
     tree = fmm.build(positions)                  # or build the tree once ...
     phi, field = tree(charges)                   # ... and solve many times
 
+    fmm.build(positions, targets=points)         # evaluate elsewhere than at the particles
+    fmm.build(positions, period=(1.0, 1.0))      # repeat the particles forever along x and y
+
     fmmgen.available_targets()                   # what this machine can run
 
 The operators and the C++ tree code of examples/ are compiled with the C++
@@ -33,6 +36,8 @@ from pathlib import Path
 
 import numpy as np
 import sympy as sp
+
+from .periodic import Lattice, check_lattice
 
 __all__ = ["FMM", "Tree", "Target", "available_targets", "cache_directory"]
 
@@ -244,7 +249,8 @@ def _cache_key(kernel, options, cc, extra):
     for f in sorted(_PACKAGE.glob("*.py")):
         h.update(f.read_bytes())
     for name in dict.fromkeys((*_SOURCES, *_HEADERS, *_VULKAN, *_KIFMM, *_KIFMM_HEADERS, _KIFMM_VULKAN,
-                               *_INTERPOLATION, "capi.cpp", "kifmm_capi.cpp", "guarded.hpp", "serial/omp.h")):
+                               *_INTERPOLATION, "capi.cpp", "kifmm_capi.cpp", "guarded.hpp",
+                               "lattice.hpp", "serial/omp.h")):
         h.update(_cpp(name).read_bytes())
     described = None
     if kernel is not None:
@@ -316,8 +322,12 @@ class _Library:
         error = [ctypes.c_char_p, ctypes.c_size_t]
         self.lib.fmmgen_create.argtypes = [
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, array, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
-            ctypes.c_double, ctypes.c_int, ctypes.c_int, *error]
+            ctypes.c_double, ctypes.c_int, ctypes.c_int, array, ctypes.c_size_t, *error]
         self.lib.fmmgen_solve.argtypes = [ctypes.c_void_p, array, array, ctypes.c_int, *error]
+        size, powers = ctypes.c_size_t, np.ctypeslib.ndpointer(np.int32, flags="C_CONTIGUOUS")
+        self.lib.fmmgen_gather.argtypes = [size, *[array] * 5, size, array, size, powers, size, array]
+        self.lib.fmmgen_spread.argtypes = [size, *[array] * 5, size, array, size, size, array]
+        self.lib.fmmgen_gather.restype = self.lib.fmmgen_spread.restype = None
         self.lib.fmmgen_destroy.argtypes = [ctypes.c_void_p]
         self.lib.fmmgen_destroy.restype = None
 
@@ -435,8 +445,17 @@ class FMM:
         """Numbers per source: 1 for charges, 3 for dipoles, 6 for quadrupoles, ..."""
         return (self.source_order + 1) * (self.source_order + 2) // 2
 
-    def build(self, positions, *, theta=None, ncrit=None):
+    def build(self, positions, *, targets=None, period=None, copies=None, theta=None, ncrit=None):
         """Build a tree over `positions`, (n, dim), to solve for many sets of sources.
+
+        targets: (m, dim), points at which to evaluate instead of at the positions. A source exactly at one
+        does not act on it.
+        period: repeat the sources at these distances along x, y and z, with None for axes without copies:
+        (1.0, 1.0) is a film, (None, None, 1.0) a wire. Results are for the original, or the targets.
+        copies: how many there are along each axis, odd as the original is in the middle; by default infinitely
+        many. That needs a kernel with a definite sum, which 1/r has in one or two dimensions but not in three,
+        where it depends on the shape of the whole. If the sum of the kernel itself diverges, as it does for
+        charges with 1/r, potentials are relative to a constant, which is 0 if the charges add up to 0.
 
         theta: opening angle, 0.4 by default; smaller is more accurate and slower. The kernel-independent
         and interpolation backends have none. ncrit: most particles in a leaf, by default 64. Those backends
@@ -444,16 +463,17 @@ class FMM:
         """
         if self.backend in _OWN_TREE and theta is not None:
             raise ValueError(f"the {self.backend} backend has no opening angle: change the order instead")
-        return Tree(self, positions, 0.4 if theta is None else theta, ncrit or self._default_ncrit())
+        return Tree(self, positions, 0.4 if theta is None else theta, ncrit or self._default_ncrit(), targets, period,
+                    copies)
 
     def _default_ncrit(self):
         if self.backend not in _OWN_TREE:
             return 64
         return 128 if self.target == "cpu" and self.order <= 8 else 256
 
-    def __call__(self, positions, sources, *, theta=None, ncrit=None):
+    def __call__(self, positions, sources, **options):
         """Build a tree and solve once. See `build` and `Tree`."""
-        return self.build(positions, theta=theta, ncrit=ncrit)(sources)
+        return self.build(positions, **options)(sources)
 
 
 class Tree:
@@ -461,29 +481,47 @@ class Tree:
 
     _handle = None
 
-    def __init__(self, fmm, positions, theta, ncrit):
-        x = np.ascontiguousarray(positions, dtype=np.float64)
-        if x.ndim != 2 or x.shape[1] != fmm.dim:
-            raise ValueError(f"positions must have shape (n, {fmm.dim}), not {x.shape}")
-        if len(x) == 0 or not np.isfinite(x).all():
-            raise ValueError("positions must be finite, and there must be at least one")
+    def __init__(self, fmm, positions, theta, ncrit, targets=None, period=None, copies=None):
+        def points(values, name):
+            x = np.ascontiguousarray(values, dtype=np.float64)
+            if x.ndim != 2 or x.shape[1] != fmm.dim:
+                raise ValueError(f"{name} must have shape (n, {fmm.dim}), not {x.shape}")
+            if len(x) == 0 or not np.isfinite(x).all():
+                raise ValueError(f"{name} must be finite, and there must be at least one")
+            return x
+        x = points(positions, "positions")
+        y = None if targets is None else points(targets, "targets")
         if not theta > 0 or ncrit < 1:
             raise ValueError("theta must be positive and ncrit at least 1")
+        if copies is not None and period is None:
+            raise ValueError("copies needs a period")
+        self.fmm, self.size, self.targets = fmm, len(x), len(x if y is None else y)
+        self._lattice = None
+        if period is not None:
+            period, copies = check_lattice(period, copies, fmm.dim)
+            self._ends = [np.pad(p.copy(), ((0, 0), (0, 3 - fmm.dim))) for p in (x, x if y is None else y)]
+            self._lattice = Lattice(fmm.kernel, fmm.source_order, *self._ends, period, copies,
+                                    min(max(fmm.order + 4, 8), 14))
+            y = x if y is None else y
+            x = self._lattice.tile(x)
         # The tree splits a cell until it holds fewer than ncrit particles, which never happens if that
         # many coincide.
-        if fmm.backend not in _OWN_TREE and np.unique(x, axis=0, return_counts=True)[1].max() >= ncrit:
+        if fmm.backend not in _OWN_TREE and np.unique(
+                x if y is None else np.concatenate([x, y]), axis=0, return_counts=True)[1].max() >= ncrit:
             raise ValueError("ncrit must exceed the number of particles at any one position")
-        self.fmm, self.size = fmm, len(x)
+        y = np.empty((0, fmm.dim)) if y is None else y
         handle = ctypes.c_void_p()
         gpu = 0 if fmm.target == "cpu" else 2 if fmm.accurate else 1
         fmm._library.call("fmmgen_create", ctypes.byref(handle), fmm.dim, x, len(x), ncrit, fmm.order, theta,
-                          int(fmm._compress), gpu)
+                          int(fmm._compress), gpu, y, len(y))
         self._handle = handle
 
     def __call__(self, sources, method="fmm"):
-        """Sum over the sources, (n,) or (n, source_size), at every position, leaving out self-interaction.
+        """Sum over the sources, (n,) or (n, source_size), at every position, leaving out self-interaction,
+        or at every target.
 
         method: "fmm", "barnes-hut", or "direct" for the exact sum. The last two always run on the CPU.
+        Of periodic copies, it adds up the closest exactly.
         Returns the potential (n,), the field (n, 3), or both as a tuple, as chosen in `FMM`.
         """
         if method not in _METHODS:
@@ -498,9 +536,13 @@ class Tree:
         columns = int(self.fmm.potential) + 3 * int(self.fmm.field)
         if self.fmm.backend != "cartesian":
             columns = 4   # always both
-        out = np.zeros((self.size, columns), dtype=number)
-        self.fmm._library.call("fmmgen_solve", self._handle, s.reshape(self.size, -1).view(np.float64),
+        s = s.reshape(self.size, -1)
+        out = np.zeros((self.targets, columns), dtype=number)
+        near = s if self._lattice is None else np.tile(s, (len(self._lattice.near_shifts), 1))
+        self.fmm._library.call("fmmgen_solve", self._handle, near.view(np.float64),
                                out.view(np.float64), _METHODS[method])
+        if self._lattice is not None:
+            self._lattice.add(self.fmm._library.lib, *self._ends, s, out)
         if not self.fmm.field:
             return out[:, 0]
         if not self.fmm.potential:
