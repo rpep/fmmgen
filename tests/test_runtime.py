@@ -1,0 +1,120 @@
+"""fmmgen.FMM: compile and run from Python. Needs a C++ compiler; imports nothing from the source tree."""
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+import fmmgen
+from fmmgen import runtime
+from fmmgen.kernel import yukawa
+
+pytestmark = pytest.mark.skipif(not fmmgen.available_targets()["cpu"], reason="no C++ compiler")
+N = 3000
+
+
+@pytest.fixture(scope="module", autouse=True)
+def cache(tmp_path_factory):
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("FMMGEN_CACHE_DIR", str(tmp_path_factory.mktemp("cache")))
+        yield
+
+
+def points(dim=3, n=N):
+    return np.random.default_rng(0).uniform(-1, 1, (n, dim))
+
+
+def sources(size=1, n=N):
+    return np.random.default_rng(1).uniform(-1, 1, (n, size))
+
+
+def error(a, b):
+    return np.linalg.norm(a - b) / np.linalg.norm(b)
+
+
+def test_charges_against_numpy():
+    x, q = points(), sources()[:, 0]
+    tree = fmmgen.FMM(order=4).build(x)
+    d = x[:, None] - x
+    r = np.linalg.norm(d, axis=2)
+    np.fill_diagonal(r, np.inf)
+    phi, field = (q / r).sum(1), ((q / r**3)[..., None] * d).sum(1)
+    exact = tree(q, method="direct")
+    assert error(exact[0], phi) < 1e-12 and error(exact[1], field) < 1e-12
+    # Barnes-Hut is much less accurate than the FMM at the same opening angle.
+    for method, tolerance in (("fmm", 1e-4), ("barnes-hut", 5e-3)):
+        got = tree(q, method=method)
+        assert error(got[0], phi) < tolerance and error(got[1], field) < tolerance
+
+
+@pytest.mark.parametrize("options", [
+    dict(kernel=yukawa(1.0)),
+    dict(source_order=1, potential=False),
+    dict(source_order=1, dim=2),
+    dict(source_order=2, field=False),
+], ids=["yukawa", "dipole-field", "planar-dipoles", "quadrupole-potential"])
+def test_other_problems_against_direct_sum(options):
+    fmm = fmmgen.FMM(order=4, **options)
+    tree = fmm.build(points(fmm.dim))
+    s = sources(fmm.source_size)
+    got, exact = tree(s), tree(s, method="direct")
+    if not isinstance(got, tuple):
+        got, exact = (got,), (exact,)
+    assert [g.shape for g in got] == [(N,)] * fmm.potential + [(N, 3)] * fmm.field
+    for g, e in zip(got, exact):
+        assert error(g, e) < 5e-3
+
+
+def test_trees_are_independent_and_reusable():
+    fmm = fmmgen.FMM(order=4)
+    a, b = fmm.build(points()), fmm.build(points(n=500) * 1e-9)
+    q = sources()[:, 0]
+    first = a(q)[0]
+    b(q[:500])
+    assert np.array_equal(a(q)[0], first)
+    assert a(2 * q)[0] == pytest.approx(2 * first, rel=1e-12)
+
+
+def test_second_use_does_not_compile(monkeypatch):
+    fmmgen.FMM(order=4)
+    monkeypatch.setattr(runtime, "_LIBRARIES", {})
+    monkeypatch.setattr(runtime, "_compile", lambda *a: pytest.fail("compiled again"))
+    fmmgen.FMM(order=4)
+
+
+def test_vulkan():
+    status = fmmgen.available_targets()["vulkan"]
+    if not status:
+        with pytest.raises(RuntimeError, match="not available"):
+            fmmgen.FMM(order=4, target="vulkan")
+        pytest.skip(status.detail)
+    x, q = points(), sources()[:, 0]
+    cpu = fmmgen.FMM(order=4)(x, q)
+    for accurate, tolerance in ((False, 1e-4), (True, 2e-6)):
+        gpu = fmmgen.FMM(order=4, target="vulkan", accurate=accurate)(x, q)
+        assert error(gpu[1], cpu[1]) < tolerance
+
+
+def test_bad_input_is_rejected():
+    fmm = fmmgen.FMM(order=4)
+    for bad in (points(2), np.full((3, 3), np.nan), np.empty((0, 3)), np.zeros((100, 3))):
+        with pytest.raises(ValueError):
+            fmm.build(bad)
+    with pytest.raises(ValueError, match="sources must have shape"):
+        fmm(points(), sources(3))
+    with pytest.raises(NotImplementedError):
+        fmmgen.FMM(order=4, kernel=yukawa(1.0), target="vulkan")
+    with pytest.raises(ValueError):
+        fmmgen.FMM(order=4, accurate=True)
+
+
+def test_cache_must_be_private(tmp_path, monkeypatch):
+    tmp_path.chmod(0o777)
+    monkeypatch.setenv("FMMGEN_CACHE_DIR", str(tmp_path))
+    with pytest.raises(PermissionError):
+        runtime._private_cache()
+
+
+def test_import_does_not_look_for_compilers():
+    code = "import fmmgen.runtime as r; assert not r._find_compiler.cache_info().currsize"
+    subprocess.run([sys.executable, "-c", code], check=True)
