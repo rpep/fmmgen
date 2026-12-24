@@ -187,9 +187,11 @@ float sine(float angle) {
 """,
     "errorFunctionC": """\
 float errorFunctionC(float x) {
-  float t = 1.0 / (1.0 + 0.5 * abs(x));   // Chebyshev fit, relative error 1.2e-7
-  float v = t * exp(-x * x - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 + t * (-0.18628806
-    + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))));
+  // erfc(x) exp(x^2) = t Q(t) for x > 0, with a polynomial Q fitted on t = 0 to 1: relative error 3e-7.
+  float t = 1.0 / (1.0 + 0.5 * abs(x));
+  float v = t * exp(-x * x) * (0.2820947997 + t * (0.2820928673 + t * (0.2469135612 + t * (0.1749485963 + t *
+    (0.09582719939 + t * (-0.06795827531 + t * (0.1518851796 + t * (-0.4824747605 + t * (0.5168995401 + t *
+    (-0.2455800363 + t * (0.04535133662)))))))))));
   return x < 0.0 ? 2.0 - v : v;
 }
 """,
