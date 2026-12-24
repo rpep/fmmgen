@@ -2,7 +2,7 @@
 name = "fmmgen"
 version = "3.0.0a1"
 description = "Generate and run fast multipole and Barnes-Hut codes, for any kernel, expansion order and source order"
-authors = [{ name = "Ryan Pepper", email = "ryan.pepper@onyxinsight.com" }]
+authors = [{ name = "Ryan Pepper", email = "ryan.pepper1@gmail.com" }]
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
