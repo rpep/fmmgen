@@ -876,6 +876,7 @@ def generate_kernel_code(
     prefix="",
     planar=False,
     targets=("cpu",),
+    split=False,
 ):
     """Write {name}.h/.c (or .cpp) -- or {name}.f90 -- for `kernel`.
 
@@ -915,6 +916,9 @@ def generate_kernel_code(
     targets: as in `generate_code`. "vulkan" needs three dimensions and one channel, and functions that GLSL
     has or `fmmgen.vulkan` adds.
 
+    split: write each operator to its own file, {name}_{operator}.c (or .cpp), so that make -j can compile them
+    in parallel; {name}.c keeps the order-dispatch wrappers. As in `generate_code`; C and C++ only.
+
     report: optional dict, filled with {(op, p): (opscount, seconds)}.
     """
     if planar and kernel.dim != 3:
@@ -929,6 +933,8 @@ def generate_kernel_code(
 
     targets = (targets,) if isinstance(targets, str) else tuple(targets)
     cuda = check_targets(targets, language)
+    if split and language == "fortran":
+        raise NotImplementedError("split is only supported for C/C++ output (not for fortran)")
     s, nch = source_order, nchannels
     dim, vars_ = kernel.dim, kernel.variables
     if "vulkan" in targets and (dim != 3 or nch != 1):
@@ -945,20 +951,20 @@ def generate_kernel_code(
         from . import vulkan
 
         shaders = vulkan.KernelShaders(kernel, s, len(shell_indices(dim, s)), debug=not CSE)
-    header, body = "", ""
+    header, chunks = "", []  # chunks: (function name, code)
     if report is None:
         report = {}
     shell = len(shell_indices(dim, s))
 
     def emit(opname, lhs, exprs, inputs, operator="+=", internal=None, **kw):
-        nonlocal header, body
+        nonlocal header
         t0 = time.time()
         head, code, ops = p.generate(prefix + opname, lhs, sp.Matrix(exprs), inputs, operator=operator,
                                      internal=internal or [], horner=False)
         if language != "fortran":
             code = _dedupe_R(code)
         header += head
-        body += code + "\n"
+        chunks.append((prefix + opname, code + "\n"))
         report[tuple(opname.rsplit("_", 1)) if opname[-1].isdigit() else (opname, None)] = (
             ops, time.time() - t0)
 
@@ -1034,14 +1040,14 @@ def generate_kernel_code(
         head, code, _ = p.generate_batch(prefix + "P2P_batch", "F", sp.Matrix(P2P), [str(v) for v in vars_],
                                          shell * nch)
         header += head
-        body += _dedupe_R(code) + "\n" if language != "fortran" else code + "\n"
+        chunks.append((prefix + "P2P_batch", (_dedupe_R(code) if language != "fortran" else code) + "\n"))
         if planar:
             P2P_xy = _planar_ops(P2P, range(len(P2P)), {}, zsym)
             emit("P2Pxy", "F", P2P_xy, coords + [sp.MatrixSymbol("S", shell * nch, 1)])
             head, code, _ = p.generate_batch(prefix + "P2P_batchxy", "F", sp.Matrix(P2P_xy),
                                              [str(v) for v in vars_], shell * nch)
             header += head
-            body += _dedupe_R(code) + "\n" if language != "fortran" else code + "\n"
+            chunks.append((prefix + "P2P_batchxy", (_dedupe_R(code) if language != "fortran" else code) + "\n"))
 
         if shaders:
             shaders.add_p2p("full", P2P, potential)
@@ -1058,19 +1064,19 @@ def generate_kernel_code(
         planar_tables = ([a for a, _ in sizes], [b for _, b in sizes])
 
     if language == "fortran":
+        body = "".join(code for _, code in chunks)
         _write_fortran_kernel(p, body, name, orders, kernel, osize, src_dir or include_dir,
                               planar_sizes=planar_tables if planar else None)
         return report
 
     decls, defs = _wrappers_c(header.split(";\n"), orders)
     header += "\n".join(decls) + "\n"
-    body += "\n".join(defs)
     hext = "h"
     fext = "c" if language == "c" else "cpp"
-    from .writer import _RESTRICT_MACRO
+    from .writer import _RESTRICT_MACRO, _write_sources
 
-    def path(d, ext):
-        return f"{d.rstrip('/')}/{name}.{ext}" if d else f"{name}.{ext}"
+    def path(d, ext, stem=name):
+        return f"{d.rstrip('/')}/{stem}.{ext}" if d else f"{stem}.{ext}"
 
     with open(path(include_dir, hext), "w") as f:
         f.write("#pragma once\n")
@@ -1087,10 +1093,9 @@ def generate_kernel_code(
             f.write(f"static const size_t {m}PLANAR_LOCALSIZE[] = {{{', '.join(map(str, planar_tables[1]))}}};\n")
         f.write(f"/* kernel: {kernel.name.replace('*/', '')} ; derivative method: {kernel.method} */\n")
         f.write(header)
-    with open(path(src_dir, fext), "w") as f:
-        f.write(f'#include "{name}.{hext}"\n')
-        f.write('#include "math.h"\n' if language == "c" else "#include <cmath>\n")
-        f.write(body)
+    prelude = f'#include "{name}.{hext}"\n' + ('#include "math.h"\n' if language == "c" else "#include <cmath>\n")
+    _write_sources(lambda stem: path(src_dir, fext, stem), name, hext, fext, language, chunks, "\n".join(defs), split,
+                   prefix, prelude)
     return report
 
 

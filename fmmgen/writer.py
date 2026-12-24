@@ -626,7 +626,21 @@ def _generate_all(p, printer_kwargs, orders, cfg, jobs, cache_dir):
 _OPERATOR_FILE = r"(?:S2M|M2M|M2L|L2L|L2P|M2P|P2P)\w*"
 
 
-def _write_sources(path_for, name, hext, fext, language, chunks, wrappers, split):
+def _remove_split_files(stem, fext, prefix=""):
+    """Delete the per-operator files of an earlier split run (or the old _partN files) next to {stem}.{fext}:
+    a *.cpp glob would compile them and define every operator twice."""
+    import glob
+    import os
+    import re
+
+    stale = re.compile(re.escape(f"{os.path.basename(stem)}_") + rf"(?:{re.escape(prefix)}{_OPERATOR_FILE}|part\d+)"
+                       + re.escape(f".{fext}"))
+    for old in glob.glob(f"{glob.escape(stem)}_*.{fext}"):
+        if stale.fullmatch(os.path.basename(old)):
+            os.remove(old)
+
+
+def _write_sources(path_for, name, hext, fext, language, chunks, wrappers, split, prefix="", prelude=None):
     """Write the C/C++ implementation file(s).
 
     chunks is a list of (operator name, code). split false: everything in
@@ -634,20 +648,12 @@ def _write_sources(path_for, name, hext, fext, language, chunks, wrappers, split
     order-dispatch wrappers and each operator gets its own file,
     {name}_{operator}.{fext} (for example {name}_M2L_8.{fext}), so a build can
     compile them in parallel and each compiler process only sees one function.
+    Operator names carry the function prefix, if any.
     """
-    import glob
-    import os
-    import re
-
-    prelude = f'#include "{name}.{hext}"\n'
-    prelude += '#include "math.h"\n' if language == "c" else "#include<cmath>\n"
-    stem = path_for(name)[: -len(f".{fext}")]
-    # Per-operator files from an earlier split run (or the old _partN files)
-    # would be compiled by a *.cpp glob and define every operator twice.
-    stale = re.compile(re.escape(os.path.basename(stem)) + rf"_(?:{_OPERATOR_FILE}|part\d+)\.{re.escape(fext)}")
-    for old in glob.glob(f"{glob.escape(stem)}_*.{fext}"):
-        if stale.fullmatch(os.path.basename(old)):
-            os.remove(old)
+    if prelude is None:
+        prelude = f'#include "{name}.{hext}"\n'
+        prelude += '#include "math.h"\n' if language == "c" else "#include<cmath>\n"
+    _remove_split_files(path_for(name)[: -len(f".{fext}")], fext, prefix)
     if not split:
         with open(path_for(name), "w") as f:
             f.write(prelude + "".join(code for _, code in chunks) + wrappers)
@@ -1154,7 +1160,7 @@ def generate_code(
             return f"{stem}.{fext}"
         return f"{src_dir.rstrip('/')}/{stem}.{fext}"
 
-    _write_sources(_src_path, name, hext, fext, language, chunks, wrappers, split)
+    _write_sources(_src_path, name, hext, fext, language, chunks, wrappers, split, prefix)
     if shaders:
         vulkan.write_shaders(name, src_dir or ".", shaders, cfg)
 

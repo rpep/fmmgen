@@ -57,7 +57,7 @@ def test_recommend_is_advice_per_order(two_more_backends):
     assert set(names[2:]) == {"cartesian", "spherical", "kernel-independent", "interpolation"}
     dip = fmmgen.recommend(Problem(power_law(1), source_order=1), [4])
     reasons = {n: why for n, _, why in dip[4]}
-    assert reasons["cheap"] == "charges only" and reasons["cartesian"] == "" and "charges only" in reasons["spherical"]
+    assert reasons["cheap"] == "charges only" and reasons["cartesian"] == reasons["spherical"] == ""
     flags = [bool(why) for _, _, why in dip[4]]
     assert flags == sorted(flags)  # supporting backends first, the ones that cannot do it after
 
