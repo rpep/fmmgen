@@ -15,7 +15,7 @@ from fmmgen.sh import generate_sh_code
 from kernel_util import HAVE_GCC, cluster, direct
 
 
-def test_only_the_laplace_charge_problem_is_supported(tmp_path):
+def test_only_laplace_charges_and_dipoles_are_supported(tmp_path):
     import sympy as sp
 
     x, y, z = sp.symbols("x y z")
@@ -24,9 +24,9 @@ def test_only_the_laplace_charge_problem_is_supported(tmp_path):
     kw = dict(backend="spherical", orders=[2], src_dir=str(tmp_path), include_dir=str(tmp_path))
     for what, args, msg in (
         ("yukawa", dict(kernel=yukawa(1.0)), "Laplace"),
-        ("dipoles", dict(kernel=power_law(1), source_order=1), "charges only"),
-        ("two channels", dict(kernel=power_law(1), nchannels=2), "charges only"),
-        ("potential only", dict(kernel=power_law(1), potential=False), "potential and the field"),
+        ("quadrupoles", dict(kernel=power_law(1), source_order=2), "charges or dipoles only"),
+        ("two channels", dict(kernel=power_law(1), nchannels=2), "charges or dipoles only"),
+        ("field only", dict(kernel=power_law(1), potential=False), "always computes the potential"),
     ):
         with pytest.raises(ValueError, match=msg):
             generate(args.pop("kernel"), 3, "s", **args, **kw)

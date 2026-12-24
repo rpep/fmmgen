@@ -1,11 +1,11 @@
 """
 Spherical-harmonic (solid-harmonic) Laplace FMM operators, numpy reference.
 
-Kernel 1/|r|, charge sources, potential and field targets. Operator names,
+Kernel 1/|r|, charge or dipole sources, potential and field targets. Operator names,
 argument lists and sign conventions follow the generated Cartesian C
 operators: all displacement arguments are "target minus source" style,
 
-    S2M(x, S, M)    x = centre - source              S = [q]
+    S2M(x, S, M)    x = centre - source              S = [q] or [mx, my, mz]
     M2M(x, M, Ms)   x = parent centre - child centre
     M2L(x, M, L)    x = local centre - multipole centre
     L2L(x, L, Ls)   x = child centre - parent centre
@@ -28,6 +28,14 @@ convolutions; n = degree, m = order, -n <= m <= n):
     M2M: Ms_n^m = sum_{j,k} conj(R_j^k(c - c')) M_{n-j}^{m-k}
     L2L: Ls_n^m = sum_{j,k} L_j^k R_{j-n}^{k-m}(c_child - c_parent)
     M2L: L_n^m  = (-1)^(n+m) sum_{j,k} M_j^k I_{j+n}^{k-m}(c_L - c_M)
+
+Dipoles use the convention of the Cartesian operators, phi = S . grad 1/|r| = -S . r / |r|^3 with
+r = target - source (the opposite sign to a physical dipole). Their S2M is S . grad of the charge S2M,
+which stays in the basis because
+
+    dz R_n^m = R_{n-1}^m   (dx + i dy) R_n^m = R_{n-1}^{m+1}   (dx - i dy) R_n^m = -R_{n-1}^{m-1}
+
+Every operator between S2M and P2P is the same for both sources.
 
 Real-valued sources give M_n^{-m} = (-1)^m conj(M_n^m) (same for L), so only
 m >= 0 is stored, as two reals (Re, Im) per (n, m>0). Layout inside degree n
@@ -182,9 +190,25 @@ def _pack(terms):
 
 
 @lru_cache(maxsize=None)
-def terms_S2M(p):
-    """M[o] += c * R(x)[a] * S[0]."""
+def terms_S2M(p, source_order=0):
+    """M[o] += c * R(x)[a] * S[b]."""
     t = []
+    if source_order == 1:
+        for n in range(1, p + 1):
+            sg = -1.0 if n % 2 else 1.0
+            for m in range(n + 1):
+                # d_i R_n^m = sum of coef * R_{n-1}^k; coef is (real, imaginary)
+                for b, k, cr, ci in ((0, m + 1, 0.5, 0.0), (0, m - 1, -0.5, 0.0),
+                                     (1, m + 1, 0.0, -0.5), (1, m - 1, 0.0, -0.5), (2, m, 1.0, 0.0)):
+                    if abs(k) > n - 1:
+                        continue
+                    re, im = cget(n - 1, k)
+                    # conjugate of (cr + i ci)(re + i im)
+                    parts = [(ire(n, m), cr, re), (ire(n, m), -ci, im)]
+                    if m > 0:
+                        parts += [(iim(n, m), -cr, im), (iim(n, m), -ci, re)]
+                    t += [(o, sg * c * q[0], q[1], b) for o, c, q in parts if q is not None and c != 0.0]
+        return _pack(t)
     for n in range(p + 1):
         sg = -1.0 if n % 2 else 1.0
         t.append((ire(n, 0), sg, ire(n, 0), 0))
@@ -275,9 +299,10 @@ def terms_eval(p, kind):
 # Operators (numpy reference)
 # ---------------------------------------------------------------------------
 def S2M(p, x, y, z, S, M):
+    """A charge if S has one entry, a dipole if it has three."""
     R = solid_R(p, x, y, z)
-    o, c, a, _ = terms_S2M(p)
-    M += np.bincount(o, weights=c * R[a] * S[0], minlength=len(M))
+    o, c, a, b = terms_S2M(p, 0 if len(S) == 1 else 1)
+    M += np.bincount(o, weights=c * R[a] * np.asarray(S)[b], minlength=len(M))
 
 
 def M2M(p, x, y, z, M, Ms):

@@ -23,6 +23,10 @@ In addition to M2L_p the file always provides both M2L variants:
                                 the same table serves every box pair with the same
                                 offset, so this is the realistic per-pair cost
 
+`source_order=1` takes dipoles instead of charges: only S2M, P2P and P2P_batch differ. The dipole potential is
+S . grad 1/r = -S . r / r^3, r = target - source, as in the Cartesian operators. `field=False` makes L2P, M2P,
+P2P and P2P_batch compute the potential alone (FMMGEN_OUTPUTSIZE 1).
+
 `m2l="plain"|"rotation"` selects what M2L_p calls (default plain: with the rotation built on the
 fly it only wins above p of about 20, use the setup/apply pair). `trunc="box"` keeps all
 (j, n) <= p in M2L, `trunc="total"` keeps j + n <= p.
@@ -177,6 +181,38 @@ static void sh_s2m(int p, double x, double y, double z, double q, double *M) {
     }
 }
 
+/* Dipole: S . grad of the charge S2M, with grad R_n^m written in R_{n-1}^{m-1}, R_{n-1}^m, R_{n-1}^{m+1}. */
+static void sh_s2m_dipole(int p, double x, double y, double z, const double *S, double *M) {
+    double R[SH_NS];
+    const double hx = 0.5 * S[0], hy = 0.5 * S[1], mz = S[2];
+    if (p < 1) return;
+    sh_solid(p - 1, 0, x, y, z, R);
+    for (int n = 1; n <= p; n++) {
+        const double s = (n & 1) ? -1.0 : 1.0;
+        const double *A = R + (n - 1) * n; /* A[m] = Re, A[-m] = Im of R_{n-1}^m */
+        for (int m = 0; m <= n; m++) {
+            double re = 0.0, im = 0.0;
+            if (m < n) {
+                re += mz * A[m];
+                if (m > 0) im += mz * A[-m];
+            }
+            if (m + 1 < n) { /* (hx - i hy) R^{m+1} */
+                re += hx * A[m + 1] + hy * A[-m - 1];
+                im += hx * A[-m - 1] - hy * A[m + 1];
+            }
+            if (m > 0) { /* -(hx + i hy) R^{m-1} */
+                double ar = A[m - 1], ai = (m > 1) ? A[1 - m] : 0.0;
+                re -= hx * ar - hy * ai;
+                im -= hx * ai + hy * ar;
+            } else if (n > 1) { /* R^{-1} = -conj(R^1) */
+                re += hx * A[1] + hy * A[-1];
+            }
+            M[SH_IRE(n, m)] += s * re;
+            if (m > 0) M[SH_IIM(n, m)] -= s * im;
+        }
+    }
+}
+
 static void sh_m2m(int p, double x, double y, double z, const double *M, double *Ms) {
     const int S = 2 * p + 1;
     double R[SH_NS];
@@ -298,6 +334,29 @@ static void sh_eval(int p, int isL, const double *c, const double *A, double *F)
     F[1] += t1;
     F[2] -= t2;
     F[3] += isL ? -fz : fz;
+}
+
+static double sh_eval_potential(int p, const double *c, const double *A) {
+    double phi = 0.0;
+    for (int n = 0; n <= p; n++) {
+        const double *cn = c + n * n + n, *an = A + n * n + n;
+        double s = 0.0;
+        for (int m = 1; m <= n; m++) s += cn[m] * an[m] - cn[-m] * an[-m];
+        phi += cn[0] * an[0] + 2.0 * s;
+    }
+    return phi;
+}
+
+static void sh_l2p_potential(int p, double x, double y, double z, const double *L, double *F) {
+    double R[SH_NS];
+    sh_solid(p, 0, x, y, z, R);
+    F[0] += sh_eval_potential(p, L, R);
+}
+
+static void sh_m2p_potential(int p, double x, double y, double z, const double *M, double *F) {
+    double I[SH_NS];
+    sh_solid(p, 1, x, y, z, I);
+    F[0] += sh_eval_potential(p, M, I);
 }
 
 static void sh_l2p(int p, double x, double y, double z, const double *L, double *F) {
@@ -736,16 +795,23 @@ _ARGS = {"S2M": ("S", "M"), "M2M": ("M", "Ms"), "L2L": ("L", "Ls"), "L2P": ("L",
          "M2P": ("M", "F"), "M2Lplain": ("M", "L")}
 
 
-def unrolled_function_bodies(p, trunc):
+def _potential_terms(P):
+    keep = P[0] == 0
+    return tuple(v[keep] for v in P)
+
+
+def unrolled_function_bodies(p, trunc, source_order=0, field=True):
     """Return {funcname: body lines} for the unrolled variants at order p."""
     out = {}
-    out[f"S2M_{p}"] = _emit_solid("R", p, False) + _emit_terms(sm.terms_S2M(p), "M", "R", "S")
+    pick = (lambda P: P) if field else _potential_terms
+    out[f"S2M_{p}"] = _emit_solid("R", p, False) + _emit_terms(sm.terms_S2M(p, source_order), "M", "R", "S")
     out[f"M2M_{p}"] = _emit_solid("R", p, False) + _emit_terms(sm.terms_M2M(p), "Ms", "R", "M")
     out[f"L2L_{p}"] = _emit_solid("R", p, False) + _emit_terms(sm.terms_L2L(p), "Ls", "R", "L")
     D = sm.degree_I_M2L(p, trunc)
     out[f"M2Lplain_{p}"] = _emit_solid("I", D, True) + _emit_terms(sm.terms_M2L(p, trunc), "L", "I", "M")
-    out[f"L2P_{p}"] = _emit_solid("R", p, False) + _emit_terms(sm.terms_eval(p, "L2P"), "F", "R", "L")
-    out[f"M2P_{p}"] = _emit_solid("I", p + 1, True) + _emit_terms(sm.terms_eval(p, "M2P"), "F", "I", "M")
+    out[f"L2P_{p}"] = _emit_solid("R", p, False) + _emit_terms(pick(sm.terms_eval(p, "L2P")), "F", "R", "L")
+    out[f"M2P_{p}"] = (_emit_solid("I", p + 1 if field else p, True)
+                       + _emit_terms(pick(sm.terms_eval(p, "M2P")), "F", "I", "M"))
     return out
 
 
@@ -776,9 +842,42 @@ _P2P_BATCH = """void P2P_batch(double tx, double ty, double tz,
 """
 
 
+def _p2p_lines(source_order, field, s):
+    """(declarations, [potential, fx, fy, fz]) of one source of strength s(i) at displacement (x, y, z)."""
+    lines = ["double Rinv = 1.0 / sqrt(x*x + y*y + z*z);"]
+    if source_order == 0:
+        out = [f"Rinv*{s(0)}"]
+        if field:
+            lines.append(f"double Ftmp0 = Rinv*Rinv*Rinv*{s(0)};")
+            out += [f"Ftmp0*{v}" for v in "xyz"]
+        return lines, out
+    lines += ["double Ftmp0 = Rinv*Rinv*Rinv;", f"double Ftmp1 = x*{s(0)} + y*{s(1)} + z*{s(2)};"]
+    out = ["-Ftmp0*Ftmp1"]
+    if field:
+        lines.append("double Ftmp2 = 3.0*Rinv*Rinv*Ftmp1;")
+        out += [f"Ftmp0*({s(i)} - Ftmp2*{v})" for i, v in enumerate("xyz")]
+    return lines, out
+
+
+def _p2p_batch(source_order, field):
+    """Text of P2P_batch for any source but charges with a field (_P2P_BATCH). S holds the components of a
+    source together, S[3*u + i]."""
+    lines, out = _p2p_lines(source_order, field, (lambda i: "S[u]") if source_order == 0 else
+                            (lambda i: f"S[3*u + {i}]"))
+    acc = [f"facc{i}" for i in range(len(out))]
+    head = _P2P_BATCH[:_P2P_BATCH.index("    double facc0")]
+    return (head + "    double " + ", ".join(f"{a} = 0.0" for a in acc) + ";\n"
+            + f"#pragma omp simd reduction(+:{','.join(acc)})\n"
+            + "    for (size_t u = begin; u < end; u++) {\n"
+            + "".join(f"        double {v} = t{v} - s{v}[u];\n" for v in "xyz")
+            + "".join(f"        {line}\n" for line in lines)
+            + "".join(f"        {a} += {e};\n" for a, e in zip(acc, out)) + "    }\n"
+            + "".join(f"    F[{i}] += {a};\n" for i, a in enumerate(acc)) + "}\n")
+
+
 def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", language="c",
                      include_dir=None, src_dir=None, pmin=1, max_unroll=DEFAULT_MAX_UNROLL, orders=None,
-                     prefix="", planar=False):
+                     prefix="", planar=False, source_order=0, field=True):
     """Write <name>.h and <name>.c (or .cpp) with the SH operators for p = pmin..order-1
     (the same convention as fmmgen.generate_code: FMMGEN_MAXORDER = order is exclusive).
 
@@ -794,6 +893,8 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
     M2Lxy_p is the plain double sum: the rotation-based M2L has no planar form, because rotating an in-plane
     displacement onto the z axis destroys the parity structure.
 
+    source_order: 0 for charges, 1 for dipoles. field: False for the potential only. Neither has a planar form.
+
     Returns a report dict (paths, orders, functions, generated size)."""
     if language not in ("c", "c++"):
         raise ValueError("language must be 'c' or 'c++'")
@@ -803,6 +904,10 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
         raise ValueError("trunc must be 'box' or 'total'")
     if prefix and not prefix.replace("_", "a").isalnum():
         raise ValueError("prefix must be a valid C identifier fragment")
+    if source_order not in (0, 1):
+        raise ValueError("source_order must be 0 (charges) or 1 (dipoles)")
+    if planar and (source_order != 0 or not field):
+        raise ValueError("the planar operators are for charges, with the field")
     if orders is not None:
         orders = sorted(set(orders))
         if not orders or orders[0] < 1:
@@ -823,6 +928,7 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
     orders = list(range(pmin, pmax + 1)) if orders is None else orders
     pf = prefix
     total = 1 if trunc == "total" else 0
+    ev = "" if field else "_potential"
 
     macros, body, rot_setup, rot_apply = _split_code()
     src = [f'#include "{name}.h"', "#include <math.h>", "#include <stddef.h>",
@@ -839,7 +945,8 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
     m = "FMMGEN_" + (prefix.upper().rstrip("_") + "_" if prefix else "")
     hdr = ["#pragma once", "#include <stddef.h>", _RESTRICT.rstrip(),
            f"#define {m}MINORDER {pmin}", f"#define {m}MAXORDER {order}",
-           f"#define {m}SOURCEORDER 0", f"#define {m}SOURCESIZE 1", f"#define {m}OUTPUTSIZE 4",
+           f"#define {m}SOURCEORDER {source_order}", f"#define {m}SOURCESIZE {3 if source_order else 1}",
+           f"#define {m}OUTPUTSIZE {4 if field else 1}",
            f"#define {m}SPHERICAL 1",
            f"/* (p+1)^2 reals per expansion; index by order p. {m}ROTSIZE: doubles per rotation table. */",
            f"static const size_t {m}MULTIPOLESIZE[] = {{{sizes_list}}};",
@@ -882,17 +989,18 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
                  "double * FMMGEN_RESTRICT L) {{\n    ")
     for p in orders:
         if unroll:
-            for fname, lines in unrolled_function_bodies(p, trunc).items():
+            for fname, lines in unrolled_function_bodies(p, trunc, source_order, field).items():
                 a, b = _ARGS[fname.rsplit("_", 1)[0]]
                 src.append(_fn(pf + fname, a, b, lines))
             src.append(setup_fn.format(p=p, P=pf))
             src.append(apply_sig.format(p=p, P=pf) + "\n    ".join(_emit_rot_apply(p, trunc)) + "\n}\n")
         else:
-            src.append(_fn(f"{pf}S2M_{p}", "S", "M", [f"sh_s2m({p}, x, y, z, S[0], M);"]))
+            s2m = f"sh_s2m_dipole({p}, x, y, z, S, M);" if source_order else f"sh_s2m({p}, x, y, z, S[0], M);"
+            src.append(_fn(f"{pf}S2M_{p}", "S", "M", [s2m]))
             src.append(_fn(f"{pf}M2M_{p}", "M", "Ms", [f"sh_m2m({p}, x, y, z, M, Ms);"]))
             src.append(_fn(f"{pf}L2L_{p}", "L", "Ls", [f"sh_l2l({p}, x, y, z, L, Ls);"]))
-            src.append(_fn(f"{pf}L2P_{p}", "L", "F", [f"sh_l2p({p}, x, y, z, L, F);"]))
-            src.append(_fn(f"{pf}M2P_{p}", "M", "F", [f"sh_m2p({p}, x, y, z, M, F);"]))
+            src.append(_fn(f"{pf}L2P_{p}", "L", "F", [f"sh_l2p{ev}({p}, x, y, z, L, F);"]))
+            src.append(_fn(f"{pf}M2P_{p}", "M", "F", [f"sh_m2p{ev}({p}, x, y, z, M, F);"]))
             src.append(_fn(f"{pf}M2Lplain_{p}", "M", "L", [f"sh_m2l_plain({p}, {total}, x, y, z, M, L);"]))
             src.append(setup_fn.format(p=p, P=pf))
             src.append(apply_sig.format(p=p, P=pf) + f"sh_m2l_rot_apply({p}, {total}, Dt, M, L);\n}}\n")
@@ -910,11 +1018,10 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
                                    ("M2Pxy", "M", "F", f"sh_m2p_planar({p}, x, y, M, F);")):
                 src.append(_fn(f"{pf}{nm}_{p}", a, b, ["(void)z;", call]))
 
-    src.append(_fn(f"{pf}P2P", "S", "F", [
-        "double Rinv = 1.0 / sqrt(x*x + y*y + z*z);",
-        "double Ftmp0 = Rinv*Rinv*Rinv*S[0];",
-        "F[0] += Rinv*S[0];", "F[1] += Ftmp0*x;", "F[2] += Ftmp0*y;", "F[3] += Ftmp0*z;"]))
-    src.append(_P2P_BATCH.replace("void P2P_batch(", f"void {pf}P2P_batch(", 1))
+    lines, out = _p2p_lines(source_order, field, lambda i: f"S[{i}]")
+    src.append(_fn(f"{pf}P2P", "S", "F", lines + [f"F[{i}] += {e};" for i, e in enumerate(out)]))
+    batch = _P2P_BATCH if source_order == 0 and field else _p2p_batch(source_order, field)
+    src.append(batch.replace("void P2P_batch(", f"void {pf}P2P_batch(", 1))
     if planar:
         src.append(_fn(f"{pf}P2Pxy", "S", "F", ["(void)z;"] + _P2P_PLANAR.split("\n    ")))
         src.append(_P2P_BATCH_PLANAR.replace("void P2P_batchxy(", f"void {pf}P2P_batchxy(", 1))
