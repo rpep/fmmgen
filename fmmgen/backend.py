@@ -216,20 +216,23 @@ class SphericalBackend(Backend):
     def supports(self, problem):
         if not _is_laplace(problem.kernel):
             return False, "only the three-dimensional Laplace kernel 1/r"
-        if problem.source_order != 0 or problem.nchannels != 1:
-            return False, "charges only (source_order 0, one channel)"
-        if not (problem.potential and problem.field):
-            return False, "always computes the potential and the field"
+        if problem.source_order not in (0, 1) or problem.nchannels != 1:
+            return False, "charges or dipoles only (source_order 0 or 1, one channel)"
+        if not problem.potential:
+            return False, "always computes the potential"
         return True, ""
 
     def layout(self, problem, p, variant="full"):
         if p < 1:
             raise ValueError("order must be >= 1")
+        source, out = 3 if problem.source_order else 1, 4 if problem.field else 1
         if variant == "planar":
+            if problem.source_order != 0 or not problem.field:
+                raise ValueError("the spherical planar variant is for charges, with the field")
             return Layout((p + 1) * (p + 2) // 2, (p + 1) * (p + 2) // 2, 1, 4)
         if variant != "full":
             raise ValueError(f"the spherical backend has no {variant!r} variant")
-        return Layout((p + 1) ** 2, (p + 1) ** 2, 1, 4)
+        return Layout((p + 1) ** 2, (p + 1) ** 2, source, out)
 
     def generate(self, problem, order, name, orders=None, language="c", prefix="", compress=False, planar=False,
                  **options):
@@ -243,13 +246,14 @@ class SphericalBackend(Backend):
         orders = sorted(orders) if orders is not None else list(range(1, order + 1))
         opts = {k: v for k, v in options.items() if k not in self._IGNORED}
         report = generate_sh_code(max(orders) + 1, name, orders=orders, language=language, prefix=prefix,
-                                  planar=planar, **opts)
+                                  planar=planar, source_order=problem.source_order, field=problem.field, **opts)
         files = [os.path.basename(report["header"]), os.path.basename(report["source"])]
         info = {"m2l": opts.get("m2l", "plain"), "trunc": opts.get("trunc", "box"), "unroll": report["unroll"],
                 "planar": planar, "rotation_table_size": {p: rot_size(p) for p in orders}}
         variants = {"planar": {p: self.layout(problem, p, "planar").__dict__ for p in orders}} if planar else {}
-        return Manifest(self.name, problem.kernel.name, language, orders, 0, 1, list(self.tiers), files,
-                        report["functions"], {p: self.layout(problem, p).__dict__ for p in orders},
+        return Manifest(self.name, problem.kernel.name, language, orders, problem.source_order, 1,
+                        list(self.tiers), files, report["functions"],
+                        {p: self.layout(problem, p).__dict__ for p in orders},
                         list(self.dependencies), prefix=prefix, options=info, variants=variants)
 
 

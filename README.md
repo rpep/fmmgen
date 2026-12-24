@@ -316,7 +316,7 @@ for, and listed with their layouts under `variants` in the manifest:
 `FMMGEN_MAXORDER` is an exclusive bound in both generators, so a driver loops
 `order < FMMGEN_MAXORDER`.
 
-The spherical-harmonic backend (`backend="spherical"`, Laplace charges only) uses (p+1)^2 real coefficients
+The spherical-harmonic backend (`backend="spherical"`, Laplace charges or dipoles) uses (p+1)^2 real coefficients
 per expansion, an O(p^4) M2L or an O(p^3) rotation-based one (`m2l="rotation"`, or the cached
 `M2Lrot_setup_p`/`M2Lrot_apply_p` pair for a uniform tree), and keeps improving at orders where the Cartesian
 operators are impractical to generate. In our single-thread micro-benchmarks (worst-case geometry, signed
