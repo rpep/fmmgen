@@ -41,6 +41,7 @@ uint32_t count32(size_t n) {
 
 struct VulkanKIFMM::Impl {
   std::shared_ptr<Context> vk = shared_context();
+  Timers timers{*vk};
   const FmmgenKifmmOrder *shaders = nullptr;
   Octree tree;
   Lists lists;
@@ -108,7 +109,7 @@ struct VulkanKIFMM::Impl {
   // -- recording ----------------------------------------------------------------
 
   template <typename Body>
-  void record(Body body) {
+  void record(const char *stage, Body body) {
     VkCommandBufferAllocateInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     info.commandPool = vk->commands;
     info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -118,8 +119,10 @@ struct VulkanKIFMM::Impl {
     commands.push_back(c);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     check(vkBeginCommandBuffer(c, &begin), "vkBeginCommandBuffer");
+    const uint32_t timer = timers.begin(c, stage);
     body(c);
     barrier(c);
+    timers.end(c, timer);
     check(vkEndCommandBuffer(c), "vkEndCommandBuffer");
   }
 
@@ -157,7 +160,7 @@ struct VulkanKIFMM::Impl {
 
   //! One command buffer per range of targets with about PER_SUBMIT interactions, given those of a target of each leaf.
   template <typename Body>
-  void record_bodies(const std::vector<double> &cost, Body body) {
+  void record_bodies(const char *stage, const std::vector<double> &cost, Body body) {
     size_t first = 0, last = 0;
     double work = 0.0;
     for (size_t row = 0; row < lists.leaves.size(); row++) {
@@ -168,12 +171,12 @@ struct VulkanKIFMM::Impl {
         last += take;
         work += (double)take * cost[row];
         if (work + cost[row] <= PER_SUBMIT) continue;
-        record([&](VkCommandBuffer c) { body(c, first, last); });
+        record(stage, [&](VkCommandBuffer c) { body(c, first, last); });
         first = last;
         work = 0.0;
       }
     }
-    if (first < last) record([&](VkCommandBuffer c) { body(c, first, last); });
+    if (first < last) record(stage, [&](VkCommandBuffer c) { body(c, first, last); });
   }
 
   // -- descriptions of the work ---------------------------------------------------
@@ -262,7 +265,7 @@ struct VulkanKIFMM::Impl {
       up = buffer(tree.cells.size() * row_bytes, Memory::Device);
       down = buffer(tree.cells.size() * row_bytes, Memory::Device);
     }
-    record([&](VkCommandBuffer c) {
+    record("clear", [&](VkCommandBuffer c) {
       clear(c, results);
       if (far) clear(c, up), clear(c, down);
     });
@@ -283,7 +286,7 @@ struct VulkanKIFMM::Impl {
     for (uint32_t row = 0; row < cost.size(); row++)
       for (uint32_t i = lists.near.offsets[row]; i < lists.near.offsets[row + 1]; i++)
         cost[row] += tree.cells[lists.near.values[i]].bodies.size();
-    record_bodies(cost, [&](VkCommandBuffer c, size_t first, size_t last) {
+    record_bodies("P2P", cost, [&](VkCommandBuffer c, size_t first, size_t last) {
       use(c, p2p, set);
       dispatch(c, p2p, Push{}, first, last);
     });
@@ -355,7 +358,7 @@ struct VulkanKIFMM::Impl {
     const VkDescriptorSet s2m = bind(to_surface, {patch_table, patch_block_table, sources, points, scratch_a});
     const auto s2m1_sets = bind_translate(scratch_a, scratch_b), s2m2_sets = bind_translate(scratch_b, up);
     const auto m2m_sets = bind_translate(up, up);
-    record([&](VkCommandBuffer c) {
+    record("P2M, M2M", [&](VkCommandBuffer c) {
       clear(c, scratch_a);
       barrier(c);
       use(c, to_surface, s2m);
@@ -377,7 +380,7 @@ struct VulkanKIFMM::Impl {
 
     if (!lists.cells.empty()) {
       const VkDescriptorSet p2l = bind(to_surface, {patch_table, patch_block_table, sources, points, down});
-      record([&](VkCommandBuffer c) {
+      record("P2L", [&](VkCommandBuffer c) {
         use(c, to_surface, p2l);
         Push push{};
         push.alpha = (float)INNER;
@@ -395,7 +398,7 @@ struct VulkanKIFMM::Impl {
     const auto l2l_sets = bind_translate(down, down);
     const auto l2p1_sets = bind_translate(down, scratch_a), l2p2_sets = bind_translate(scratch_a, scratch_b);
     const VkDescriptorSet l2p = bind(to_points, {targets, own_offsets, own_entries, points, scratch_b, results});
-    record([&](VkCommandBuffer c) {
+    record("L2L, L2P", [&](VkCommandBuffer c) {
       for (const TermRange &r : l2l) {
         run_terms(c, l2l_sets, r, true);
         barrier(c);
@@ -420,7 +423,7 @@ struct VulkanKIFMM::Impl {
       }
       Buffer offsets = table(lists.far.offsets), entry_table = table(entries);
       const VkDescriptorSet m2p = bind(to_points, {targets, offsets, entry_table, points, up, results});
-      record_bodies(cost, [&](VkCommandBuffer c, size_t first, size_t last) {
+      record_bodies("M2P", cost, [&](VkCommandBuffer c, size_t first, size_t last) {
         use(c, to_points, m2p);
         Push push{};
         push.alpha = (float)INNER;
@@ -462,7 +465,7 @@ struct VulkanKIFMM::Impl {
     for (const auto &f : op->factors)
       product_sets.push_back(bind(product, {neighbour_table, table(f), source_spectra, target_spectra}));
 
-    for (const Batch &b : plan.batches) record([&](VkCommandBuffer c) {
+    for (const Batch &b : plan.batches) record("M2L", [&](VkCommandBuffer c) {
       use(c, forward, forward_set);
       groups(c, forward, Push{b.source, b.sources, {}, 0, 0}, 8 * b.sources, op->modes);
       barrier(c);
@@ -477,6 +480,7 @@ struct VulkanKIFMM::Impl {
   }
 
   void solve(const double *q, double *F) {
+    timers.start();
     const size_t n = tree.original.size();
     double most = 0.0;
     #pragma omp parallel for reduction(max:most)
@@ -491,6 +495,7 @@ struct VulkanKIFMM::Impl {
     }
 
     // One submission per command buffer: the driver's time limit applies to each.
+    timers.cpu("upload sources");
     std::vector<VkSubmitInfo> infos(commands.size(), VkSubmitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO});
     for (size_t i = 0; i < infos.size(); i++) {
       infos[i].commandBufferCount = 1;
@@ -499,6 +504,7 @@ struct VulkanKIFMM::Impl {
     check(vkQueueSubmit(vk->queue, (uint32_t)infos.size(), infos.data(), fence), "vkQueueSubmit");
     check(vkWaitForFences(vk->device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     check(vkResetFences(vk->device, 1, &fence), "vkResetFences");
+    timers.cpu("wait for the GPU");
 
     // The shaders sum H G(H d), and all derivatives are with respect to d = r / H.
     const double potential = most * std::pow(tree.H, -1 - FMMGEN_KIFMM_SOURCE_ORDER), field = potential / tree.H;
@@ -508,6 +514,8 @@ struct VulkanKIFMM::Impl {
       for (uint32_t k = 0; k < 4; k++)
         for (uint32_t c = 0; c < NC; c++)
           F[(4 * (size_t)tree.target_original[m] + k) * NC + c] = r[(m * NC + c) * 4 + k] * (k ? field : potential);
+    timers.cpu("download");
+    timers.report();
   }
 };
 

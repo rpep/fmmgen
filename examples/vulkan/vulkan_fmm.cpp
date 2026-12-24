@@ -55,6 +55,7 @@ template <int D>
 struct VulkanFMM<D>::Impl {
   Tree<D> &tree;
   std::shared_ptr<Context> vk = shared_context();
+  Timers timers{*vk};
   const FmmgenVulkanM2L *op = nullptr;
   double H;                      // half-width of the root cell
   std::vector<double> h;         // of each cell, relative to H
@@ -190,9 +191,11 @@ struct VulkanFMM<D>::Impl {
     std::memset(F.data, 0, 4 * nt * FMMGEN_OUTPUTSIZE);
     const uint32_t most = vk->properties.limits.maxComputeWorkGroupCount[0];
     const double product = (double)(op->msize * op->lsize);
-    vk->record(m2l, split(order.size(), M2L_PER_SUBMIT, most, [&](size_t i) { return product * (double)count(order[i]); }));
+    vk->record(m2l, split(order.size(), M2L_PER_SUBMIT, most, [&](size_t i) { return product * (double)count(order[i]); }),
+               timers, "M2L");
     const uint32_t *leaf_of = leaf.as<uint32_t>();
-    vk->record(p2p, split(nt, P2P_PER_SUBMIT, most, [&](size_t m) { return targets[leaf_of[m]]; }, tree.separate));
+    vk->record(p2p, split(nt, P2P_PER_SUBMIT, most, [&](size_t m) { return targets[leaf_of[m]]; }, tree.separate),
+               timers, "P2P");
   }
 
   //! What brings a kernel with extreme values, such as one in SI units, within the range of a float.
@@ -209,6 +212,7 @@ struct VulkanFMM<D>::Impl {
     const size_t nc = t.cells.size(), np = t.particles.size();
     const size_t ms = op->msize, ls = op->lsize;
     const int s = FMMGEN_SOURCEORDER;
+    timers.start();
     t.refresh_sources();
 
     double Smax = 0.0;
@@ -220,6 +224,7 @@ struct VulkanFMM<D>::Impl {
     #pragma omp parallel for
     for (size_t i = 0; i < np * FMMGEN_SOURCESIZE; i++) gpu_S[i] = (float)(src[i] / Smax);
     vk->submit(p2p);
+    timers.cpu("upload sources");
 
     const double *bx = t.body[0].data(), *by = t.body[1].data();
     const double *bz = coordinate_z(t, t.body);
@@ -238,9 +243,11 @@ struct VulkanFMM<D>::Impl {
         for (size_t k = 0; k < ms; k++) M.as<float>()[c*ms + k] = (float)(t.cells[c].M[k] * scale[op->mdegree[k]]);
       }
     }
+    timers.cpu("P2M, M2M, upload M");
     vk->submit(m2l);
     vk->wait(p2p);
     vk->wait(m2l);
+    timers.cpu("wait for the GPU");
 
     // Without a field the output is the potential alone, and without a potential it is the field alone.
     const double unscaled = Smax / factor, potential = unscaled / H_pow[s + 1], field = unscaled / H_pow[s + 2];
@@ -262,6 +269,8 @@ struct VulkanFMM<D>::Impl {
       evaluate_L2P<D>(t.cells, tx, ty, tz, t.Fm.data(), t.ncrit, t.order);
     }
     t.scatter_output(t.Fm.data(), out);
+    timers.cpu("download, L2L, L2P");
+    timers.report();
   }
 
   static const double *coordinate_z(const Tree<3> &, const std::array<std::vector<double>, 3> &x) { return x[2].data(); }
