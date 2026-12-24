@@ -265,6 +265,8 @@ operators:
 - `jobs=N` (0 for all CPUs) builds and prints the operators in parallel worker processes.
 - `split=True` writes each operator to its own file, `<name>_<operator>.cpp` (for example
   `operators_M2L_8.cpp`), so `make -j` can compile them concurrently; `<name>.cpp` keeps only the order-dispatch wrappers.
+  It works for every C and C++ generator: also `generate_kernel_code`, and the spherical backend with
+  `unroll=True` (its loop code is one small file). The manifest of `generate` lists the files.
 - `cache_dir` stores each order's generated text (JSON), so raising `order` only generates the new
   orders. The default, `"auto"`, uses a private per-user directory in the system temporary
   directory (`fmmgen-<uid>`); give a path to use another, or `None` to turn caching off.

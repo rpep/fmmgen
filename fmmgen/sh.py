@@ -39,11 +39,14 @@ generation time, like the Cartesian output. Code size grows like p^5 for the
 plain M2L; `max_unroll` (default 10) refuses larger orders. The rotation
 builder (Ivanic-Ruedenberg recurrence) stays a loop in both modes.
 """
+import logging
 import os
 
 import numpy as np
 
 from . import sh_math as sm
+
+logger = logging.getLogger(name="fmmgen")
 
 DEFAULT_MAX_UNROLL = 10
 
@@ -877,7 +880,7 @@ def _p2p_batch(source_order, field):
 
 def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", language="c",
                      include_dir=None, src_dir=None, pmin=1, max_unroll=DEFAULT_MAX_UNROLL, orders=None,
-                     prefix="", planar=False, source_order=0, field=True):
+                     prefix="", planar=False, source_order=0, field=True, split=False):
     """Write <name>.h and <name>.c (or .cpp) with the SH operators for p = pmin..order-1
     (the same convention as fmmgen.generate_code: FMMGEN_MAXORDER = order is exclusive).
 
@@ -894,6 +897,10 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
     displacement onto the z axis destroys the parity structure.
 
     source_order: 0 for charges, 1 for dipoles. field: False for the potential only. Neither has a planar form.
+
+    split: with unroll=True, write each unrolled operator to its own file, <name>_<operator>.c (or .cpp), so that
+    make -j can compile them in parallel; <name>.c keeps the rest. Ignored with a warning for loop code, which is
+    one small file that compiles quickly.
 
     Returns a report dict (paths, orders, functions, generated size)."""
     if language not in ("c", "c++"):
@@ -922,6 +929,9 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
         raise ValueError(
             f"unroll=True with p up to {pmax} > max_unroll={max_unroll}: straight-line code grows like p^5 "
             "(see fmmgen/sh.py); use unroll=False or raise max_unroll explicitly")
+    if split and not unroll:
+        logger.warning("split is ignored for the spherical backend's loop code (unroll=False)")
+        split = False
     include_dir = include_dir or "."
     src_dir = src_dir or include_dir
     ext = "c" if language == "c" else "cpp"
@@ -987,13 +997,22 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
                 "{{\n    sh_rot_setup({p}, x, y, z, Dt);\n}}\n")
     apply_sig = ("void {P}M2Lrot_apply_{p}(const double * FMMGEN_RESTRICT Dt, const double * FMMGEN_RESTRICT M, "
                  "double * FMMGEN_RESTRICT L) {{\n    ")
+    chunks = []  # (function name, code) of the operators that get their own file
+
+    def add_unrolled(fname, code):
+        if split:
+            chunks.append((fname, code))
+        else:
+            src.append(code)
+
     for p in orders:
         if unroll:
             for fname, lines in unrolled_function_bodies(p, trunc, source_order, field).items():
                 a, b = _ARGS[fname.rsplit("_", 1)[0]]
-                src.append(_fn(pf + fname, a, b, lines))
+                add_unrolled(pf + fname, _fn(pf + fname, a, b, lines))
             src.append(setup_fn.format(p=p, P=pf))
-            src.append(apply_sig.format(p=p, P=pf) + "\n    ".join(_emit_rot_apply(p, trunc)) + "\n}\n")
+            add_unrolled(f"{pf}M2Lrot_apply_{p}",
+                         apply_sig.format(p=p, P=pf) + "\n    ".join(_emit_rot_apply(p, trunc)) + "\n}\n")
         else:
             s2m = f"sh_s2m_dipole({p}, x, y, z, S, M);" if source_order else f"sh_s2m({p}, x, y, z, S[0], M);"
             src.append(_fn(f"{pf}S2M_{p}", "S", "M", [s2m]))
@@ -1040,6 +1059,15 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
     text = "\n".join(src)
     with open(cpath, "w") as f:
         f.write(text)
+    from .writer import _remove_split_files
+
+    _remove_split_files(os.path.join(src_dir, name), ext, pf)
+    sources = [cpath]
+    for fname, code in chunks:
+        sources.append(os.path.join(src_dir, f"{name}_{fname}.{ext}"))
+        with open(sources[-1], "w") as f:
+            f.write(f'#include "{name}.h"\n#include <math.h>\n\n' + code)
+        text += code
     functions = [f"{pf}{nm}_{p}" for p in orders for nm in ("S2M", "M2M", "M2L", "L2L", "L2P", "M2P", "M2Lplain",
                                                               "M2Lrot", "M2Lrot_setup", "M2Lrot_apply")]
     if planar:
@@ -1049,5 +1077,5 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
                                          "M2Lrot")]
     if planar:
         functions += [f"{pf}{nm}xy" for nm in ("S2M", "M2M", "M2L", "L2L", "L2P", "M2P")]
-    return {"header": hpath, "source": cpath, "orders": orders, "unroll": unroll, "functions": functions,
-            "lines": text.count("\n"), "bytes": len(text)}
+    return {"header": hpath, "source": cpath, "sources": sources, "orders": orders, "unroll": unroll,
+            "functions": functions, "lines": text.count("\n"), "bytes": len(text)}

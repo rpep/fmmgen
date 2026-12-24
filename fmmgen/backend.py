@@ -191,10 +191,14 @@ class CartesianBackend(Backend):
             files += shader_files(name, [f"M2L{v}_{p}" for p in orders
                                          for v in [""] + ["c"] * bool(compress) + ["xy"] * bool(planar)]
                                   + [f"P2P{v}{a}" for v in [""] + ["xy"] * bool(planar) for a in ("", "_accurate")])
-        ops = ["S2M", "M2M", "M2L", "L2L", "L2P", "M2P"]
+        ops = ["S2M", "M2M", "M2L", "L2L", "L2P", "M2P", "P2P"]
+        ops = [o for o in ops if o in options.get("operators", ops)]
         suffixes = [""] + (["c"] if compress else []) + (["xy"] if planar else [])
-        functions = [f"{prefix}{o}{sfx}_{p}" for p in orders for o in ops for sfx in suffixes]
-        functions += [f"{prefix}{o}{sfx}" for o in ("P2P", "P2P_batch") for sfx in [""] + (["xy"] if planar else [])]
+        functions = [f"{prefix}{o}{sfx}_{p}" for p in orders for o in ops if o != "P2P" for sfx in suffixes]
+        functions += [f"{prefix}{o}{sfx}" for o in ("P2P", "P2P_batch") if "P2P" in ops
+                      for sfx in [""] + (["xy"] if planar else [])]
+        if options.get("split"):
+            files += [f"{name}_{f}.{ext[1]}" for f in functions]
         return Manifest(self.name, problem.kernel.name, language, orders, problem.source_order, problem.nchannels,
                         list(self.tiers), files, functions,
                         {p: self.layout(problem, p).__dict__ for p in orders}, list(self.dependencies), prefix=prefix,
@@ -258,7 +262,7 @@ class SphericalBackend(Backend):
         opts = {k: v for k, v in options.items() if k not in self._IGNORED}
         report = generate_sh_code(max(orders) + 1, name, orders=orders, language=language, prefix=prefix,
                                   planar=planar, source_order=problem.source_order, field=problem.field, **opts)
-        files = [os.path.basename(report["header"]), os.path.basename(report["source"])]
+        files = [os.path.basename(f) for f in [report["header"]] + report["sources"]]
         info = {"m2l": opts.get("m2l", "plain"), "trunc": opts.get("trunc", "box"), "unroll": report["unroll"],
                 "planar": planar, "rotation_table_size": {p: rot_size(p) for p in orders}}
         variants = {"planar": {p: self.layout(problem, p, "planar").__dict__ for p in orders}} if planar else {}
