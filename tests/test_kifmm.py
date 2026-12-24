@@ -60,7 +60,7 @@ def test_complex_kernels_are_refused_by_the_cartesian_backend(tmp_path):
     (dict(orders=(1, 4)), ValueError), (dict(orders=(11,)), ValueError),
     (dict(orders=(17,), targets="cpu"), ValueError), (dict(compress=True), ValueError),
     (dict(prefix="a_"), NotImplementedError), (dict(language="fortran"), NotImplementedError),
-    (dict(targets="cuda"), ValueError), (dict(source_order=1), ValueError),
+    (dict(targets="cuda"), ValueError), (dict(nchannels=2), ValueError),
 ])
 def test_unsupported_requests_write_nothing(tmp_path, kw, error):
     with pytest.raises(error):
@@ -78,6 +78,13 @@ def test_manifest_and_stale_shaders(tmp_path):
     # sin and cos of Vulkan are too inaccurate, and pow() of a negative base is undefined.
     kernel = (tmp_path / "ops_KI_P2P.comp").read_text().split("VALUE kernelValue")[1]
     assert not any(f in kernel for f in ("sin(", "cos(", "pow("))
+
+
+def test_multipole_layout(tmp_path):
+    man = generate(tmp_path, helmholtz(2.0), source_order=2, targets=("cpu", "vulkan"))
+    assert man.layouts[4]["source"] == 12 and man.source_order == 2
+    assert "NUMBERS = 12u" in (tmp_path / "ops_KI_P2P.comp").read_text()
+    assert "FMMGEN_KIFMM_SOURCES 6 " in (tmp_path / "ops_kifmm.h").read_text()
 
 
 def test_the_cpu_needs_no_shaders(tmp_path):
@@ -243,8 +250,8 @@ def test_options_of_fmm(solver):
         fmm.build(x, theta=0.5)
     with pytest.raises(ValueError, match="Barnes-Hut"):
         fmm.build(x)(q, method="barnes-hut")
-    with pytest.raises(ValueError, match="source_order=0"):
-        solver("laplace", source_order=1)
+    with pytest.raises(ValueError, match="dim=3"):
+        solver("laplace", dim=2)
 
 
 def test_double_precision_on_the_cpu(solver):
@@ -255,3 +262,71 @@ def test_double_precision_on_the_cpu(solver):
         q = charges(name, 4000)
         for got, exact in zip(tree(q), tree(q, method="direct")):
             assert error(got, exact) < 3e-8
+
+
+# ----------------------------------------------------------------------------
+# Dipoles and higher multipoles
+# ----------------------------------------------------------------------------
+
+def moments(name, fmm, n):
+    q = np.random.default_rng(1).uniform(-1, 1, (n, fmm.source_size))
+    return q * (1 + 0.5j) if name == "helmholtz" else q
+
+
+@pytest.mark.parametrize("name, source_order", [("laplace", 1), ("laplace", 3), ("yukawa", 2), ("helmholtz", 1)])
+def test_multipoles(solver, name, source_order):
+    fmm = solver(name, source_order=source_order)
+    for shape, tolerance in (("cube", 5e-5), ("cluster", 5e-4)):
+        x = points(shape, 4000)
+        q = moments(name, fmm, len(x))
+        tree = fmm.build(x, ncrit=40)
+        for got, exact in zip(tree(q), tree(q, method="direct")):
+            assert error(got, exact) < tolerance
+
+
+@pytest.mark.parametrize("name, source_order", [("laplace", 3), ("yukawa", 1), ("yukawa", 2)])
+def test_multipoles_mean_the_same_as_in_the_cartesian_backend(solver, name, source_order):
+    x = points("cube", 300)
+    fmm = solver(name, source_order=source_order)
+    q = moments(name, fmm, len(x))
+    other = fmmgen.FMM(order=source_order + 1, kernel=KERNELS[name], source_order=source_order)
+    for a, b in zip(fmm.build(x)(q, method="direct"), other.build(x)(q, method="direct")):
+        assert error(a, b) < 1e-12
+
+
+def test_a_helmholtz_dipole_is_a_pair_of_charges(solver):
+    x, h = points("cube", 40), 1e-4
+    fmm = solver("helmholtz", source_order=1)
+    p = moments("helmholtz", fmm, len(x))
+    # A source multiplies the derivative with respect to the target, so to minus its own position.
+    pairs = [x] + [x + sign * h * np.eye(3)[d] for d in range(3) for sign in (-1, 1)]
+    q = np.concatenate([np.zeros(len(x))] + [-sign * p[:, d] / (2 * h) for d in range(3) for sign in (-1, 1)])
+    potential, field = solver("helmholtz").build(np.concatenate(pairs))(q, method="direct")
+    # Each dipole's own charges act at its position too: leave them out.
+    own = np.zeros((len(x), 4), dtype=complex)
+    for i in range(len(x)):
+        mine = np.arange(7) * len(x) + i
+        a, b = solver("helmholtz").build(np.concatenate(pairs)[mine])(q[mine], method="direct")
+        own[i] = a[0], *b[0]
+    a, b = fmm.build(x)(p, method="direct")
+    assert error(potential[:len(x)] - own[:, 0], a) < 1e-4
+    assert error(field[:len(x)] - own[:, 1:], b) < 1e-4
+
+
+@pytest.mark.parametrize("scale", [1e-9, 1e6])
+def test_multipoles_in_any_unit(solver, scale):
+    x = points("cube", 3000)
+    fmm = solver("laplace", source_order=2)
+    q = moments("laplace", fmm, len(x))
+    a, b = fmm.build(x, ncrit=40)(q), fmm.build(scale * x, ncrit=40)(1e-20 * q)
+    for one, other, power in zip(a, b, (3, 4)):
+        assert error(1e20 * scale**power * other, one) < 1e-5
+
+
+def test_close_multipoles_do_not_overflow(solver):
+    x = np.array([[0.0, 0, 0], [1e-6, 0, 0], [1, 1, 1], [-1, -1, -1]])
+    fmm = solver("laplace", source_order=2)
+    q = moments("laplace", fmm, len(x))
+    tree = fmm.build(x)
+    for got, exact in zip(tree(q), tree(q, method="direct")):
+        assert np.isfinite(got).all() and error(got, exact) < 1e-3

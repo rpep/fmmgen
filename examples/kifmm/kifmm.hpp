@@ -2,7 +2,7 @@
 #include <cstddef>
 #include <memory>
 
-/*! \brief Kernel-independent FMM for charges on the CPU, in double precision.
+/*! \brief Kernel-independent FMM for charges or multipoles on the CPU, in double precision.
 
     The same method as VulkanKIFMM, on the same tree. The constructor builds the
     tree and the translation matrices; solve can then be called many times. */
@@ -14,7 +14,8 @@ public:
   KIFMM(const KIFMM &) = delete;
   KIFMM &operator=(const KIFMM &) = delete;
 
-  //! Potential, then the three components of the field, per particle. With a complex kernel every
+  //! q: FMMGEN_KIFMM_SOURCES values per particle, one for charges, three for dipoles; F: potential, then the
+  //! three components of the field. With a complex kernel every
   //! number, in q as well as F, is a pair: real part, imaginary part.
   void solve(const double *q, double *F);
 

@@ -108,7 +108,7 @@ three-dimensional [kernel](#other-kernels), such as `fmmgen.kernel.yukawa(1.0)`,
 |---|---|---|---|
 | `"cartesian"` (default) | any | charges, dipoles, ... | CPU, GPU |
 | `"spherical"` | Laplace | charges | CPU |
-| `"kernel-independent"` | Laplace, Yukawa, Helmholtz | charges | CPU, GPU |
+| `"kernel-independent"` | Laplace, Yukawa, Helmholtz | charges, dipoles, ... | CPU, GPU |
 | `"interpolation"` | any real one | charges, dipoles, ... | CPU |
 
 Times for one solve and relative errors of the field, for 100000 random charges in a cube on an M2 Pro (8+4 CPU
@@ -126,6 +126,15 @@ cores, 19 GPU cores), with the best of the `ncrit` values tried:
 | interpolation, CPU | 6 | 46 ms, 1e-5 | 77 ms, 1e-5 |
 | interpolation, CPU | 8 | 88 ms, 4e-7 | 125 ms, 6e-7 |
 | interpolation, CPU | 12 | 121 ms, 2e-9 | 335 ms, 2e-9 |
+
+For 100000 random dipoles or quadrupoles (`source_order=1` or `2`), with the larger error of the potential and the field:
+
+| Backend | Order | Laplace, dipoles | Laplace, quadrupoles | Yukawa, dipoles |
+|---|---|---|---|---|
+| Cartesian, CPU | 6 | 276 ms, 3e-6 | 641 ms, 5e-8 | 878 ms, 2e-6 |
+| kernel-independent, CPU | 6 | 83 ms, 3e-6 | 103 ms, 2e-7 | 125 ms, 3e-6 |
+| Cartesian, GPU, `accurate=True` | 6 | 25 ms, 3e-6 | 37 ms, 4e-7 | 50 ms, 2e-6 |
+| kernel-independent, GPU | 6 | 9 ms, 8e-6 | 11 ms, 5e-6 | 10 ms, 6e-6 |
 
 The order means something different for each, so compare errors. `accurate` belongs to the Cartesian backend.
 
@@ -163,7 +172,8 @@ phi, field = waves(x, q + 0j)      # exp(i k r) / r: complex charges and results
 This is a different method, which represents each cell by densities on a surface around it ([Ying, Biros and Zorin,
 2004](https://github.com/rpep/fmmgen/blob/master/REFERENCES.md)) and does M2L by FFT. `order` is the number of points along an edge of that surface. On the CPU it runs from 2 to
 16, in double precision, and each step gains about a digit: 6 gives about 1e-6 and 16 about 1e-13. On a GPU every
-stage runs there, in single precision, and it stops at 10; errors level off at about 1e-6, which order 6 reaches.
+stage runs there, in single precision, and it stops at 10; errors level off at about 1e-6, which order 6 reaches. In
+strongly clustered points they can be 1e-5 to 1e-4, more so for higher multipoles.
 
 Helmholtz is for low frequencies: at order 6 the error was 1e-5 to 3e-5 with 3 wavelengths across the domain, and 1% to
 2% with 6; order 8 gave 1e-4 or better for the latter. Building a tree also computes translation matrices, for each

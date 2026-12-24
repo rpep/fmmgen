@@ -374,8 +374,8 @@ class FMM:
         "cartesian": Taylor expansions, for any kernel and source order.
         "spherical": spherical harmonics, for Laplace with charges on the CPU. Better at high accuracy.
         "kernel-independent": densities on a surface, for Laplace, `fmmgen.kernel.yukawa` and
-        `fmmgen.kernel.helmholtz` with charges. Its order means something else: it runs from 2 to 16, or to 10 with
-        target="vulkan", and 6 gives about 1e-6. With `helmholtz`, which is complex, so are the results.
+        `fmmgen.kernel.helmholtz`, with any source order. Its order means something else: it runs from 2 to 16,
+        or to 10 with target="vulkan", and 6 gives about 1e-6. With `helmholtz`, which is complex, so are the results.
         "interpolation": values on a grid, for any real kernel and source order on the CPU. Its order, from 2 to 12,
         is the number of grid points along an edge: 8 gives about 1e-6 and 12 about 1e-8.
 
@@ -406,9 +406,8 @@ class FMM:
             kernel = None
         kifmm = backend == "kernel-independent"
         if kifmm:
-            if source_order or dim != 3 or accurate:
-                raise ValueError("backend='kernel-independent' needs source_order=0 and dim=3, and has no accurate "
-                                 "option")
+            if dim != 3 or accurate:
+                raise ValueError("backend='kernel-independent' needs dim=3, and has no accurate option")
         if backend == "interpolation" and (dim != 3 or target != "cpu"):
             raise ValueError("backend='interpolation' needs dim=3 and target='cpu'")
         if backend == "spherical" and (kernel is not None or source_order or target != "cpu"):

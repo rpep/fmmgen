@@ -16,8 +16,9 @@ using namespace kifmm;
 namespace {
 
 constexpr uint32_t NC = FMMGEN_KIFMM_COMPONENTS;
+constexpr uint32_t NQ = FMMGEN_KIFMM_SOURCES * NC;   // numbers per source
 constexpr uint32_t FAR_LEVEL = 2;            // cells of coarser levels all touch, so they need no expansion
-constexpr double PER_SUBMIT = 4e9;           // interactions: see P2P_PER_SUBMIT in vulkan_fmm.cpp
+constexpr double PER_SUBMIT = 4e9 / (1 + FMMGEN_KIFMM_SOURCE_ORDER);   // interactions: see P2P_PER_SUBMIT in vulkan_fmm.cpp
 constexpr size_t SPECTRUM_BYTES = 1u << 28;  // M2L runs in batches whose spectra fit in this
 
 // As the shaders declare them.
@@ -253,7 +254,7 @@ struct VulkanKIFMM::Impl {
         targets.as<uint32_t>()[4 * (size_t)m + 3] = row;
       }
     }
-    sources = buffer(4 * n * (3 + NC), Memory::Upload);
+    sources = buffer(4 * n * (3 + NQ), Memory::Upload);
     results = buffer(16 * n * NC, Memory::ReadBack);
     if (far) {
       row_bytes = 4 * op->stride * NC;
@@ -473,14 +474,14 @@ struct VulkanKIFMM::Impl {
     const size_t n = tree.original.size();
     double most = 0.0;
     #pragma omp parallel for reduction(max:most)
-    for (size_t i = 0; i < n * NC; i++) most = std::max(most, std::abs(q[i]));
+    for (size_t i = 0; i < n * NQ; i++) most = std::max(most, std::abs(q[i]));
     if (most == 0.0) most = 1.0;
     float *const s = sources.as<float>();
     #pragma omp parallel for
     for (size_t m = 0; m < n; m++) {
-      float *to = s + m * (3 + NC);
+      float *to = s + m * (3 + NQ);
       for (int d = 0; d < 3; d++) to[d] = (float)tree.body[m][d];
-      for (uint32_t k = 0; k < NC; k++) to[3 + k] = (float)(q[NC * (size_t)tree.original[m] + k] / most);
+      for (uint32_t k = 0; k < NQ; k++) to[3 + k] = (float)(q[NQ * (size_t)tree.original[m] + k] / most);
     }
 
     // One submission per command buffer: the driver's time limit applies to each.
@@ -493,8 +494,8 @@ struct VulkanKIFMM::Impl {
     check(vkWaitForFences(vk->device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     check(vkResetFences(vk->device, 1, &fence), "vkResetFences");
 
-    // The shaders sum H G(H d) and minus its gradient with respect to d = r / H.
-    const double potential = most / tree.H, field = most / (tree.H * tree.H);
+    // The shaders sum H G(H d), and all derivatives are with respect to d = r / H.
+    const double potential = most * std::pow(tree.H, -1 - FMMGEN_KIFMM_SOURCE_ORDER), field = potential / tree.H;
     const float *const r = results.as<float>();
     #pragma omp parallel for
     for (size_t m = 0; m < n; m++)
