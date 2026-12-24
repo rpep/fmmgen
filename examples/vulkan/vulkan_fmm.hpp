@@ -16,7 +16,8 @@
 template <int D>
 class VulkanFMM {
 public:
-  explicit VulkanFMM(Tree<D> &tree);
+  //! accurate: use the P2P shader that carries positions as pairs of floats.
+  explicit VulkanFMM(Tree<D> &tree, bool accurate = false);
   ~VulkanFMM();
   VulkanFMM(const VulkanFMM &) = delete;
   VulkanFMM &operator=(const VulkanFMM &) = delete;

@@ -26,20 +26,24 @@ make -j VULKAN=1
 `VULKAN_PREFIX` says where the headers and loader are if they are neither in Homebrew nor on the
 compiler's default path. `FMMGEN_VK_DEVICE=1` picks another GPU by index.
 
-The GPU stages are single precision (Apple GPUs have no double precision), so errors stop falling with the
-order: for 20000 random charges, at about 2e-6 (potential) and 6e-6 (field), relative to the exact result.
+The GPU stages are single precision (Apple GPUs have no double precision), so there is a floor below which
+raising the order does not reduce the error. Nearly all of it comes from P2P, where rounded positions are
+subtracted. `--accurate` carries positions as pairs of floats in P2P, which lowers the floor of the field
+about 40 times. Relative L2 errors against the exact result, 20000 random charges, `--compress=1`:
 
-Times for one solve on an M2 Pro (8+4 CPU cores, 19 GPU cores), `--compress=1`, random charges:
-
-| Particles | Order | CPU | GPU |
+| Order | CPU field | `--gpu` | `--gpu --accurate` |
 |---|---|---|---|
-| 10000 | 4 | 8 ms | 4 ms |
-| 200000 | 4 | 359 ms | 46 ms |
-| 200000 | 6 | 399 ms | 64 ms |
-| 200000 | 8 | 499 ms | 189 ms |
-| 1000000 | 4 | 1680 ms | 186 ms |
-| 1000000 | 6 | 1968 ms | 274 ms |
+| 4 | 1.2e-5 | 1.4e-5 | 1.2e-5 |
+| 6 | 8.9e-7 | 6.8e-6 | 9.0e-7 |
+| 8 | 7.4e-8 | 6.8e-6 | 1.7e-7 |
 
-M2L slows down abruptly once an operator no longer fits in the GPU's registers. On this GPU that is
-at order 8 with `--compress=1`, and at order 6 without it; the uncompressed operators at order 8 are far
-slower than the CPU. Use `--compress=1` and an order of at most 7: single precision gains little beyond that.
+Times for one solve on an M2 Pro (8+4 CPU cores, 19 GPU cores), `--compress=1`:
+
+| Particles | Order | CPU | `--gpu` | `--gpu --accurate` |
+|---|---|---|---|---|
+| 10000 | 4 | 8 ms | 3 ms | 3 ms |
+| 10000 | 6 | 11 ms | 5 ms | 4 ms |
+| 10000 | 8 | 17 ms | 11 ms | 11 ms |
+| 200000 | 4 | 364 ms | 29 ms | 46 ms |
+| 200000 | 6 | 393 ms | 37 ms | 53 ms |
+| 200000 | 8 | 490 ms | 72 ms | 93 ms |

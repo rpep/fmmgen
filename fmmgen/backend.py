@@ -190,7 +190,7 @@ class CartesianBackend(Backend):
 
             files += shader_files(name, [f"M2L{v}_{p}" for p in orders
                                          for v in [""] + ["c"] * bool(compress) + ["xy"] * bool(planar)]
-                                  + ["P2P"] + ["P2Pxy"] * bool(planar))
+                                  + [f"P2P{v}{a}" for v in [""] + ["xy"] * bool(planar) for a in ("", "_accurate")])
         ops = ["S2M", "M2M", "M2L", "L2L", "L2P", "M2P"]
         suffixes = [""] + (["c"] if compress else []) + (["xy"] if planar else [])
         functions = [f"{prefix}{o}{sfx}_{p}" for p in orders for o in ops for sfx in suffixes]

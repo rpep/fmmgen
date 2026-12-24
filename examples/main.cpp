@@ -117,6 +117,7 @@ struct Args {
   double theta;
   bool nodirect;
   bool gpu;
+  bool accurate;
   bool compressed_set;
   int compressed;
   std::string filelabel;
@@ -287,7 +288,7 @@ int run(const Args &args) {
     std::unique_ptr<VulkanFMM<D>> gpu;
     if (args.gpu) {
       Timer setup;
-      gpu.reset(new VulkanFMM<D>(tree));
+      gpu.reset(new VulkanFMM<D>(tree, args.accurate));
       std::cout << "GPU = " << gpu->device_name() << ", setup = " << setup.elapsed() << " seconds." << std::endl;
       // The first solve on a new device also pays for one-off driver work.
       gpu->compute_field_fmm(F_approx.data());
@@ -368,6 +369,7 @@ int main(int argc, const char **argv) {
   args::HelpFlag help(parser, "help", "Display this help menu", {'h', "help"});
   args::Flag nodirect(parser, "Disable calculate direct", "Disables direct field calculation", {'d', "nodirect"});
   args::Flag gpu(parser, "gpu", "Run M2L and P2P on the GPU in single precision (needs a build with VULKAN=1, and type 0)", {'g', "gpu"});
+  args::Flag accurate(parser, "accurate", "With --gpu: reduce the single precision error of P2P, at some cost in speed", {"accurate"});
   args::ValueFlag<size_t> nparticles(parser, "nparticles", "The total number of particles", {'n', "nparticles"});
   args::ValueFlag<float> thet(parser, "theta", "The opening angle parameter which controls error", {'t', "theta"});
   args::ValueFlag<size_t> nc(parser, "ncrit", "The maximum number of particles in a cell", {"n", "ncrit"});
@@ -405,6 +407,7 @@ int main(int argc, const char **argv) {
   args_.type = typ ? args::get(typ) : 0;
   args_.nodirect = (bool)nodirect;
   args_.gpu = (bool)gpu;
+  args_.accurate = (bool)accurate;
   args_.compressed_set = (bool)compressed;
   args_.compressed = compressed ? args::get(compressed) : 0;
   args_.have_filelabel = (bool)filelabel;
@@ -416,6 +419,9 @@ int main(int argc, const char **argv) {
     throw std::runtime_error("Type must be either 0 (Fast Multipole) or 1 (Barnes-Hut)");
   }
 
+  if (args_.accurate && !args_.gpu) {
+    throw std::runtime_error("--accurate needs --gpu: the CPU solver is already double precision");
+  }
   if (args_.gpu && args_.type != 0) {
     throw std::runtime_error("--gpu supports only the Fast Multipole Method (type 0)");
   }

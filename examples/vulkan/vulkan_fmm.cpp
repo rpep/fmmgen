@@ -24,12 +24,16 @@ void check(VkResult r, const char *what) {
 
 constexpr uint32_t LOCAL_SIZE = 64;   // local_size_x of the generated shaders
 
-// Work per submission, in units of one source-target pair (P2P) or one
-// coefficient product (M2L). A desktop GPU driver kills a submission that runs
-// for a few seconds, so a large problem has to be cut up.
-constexpr double WORK_PER_SUBMIT = 4e9;
+// Work per submission: source-target pairs for P2P, coefficient products for
+// M2L. A desktop GPU driver kills a submission that runs for too long, so a
+// large problem has to be cut up. Not too finely, though: a submission lasts at
+// least as long as its slowest invocation, with the GPU mostly idle at the end.
+// These take some tens of milliseconds on an M2 Pro.
+constexpr double P2P_PER_SUBMIT = 4e9;
+constexpr double M2L_PER_SUBMIT = 2e10;
 
-struct Range { uint32_t first, last; };
+// Push constants. zero is there for the P2P shaders: see `opaque` in them.
+struct Range { uint32_t first, last, zero; };
 
 struct Buffer {
   VkBuffer buffer = VK_NULL_HANDLE;
@@ -316,17 +320,17 @@ std::shared_ptr<Context> shared_context() {
   return c;
 }
 
-//! Cut [0, n) into ranges of roughly WORK_PER_SUBMIT, given the work of each item.
+//! Cut [0, n) into ranges of roughly `budget`, given the work of each item.
 template <typename Work>
-std::vector<Range> split(size_t n, uint32_t max_groups, Work work) {
+std::vector<Range> split(size_t n, double budget, uint32_t max_groups, Work work) {
   std::vector<Range> out;
   const size_t most = (size_t)max_groups * LOCAL_SIZE;
   size_t first = 0;
   double sum = 0;
   for (size_t i = 0; i < n; i++) {
     sum += work(i);
-    if (sum >= WORK_PER_SUBMIT || i + 1 - first == most || i + 1 == n) {
-      if (sum > 0) out.push_back({(uint32_t)first, (uint32_t)(i + 1)});
+    if (sum >= budget || i + 1 - first == most || i + 1 == n) {
+      if (sum > 0) out.push_back({(uint32_t)first, (uint32_t)(i + 1), 0});
       first = i + 1;
       sum = 0;
     }
@@ -353,8 +357,8 @@ struct VulkanFMM<D>::Impl {
   Buffer M, L, S, F;
   Pipeline m2l, p2p;
 
-  explicit Impl(Tree<D> &t) : tree(t) {
-    try { create(); } catch (...) { release(); throw; }
+  Impl(Tree<D> &t, bool accurate) : tree(t) {
+    try { create(accurate); } catch (...) { release(); throw; }
   }
   ~Impl() { release(); }
 
@@ -371,14 +375,15 @@ struct VulkanFMM<D>::Impl {
     return owned.back();
   }
 
-  void create() {
+  void create(bool accurate) {
     const size_t nc = tree.cells.size(), np = tree.particles.size();
     narrow(np * FMMGEN_OUTPUTSIZE);
     const int variant = D == 2 ? FMMGEN_VK_PLANAR
                         : std::strcmp(fmm->name, "harmonic-compressed") == 0 ? FMMGEN_VK_COMPRESSED : FMMGEN_VK_FULL;
     for (const auto &e : fmmgen_vulkan_m2l) if (e.variant == variant && e.order == (int)tree.order) op = &e;
     const FmmgenVulkanP2P *near = nullptr;
-    for (const auto &e : fmmgen_vulkan_p2p) if (e.variant == (D == 2 ? FMMGEN_VK_PLANAR : FMMGEN_VK_FULL)) near = &e;
+    for (const auto &e : fmmgen_vulkan_p2p)
+      if (e.variant == (D == 2 ? FMMGEN_VK_PLANAR : FMMGEN_VK_FULL) && (e.accurate != 0) == accurate) near = &e;
     if (!op || !near) throw std::runtime_error("no Vulkan shaders were generated for this order and variant");
     narrow(nc * std::max(op->msize, op->lsize));
     if (op->msize != fmm->msize(tree.order))
@@ -390,6 +395,7 @@ struct VulkanFMM<D>::Impl {
     h.resize(nc);
 
     Buffer cell = buffer(16 * nc), body = buffer(16 * np), range = buffer(8 * nc), leaf = buffer(4 * np);
+    Buffer low = accurate ? buffer(16 * np) : Buffer();
     M = buffer(4 * nc * op->msize);
     L = buffer(4 * nc * op->lsize, true);
     S = buffer(4 * np * FMMGEN_SOURCESIZE);
@@ -410,7 +416,12 @@ struct VulkanFMM<D>::Impl {
       for (size_t m = k.body_offset; m < k.body_offset + k.nleaf; m++) {
         float *b = body.as<float>() + 4 * m;
         b[2] = b[3] = 0.0f;
-        for (int d = 0; d < D; d++) b[d] = (float)((tree.body[d][m] - k.centre[d]) / H);
+        for (int d = 0; d < D; d++) {
+          const double offset = (tree.body[d][m] - tree.cells[0].centre[d]) / H - (double)q[d];
+          b[d] = (float)offset;
+          if (accurate) low.as<float>()[4*m + d] = (float)(offset - (double)b[d]);
+        }
+        if (accurate) for (int d = D; d < 4; d++) low.as<float>()[4*m + d] = 0.0f;
         leaf.as<uint32_t>()[m] = (uint32_t)c;
       }
     }
@@ -429,19 +440,28 @@ struct VulkanFMM<D>::Impl {
     Buffer m2l_group = groups(tree.M2L_group), m2l_source = sources(tree.M2L_list);
     Buffer p2p_group = groups(tree.P2P_group), p2p_source = sources(tree.P2P_list);
 
-    vk->make_pipeline(m2l, op->spirv, op->spirv_bytes, {cell, M, L, m2l_group, m2l_source});
-    vk->make_pipeline(p2p, near->spirv, near->spirv_bytes, {cell, body, S, F, p2p_group, p2p_source, range, leaf});
+    // M2L runs over the cells with the most sources first, so that neighbouring
+    // invocations, and submissions, are made up of cells with similar costs.
+    auto count = [&](uint32_t c) { return tree.M2L_group[c + 1] - tree.M2L_group[c]; };
+    std::vector<uint32_t> order;
+    for (size_t c = 0; c < nc; c++) if (count((uint32_t)c)) order.push_back((uint32_t)c);
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return count(a) > count(b); });
+    Buffer m2l_target = buffer(4 * order.size());
+    std::copy(order.begin(), order.end(), m2l_target.as<uint32_t>());
 
-    // Ranges without any work are never dispatched, so their output must start out as zero.
+    vk->make_pipeline(m2l, op->spirv, op->spirv_bytes, {cell, M, L, m2l_group, m2l_source, m2l_target});
+    std::vector<Buffer> p2p_buffers{cell, body, S, F, p2p_group, p2p_source, range, leaf};
+    if (accurate) p2p_buffers.push_back(low);
+    vk->make_pipeline(p2p, near->spirv, near->spirv_bytes, p2p_buffers);
+
+    // Cells and particles without any work are never dispatched, so their output must start out as zero.
     std::memset(L.data, 0, 4 * nc * op->lsize);
     std::memset(F.data, 0, 4 * np * FMMGEN_OUTPUTSIZE);
     const uint32_t most = vk->properties.limits.maxComputeWorkGroupCount[0];
     const double product = (double)(op->msize * op->lsize);
-    vk->record(m2l, split(nc, most, [&](size_t c) {
-      return product * (double)(tree.M2L_group[c + 1] - tree.M2L_group[c]);
-    }));
+    vk->record(m2l, split(order.size(), M2L_PER_SUBMIT, most, [&](size_t i) { return product * (double)count(order[i]); }));
     const uint32_t *leaf_of = leaf.as<uint32_t>();
-    vk->record(p2p, split(np, most, [&](size_t m) { return targets[leaf_of[m]]; }));
+    vk->record(p2p, split(np, P2P_PER_SUBMIT, most, [&](size_t m) { return targets[leaf_of[m]]; }));
   }
 
   void solve(double *out) {
@@ -507,7 +527,7 @@ struct VulkanFMM<D>::Impl {
   static const double *coordinate_z(const Tree<2> &t) { return t.body_z_zero.data(); }
 };
 
-template <int D> VulkanFMM<D>::VulkanFMM(Tree<D> &tree) : impl(new Impl(tree)) {}
+template <int D> VulkanFMM<D>::VulkanFMM(Tree<D> &tree, bool accurate) : impl(new Impl(tree, accurate)) {}
 template <int D> VulkanFMM<D>::~VulkanFMM() = default;
 template <int D> void VulkanFMM<D>::compute_field_fmm(double *F) { impl->solve(F); }
 template <int D> std::string VulkanFMM<D>::device_name() const { return impl->vk->properties.deviceName; }

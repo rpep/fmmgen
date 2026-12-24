@@ -33,7 +33,8 @@ def test_cpu_output_is_unchanged_by_the_vulkan_target(tmp_path):
     assert set(a) == {"operators.h", "operators.cpp"}
     assert a == {k: b[k] for k in a}
     shaders = {f"operators_M2L{v}_{p}.comp" for v in ("", "c", "xy") for p in (1, 2, 3)}
-    assert set(b) - set(a) == shaders | {"operators_P2P.comp", "operators_P2Pxy.comp", "operators_vulkan.h"}
+    shaders |= {f"operators_P2P{v}.comp" for v in ("", "xy", "_accurate", "xy_accurate")}
+    assert set(b) - set(a) == shaders | {"operators_vulkan.h"}
 
 
 def test_shaders_do_not_depend_on_jobs_or_cache(tmp_path):
@@ -126,10 +127,10 @@ def quadrupoles(tmp_path_factory):
     return _build(tmp_path_factory.mktemp("quadrupoles"), order=5, source_order=2, field=False, planar=True)
 
 
-def errors(d, columns, *args):
+def errors(d, columns, *args, gpu=("--gpu",)):
     """{order: relative L2 error} against direct summation, for the CPU and the GPU."""
     out = []
-    for i, extra in enumerate(([], ["--gpu"])):
+    for i, extra in enumerate(([], gpu)):
         label = f"r{i}"
         subprocess.run(["./main", f"--label={label}", *args, *extra], cwd=d, check=True, capture_output=True)
         errs = {}
@@ -178,3 +179,19 @@ def test_deep_tree_with_tiny_units(charges):
         cpu, gpu = errors(charges, columns, "--input=clustered.csv", "--ncrit=16")
         assert np.isfinite(list(gpu.values())).all()
         assert_matches(cpu, gpu, floor=1e-4)
+
+
+ACCURATE = ("--gpu", "--accurate")
+
+
+@pytest.mark.parametrize("args", [["--compress=1"], ["--dim=2"]], ids=["compressed", "planar"])
+def test_accurate_field(charges, args):
+    args = ["--nparticles=4000", *args]
+    cpu, gpu = errors(charges, [1, 2, 3], *args, gpu=ACCURATE)
+    assert_matches(cpu, gpu, floor=5e-7)
+    assert gpu[5] < errors(charges, [1, 2, 3], *args)[1][5]
+
+
+def test_accurate_dipoles_and_quadrupoles(dipoles, quadrupoles):
+    assert_matches(*errors(dipoles, [0, 1, 2], "--nparticles=4000", gpu=ACCURATE), floor=1e-6)
+    assert_matches(*errors(quadrupoles, [0], "--nparticles=4000", gpu=ACCURATE), floor=1e-6)
