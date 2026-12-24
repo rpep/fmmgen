@@ -1,8 +1,12 @@
-# Publishes to PyPI when a GitHub release is published, by trusted publishing: no token is stored, but
+# Publishes to PyPI when a version tag is pushed, such as v3.0.0a1 or v3.0.0, by trusted publishing: no token is stored, but
 # PyPI has to be told once to trust this workflow and the "pypi" environment (project settings, Publishing).
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+a[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+b[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+rc[0-9]+'
 
 permissions:
   contents: read
@@ -12,13 +16,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
           python-version: '3.12'
       - name: Check that the tag matches the version
         env:
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ github.ref_name }}
         run: |
           version=$(uv run --no-project python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
           test "$TAG" = "v$version"

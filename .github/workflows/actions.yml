@@ -1,6 +1,12 @@
 on:
   pull_request:
   push:
+    branches: [ master, v3.0 ]
+
+# A new commit on a branch or pull request replaces the run for the one before.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -13,23 +19,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: [ '3.12', '3.13', '3.14', '3.15' ]
+        # The oldest and the newest for pull requests, and all of them after merging.
+        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12", "3.15"]' || '["3.12", "3.13", "3.14", "3.15"]') }}
     name: Python ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install package and dependencies
         run: uv sync --all-groups
-      - name: Install gfortran
-        run: sudo apt-get update && sudo apt-get install -y gfortran
+      - name: Install gfortran and Vulkan
+        # Mesa has a software renderer: it shows wrong results, but no trouble with the drivers of real GPUs.
+        run: sudo apt-get update && sudo apt-get install -y gfortran libvulkan-dev mesa-vulkan-drivers glslc
       - name: Tests
         env:
-          # Fail, rather than skip, the Fortran tests if the compiler is missing.
+          # Fail, rather than skip, the Fortran and Vulkan tests if what they need is missing.
           FMMGEN_REQUIRE_FORTRAN: "1"
-        run: uv run pytest tests --junitxml=junit/results.xml
+          FMMGEN_REQUIRE_VULKAN: "1"
+        run: uv run pytest tests --durations=15 --junitxml=junit/results.xml
       - name: Publish test results
         uses: dorny/test-reporter@v3
         if: always()
@@ -48,6 +59,8 @@ jobs:
     name: Package on ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
@@ -65,6 +78,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:

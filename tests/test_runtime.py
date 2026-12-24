@@ -102,8 +102,8 @@ def test_bad_input_is_rejected():
             fmm.build(bad)
     with pytest.raises(ValueError, match="sources must have shape"):
         fmm(points(), sources(3))
-    with pytest.raises(NotImplementedError):
-        fmmgen.FMM(order=4, kernel=yukawa(1.0), target="vulkan")
+    with pytest.raises(ValueError, match="backend must be"):
+        fmmgen.FMM(order=3, backend="multipole")
     with pytest.raises(ValueError):
         fmmgen.FMM(order=4, accurate=True)
 

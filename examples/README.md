@@ -47,3 +47,6 @@ Times for one solve on an M2 Pro (8+4 CPU cores, 19 GPU cores), `--compress=1`:
 | 200000 | 4 | 364 ms | 29 ms | 46 ms |
 | 200000 | 6 | 393 ms | 37 ms | 53 ms |
 | 200000 | 8 | 490 ms | 72 ms | 93 ms |
+
+`kifmm/` has the CPU and GPU drivers of the kernel-independent backend, and the one of the interpolation backend, which
+`fmmgen.FMM` uses; this example does not.

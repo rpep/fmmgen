@@ -23,12 +23,26 @@ static inline double zc(const std::array<double, D> &centre) {
 // does via zc<D>()/Tree::body_z_zero, and is what every call site used
 // unconditionally before this existed.
 #ifdef FMMGEN_PLANAR
+// Only the Laplace generator leaves the z arguments out; the others keep, and ignore, them.
+static inline void planar_batch(void (*batch)(double, double, const double *, const double *, const double *, size_t,
+                                              size_t, double *),
+                                double tx, double ty, const double *bx, const double *by, const double *,
+                                const double *bS, size_t begin, size_t end, double *F) {
+  batch(tx, ty, bx, by, bS, begin, end, F);
+}
+static inline void planar_batch(void (*batch)(double, double, double, const double *, const double *, const double *,
+                                              const double *, size_t, size_t, double *),
+                                double tx, double ty, const double *bx, const double *by, const double *bz,
+                                const double *bS, size_t begin, size_t end, double *F) {
+  batch(tx, ty, 0.0, bx, by, bz, bS, begin, end, F);
+}
+
 template <int D>
 static inline void p2p_batch_dispatch(double tx, double ty, double tz,
                                       const double *bx, const double *by, const double *bz,
                                       const double *bS, size_t begin, size_t end, double *F) {
   if constexpr (D == 2) {
-    P2P_batchxy(tx, ty, bx, by, bS, begin, end, F);
+    planar_batch(P2P_batchxy, tx, ty, bx, by, bz, bS, begin, end, F);
   } else {
     P2P_batch(tx, ty, tz, bx, by, bz, bS, begin, end, F);
   }
@@ -136,7 +150,7 @@ void interact_dehnen_lazy(const size_t A, const size_t B,
   // The traversal used to be a serial recursion, and was one of the larger
   // remaining costs as well as a hard Amdahl ceiling.
   //
-  // exafmm parallelises it with `#pragma omp task untied`, but that makes the
+  // `#pragma omp task untied` would parallelise it, but that makes the
   // order in which interactions are appended depend on the scheduler, which
   // would cost us the bit-reproducibility that removing the atomics bought.
   //

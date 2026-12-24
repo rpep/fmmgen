@@ -17,13 +17,17 @@ Operator tiers
   transform across offsets (FFT or rotation based). Declared in the manifest;
   no backend implements it yet, but the contract is reserved so adding one does
   not change this module.
+* "pass": whole-tree stages, with no per-displacement functions to call. The
+  kernel-independent backend is one: its driver is examples/vulkan/kifmm.cpp.
 """
 from dataclasses import dataclass, field
 import json
 import os
 
-__all__ = ["Problem", "Layout", "Manifest", "Backend", "CartesianBackend", "SphericalBackend", "register_backend",
-           "backends", "get_backend", "recommend", "generate"]
+import sympy as sp
+
+__all__ = ["Problem", "Layout", "Manifest", "Backend", "CartesianBackend", "SphericalBackend",
+           "KernelIndependentBackend", "register_backend", "backends", "get_backend", "recommend", "generate"]
 
 
 @dataclass(frozen=True)
@@ -103,8 +107,10 @@ def _is_laplace(kernel):
     """True if the scalar kernel is exactly 1/|r| in three dimensions (checked numerically)."""
     if kernel.dim != 3:
         return False
-    for pt in ((0.7, -0.4, 0.9), (-1.3, 0.2, 2.1)):
-        value = float(kernel.expr.subs(dict(zip(kernel.variables, pt))))
+    # At many scales: a screened or softened kernel is 1/r far from, or close to, its own length.
+    for scale in (10.0**k for k in range(-15, 16, 3)):
+        pt = tuple(scale * c for c in ((0.7, -0.4, 0.9) if scale < 1 else (-1.3, 0.2, 2.1)))
+        value = complex(kernel.expr.subs(dict(zip(kernel.variables, pt))))
         if abs(value * (sum(c * c for c in pt) ** 0.5) - 1.0) > 1e-12:
             return False
     return True
@@ -135,6 +141,8 @@ class CartesianBackend(Backend):
         k = problem.kernel
         if not 1 <= k.dim <= 3:
             return False, "dimension must be 1, 2 or 3"
+        if k.expr.has(sp.I):
+            return False, "complex kernels need the kernel-independent backend, or separate real and imaginary parts"
         return True, ""
 
     def layout(self, problem, p, variant="full"):
@@ -167,8 +175,6 @@ class CartesianBackend(Backend):
         layouts = {v: {p: self.layout(problem, p, v).__dict__ for p in orders} for v in variants}  # validates
         targets = options.pop("targets", ("cpu",))
         targets = [targets] if isinstance(targets, str) else list(targets)
-        if engine != "laplace" and targets != ["cpu"]:
-            raise NotImplementedError("targets other than 'cpu' support the scalar Laplace kernel only")
         if engine == "laplace":
             from .writer import generate_code
 
@@ -182,7 +188,7 @@ class CartesianBackend(Backend):
             generate_kernel_code(problem.kernel, order, name, orders=orders, language=language,
                                  source_order=problem.source_order, nchannels=problem.nchannels,
                                  potential=problem.potential, field=problem.field, prefix=prefix, planar=planar,
-                                 **options)
+                                 targets=targets, **options)
         ext = {"c": ("h", "c"), "c++": ("h", "cpp"), "fortran": (None, "f90")}[language]
         files = [f"{name}.{e}" for e in ext if e]
         if "vulkan" in targets:
@@ -272,6 +278,114 @@ class SphericalBackend(Backend):
                         list(self.dependencies), prefix=prefix, options=info, variants=variants)
 
 
+class KernelIndependentBackend(Backend):
+    """The kernel-independent FMM (see `fmmgen.kifmm`), with FFT-based M2L.
+
+    For the fundamental solution of laplacian(G) + c G = 0: Laplace, Yukawa and Helmholtz, whose kernel
+    exp(i k r) / r is complex and takes complex charges. The order is the number of points along the edge of
+    a cell's surface, so it is not comparable with the order of the other backends: 6 gives about 1e-6.
+    Targets: "cpu" (the default), in double precision, and "vulkan", in single precision.
+
+    It has no operators to call one at a time. examples/kifmm/ has its drivers, which
+    build a tree of their own. Lengths in the manifest's layouts are in real numbers.
+    """
+
+    name = "kernel-independent"
+    tiers = ("pass",)
+    dependencies = ("eigen",)
+
+    def supports(self, problem):
+        from .kifmm import helmholtz_constant
+
+        if problem.source_order != 0 or problem.nchannels != 1:
+            return False, "charges only (source_order 0, one channel)"
+        if not (problem.potential and problem.field):
+            return False, "always computes the potential and the field"
+        try:
+            helmholtz_constant(problem.kernel)
+        except ValueError as e:
+            return False, str(e)
+        return True, ""
+
+    def layout(self, problem, p, variant="full"):
+        from .kifmm import surface_points
+
+        if variant != "full":
+            raise ValueError(f"the kernel-independent backend has no {variant!r} variant")
+        parts = 2 if problem.kernel.expr.has(sp.I) else 1
+        return Layout(surface_points(p) * parts, surface_points(p) * parts, parts, 4 * parts)
+
+    def generate(self, problem, order, name, orders=None, language="c++", prefix="", src_dir=None, include_dir=None,
+                 targets=("cpu",), compress=False, planar=False, **options):
+        from .kifmm import write_kifmm
+
+        ok, why = self.supports(problem)
+        if not ok:
+            raise ValueError(f"kernel-independent backend: {why}")
+        if compress or planar:
+            raise ValueError("the kernel-independent backend has no compressed or planar variants")
+        if prefix or language not in ("c", "c++"):
+            raise NotImplementedError("the kernel-independent backend has no prefixes, and no Fortran output")
+        targets = [targets] if isinstance(targets, str) else list(targets)
+        if not targets or set(targets) - {"cpu", "vulkan"}:
+            raise ValueError("targets must be 'cpu', 'vulkan' or both")
+        orders = sorted(orders) if orders is not None else [order]
+        files = write_kifmm(problem.kernel, name, orders, src_dir or include_dir or ".", targets)
+        return Manifest(self.name, problem.kernel.name, language, orders, 0, 1, list(self.tiers), files, [],
+                        {p: self.layout(problem, p).__dict__ for p in orders},
+                        [*self.dependencies, *(["vulkan"] if "vulkan" in targets else [])],
+                        options={"targets": targets})
+
+
+class InterpolationBackend(Backend):
+    """FMM by interpolation of the kernel (see `fmmgen.interpolation`), with FFT-based M2L.
+
+    For any real three-dimensional kernel that is smooth away from r = 0, with charges or higher multipoles as
+    sources. The order is the number of grid points along the edge of a cell, so it is not comparable with
+    that of the other backends. CPU only, in double precision.
+
+    It has no operators to call one at a time. examples/kifmm/interpolation.cpp is its driver.
+    """
+
+    name = "interpolation"
+    tiers = ("pass",)
+
+    def supports(self, problem):
+        if problem.kernel.dim != 3 or problem.kernel.expr.has(sp.I):
+            return False, "the kernel must be real and three-dimensional"
+        if problem.nchannels != 1:
+            return False, "one channel only"
+        if not (problem.potential and problem.field):
+            return False, "always computes the potential and the field"
+        return True, ""
+
+    def layout(self, problem, p, variant="full"):
+        from .kernel import shell_indices
+
+        if variant != "full":
+            raise ValueError(f"the interpolation backend has no {variant!r} variant")
+        return Layout(p**3, p**3, len(shell_indices(3, problem.source_order)), 4)
+
+    def generate(self, problem, order, name, orders=None, language="c++", prefix="", src_dir=None, include_dir=None,
+                 targets=("cpu",), compress=False, planar=False, **options):
+        from .interpolation import write_interpolation
+
+        ok, why = self.supports(problem)
+        if not ok:
+            raise ValueError(f"interpolation backend: {why}")
+        if compress or planar:
+            raise ValueError("the interpolation backend has no compressed or planar variants")
+        if prefix or language not in ("c", "c++"):
+            raise NotImplementedError("the interpolation backend has no prefixes, and no Fortran output")
+        if targets not in ("cpu", ["cpu"], ("cpu",)):
+            raise ValueError("the interpolation backend runs on the CPU only")
+        orders = sorted(orders) if orders is not None else [order]
+        files = write_interpolation(problem.kernel, name, orders, problem.source_order, src_dir or include_dir or ".")
+        return Manifest(self.name, problem.kernel.name, language, orders, problem.source_order, 1, list(self.tiers),
+                        files, [], {p: self.layout(problem, p).__dict__ for p in orders}, list(self.dependencies),
+                        options={"targets": ["cpu"]})
+
+
 _REGISTRY = {}
 
 
@@ -293,6 +407,8 @@ def get_backend(name):
 
 register_backend(CartesianBackend())
 register_backend(SphericalBackend())
+register_backend(KernelIndependentBackend())
+register_backend(InterpolationBackend())
 
 
 def _resolve(problem, backend, orders):
