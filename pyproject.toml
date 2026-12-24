@@ -9,7 +9,7 @@ license = "MIT AND MPL-2.0 AND BSD-3-Clause AND Apache-2.0"
 license-files = ["LICENSE", "third_party/eigen/COPYING.*"]
 keywords = ["fast multipole method", "FMM", "Barnes-Hut", "n-body", "code generation", "GPU"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
     "Operating System :: MacOS",
     "Operating System :: POSIX :: Linux",
