@@ -30,3 +30,7 @@ operators.c
 junit/
 .claude/
 examples/.fmmgen_cache/
+examples/operators*.comp
+examples/operators_vulkan.h
+*.comp.inc
+examples/.vulkan-*

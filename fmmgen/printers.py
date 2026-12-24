@@ -223,9 +223,18 @@ class FortranStatementWriter:
         return "\n".join(lines) + "\n"
 
 
+class GLSLCodePrinter(CCodePrinter):
+    """GLSL expressions, for the single precision compute shaders of fmmgen.vulkan."""
+
+    def _print_Integer(self, expr):
+        # Coefficients pass 2^31 at high order, which GLSL rejects as an integer literal.
+        return f"{int(expr)}.0"
+
+
 language_mapping = {
     "c": CCodePrinter,
     "c++": CXXCodePrinter,
+    "glsl": GLSLCodePrinter,
     "fortran": FortranCodePrinter,
 }
 

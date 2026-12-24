@@ -8,6 +8,7 @@ Created on Sat Feb  9 08:41:10 2019
 import sympy as sp
 from fmmgen.printers import FunctionPrinter
 from fmmgen.utils import Nterms
+from fmmgen import vulkan
 import textwrap
 from fmmgen.harmonic import Nkeep
 from fmmgen.generator import (
@@ -467,6 +468,9 @@ def _order_specs(i, cfg):
                 Nterms(source_order) - Nterms(source_order - 1),
             )
 
+    if "vulkan" in cfg["targets"]:
+        specs += vulkan.shader_specs(specs, cfg)
+
     return specs
 
 
@@ -474,6 +478,8 @@ def _order_specs(i, cfg):
 def _run_spec(p, spec):
     """CSE and print one operator job built by _order_specs."""
     kind, name, LHS, RHS, inputs, kw = spec
+    if kind == "vulkan":
+        return kind, name, "", vulkan.print_shader(spec, p.debug), 0
     if kind == "batch":
         head, code, n = p.generate_batch(name, LHS, RHS, inputs, *kw["args"])
     else:
@@ -682,6 +688,7 @@ def generate_code(
     kernel=None,
     orders=None,
     prefix="",
+    targets=("cpu",),
 ):
     """
     Inputs:
@@ -854,6 +861,15 @@ def generate_code(
         this operator set can be linked into one program with another (another backend's, say). Plain C and
         C++ only.
 
+    targets, sequence of str:
+        Where the operators should run. "cpu" (always needed) writes the C, C++
+        or Fortran sources. Adding "vulkan" also writes single precision compute
+        shaders for M2L and P2P, {name}_*.comp, and {name}_vulkan.h, from the
+        same expressions and with the same expansion layouts, so CPU and GPU can
+        be mixed within one solve or chosen between at runtime. The CPU output
+        is unchanged by it. C and C++ only. See fmmgen.vulkan, and
+        examples/vulkan for a driver.
+
     kernel, fmmgen.kernel.Kernel:
         Generate operators for a general translation-invariant kernel instead
         of Laplace 1/r (monopole sources, any p, 1-3 dimensions; minpow 0 means automatic). Delegates to
@@ -861,6 +877,15 @@ def generate_code(
         options (compress, planar, source_order, harmonic_derivs, cython,
         atomic, gpu) do not apply. With kernel=None nothing changes.
     """
+    targets = (targets,) if isinstance(targets, str) else tuple(targets)
+    unknown = set(targets) - {"cpu", "vulkan"}
+    if unknown:
+        raise ValueError(f"unknown targets {sorted(unknown)}: choose from 'cpu' and 'vulkan'")
+    if "cpu" not in targets:
+        raise ValueError("targets must include 'cpu': the shaders cover M2L and P2P only")
+    if "vulkan" in targets and (kernel is not None or language == "fortran"):
+        raise NotImplementedError("the 'vulkan' target supports the Laplace kernel with C or C++ output only")
+
     if kernel is not None:
         from fmmgen.kernel import generate_kernel_code
 
@@ -948,6 +973,7 @@ def generate_code(
         compress=compress,
         planar=planar,
         prefix=prefix,
+        targets=targets,
     )
     if orders is None:
         orders = list(range(start, order))
@@ -976,10 +1002,14 @@ def generate_code(
     results = _generate_all(p, printer_kwargs, orders, cfg, jobs, cache_dir)
 
     chunks = []
+    shaders = []
     for i in orders:
         print(f"Generating Order {i} operators")
         counts = {}
         for kind, opname, head, code, n in results[i]:
+            if kind == "vulkan":
+                shaders.append((opname, code))
+                continue
             header += head
             chunks.append((opname, code + "\n"))
             if kind == "gen":
@@ -1111,6 +1141,8 @@ def generate_code(
         return f"{src_dir.rstrip('/')}/{stem}.{fext}"
 
     _write_sources(_src_path, name, hext, fext, language, chunks, wrappers, split)
+    if shaders:
+        vulkan.write_shaders(name, src_dir or ".", shaders, cfg)
 
     if cython and gpu:
         raise Warning("Cannot write a Cython wrapper for GPU code; skipping")
