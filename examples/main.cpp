@@ -9,12 +9,16 @@
 #include <algorithm>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #include "args.hxx"
+#ifdef FMMGEN_VULKAN
+#include "vulkan/vulkan_fmm.hpp"
+#endif
 
 #ifdef __linux__
 #include <sched.h>
@@ -112,6 +116,7 @@ struct Args {
   size_t Nparticles, ncrit, type;
   double theta;
   bool nodirect;
+  bool gpu;
   bool compressed_set;
   int compressed;
   std::string filelabel;
@@ -278,8 +283,25 @@ int run(const Args &args) {
     std::cout << "Tree built with " << tree.cells.size() << " cells.\n\n\n" << std::endl;
     #endif
 
+#ifdef FMMGEN_VULKAN
+    std::unique_ptr<VulkanFMM<D>> gpu;
+    if (args.gpu) {
+      Timer setup;
+      gpu.reset(new VulkanFMM<D>(tree));
+      std::cout << "GPU = " << gpu->device_name() << ", setup = " << setup.elapsed() << " seconds." << std::endl;
+      // The first solve on a new device also pays for one-off driver work.
+      gpu->compute_field_fmm(F_approx.data());
+    }
+#endif
+
     Timer timer;
     // Check the type of simulation, run the appropriate calculation:
+#ifdef FMMGEN_VULKAN
+    if (gpu) {
+      gpu->compute_field_fmm(F_approx.data());
+    }
+    else
+#endif
     if (type == 0) {
 	   tree.compute_field_fmm(F_approx.data());
     }
@@ -345,6 +367,7 @@ int main(int argc, const char **argv) {
 
   args::HelpFlag help(parser, "help", "Display this help menu", {'h', "help"});
   args::Flag nodirect(parser, "Disable calculate direct", "Disables direct field calculation", {'d', "nodirect"});
+  args::Flag gpu(parser, "gpu", "Run M2L and P2P on the GPU in single precision (needs a build with VULKAN=1, and type 0)", {'g', "gpu"});
   args::ValueFlag<size_t> nparticles(parser, "nparticles", "The total number of particles", {'n', "nparticles"});
   args::ValueFlag<float> thet(parser, "theta", "The opening angle parameter which controls error", {'t', "theta"});
   args::ValueFlag<size_t> nc(parser, "ncrit", "The maximum number of particles in a cell", {"n", "ncrit"});
@@ -381,6 +404,7 @@ int main(int argc, const char **argv) {
   args_.theta = thet ? args::get(thet) : 0.4;
   args_.type = typ ? args::get(typ) : 0;
   args_.nodirect = (bool)nodirect;
+  args_.gpu = (bool)gpu;
   args_.compressed_set = (bool)compressed;
   args_.compressed = compressed ? args::get(compressed) : 0;
   args_.have_filelabel = (bool)filelabel;
@@ -391,6 +415,15 @@ int main(int argc, const char **argv) {
   if (args_.type > 1) {
     throw std::runtime_error("Type must be either 0 (Fast Multipole) or 1 (Barnes-Hut)");
   }
+
+  if (args_.gpu && args_.type != 0) {
+    throw std::runtime_error("--gpu supports only the Fast Multipole Method (type 0)");
+  }
+#ifndef FMMGEN_VULKAN
+  if (args_.gpu) {
+    throw std::runtime_error("--gpu needs a build with Vulkan: see examples/README.md");
+  }
+#endif
 
   const size_t D = dim ? args::get(dim) : 3;
   if (D == 2) return run<2>(args_);

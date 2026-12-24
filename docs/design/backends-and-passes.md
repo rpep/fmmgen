@@ -83,7 +83,8 @@ the existing `by_order` and `parts`.
 ## Open questions
 
 - Batch granularity for FFT passes: per level, or per tile of target boxes for cache and memory.
-- GPU: the same pass contract with device pointers, or a separate tier.
+- GPU: the same pass contract with device pointers, or a separate tier. For now `targets=("cpu", "vulkan")`
+  generates whole-list M2L and P2P shaders for the Cartesian Laplace operators, driven by `examples/vulkan`.
 - Precision: single and double, and whether FFT backends keep their own precision option.
 - Complex-valued kernels (Helmholtz): channel pairs, or native complex arrays.
 - How `recommend` works from a tolerance, since order means different accuracy per backend.

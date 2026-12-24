@@ -313,6 +313,21 @@ for, and listed with their layouts under `variants` in the manifest:
   also an option of `generate_code` and `generate_kernel_code`, and so of vector and separable kernels.
 - `compress=True` (the Laplace kernel only): trace-free operators `S2Mc_p`, ... with (p+1)^2 coefficients.
 
+#### CPU and GPU from one call
+
+`targets=("cpu", "vulkan")`, on `generate` or `generate_code`, also writes the M2L and P2P operators as
+Vulkan compute shaders. They are printed from the same expressions as the C or C++ operators, so the two
+share their expansions coefficient for coefficient: one program can use both, or choose at runtime.
+
+```python
+fmmgen.generate_code(8, "operators", CSE=True, minpow=11, harmonic_derivs=True, compress=True,
+                     language="c++", targets=("cpu", "vulkan"))
+```
+
+This writes `operators.{h,cpp}` exactly as without the option, plus `operators_*.comp` and
+`operators_vulkan.h`. `examples/README.md` shows how to build and run the example FMM with them, on macOS
+(through MoltenVK) or elsewhere. The shaders are single precision and cover the Laplace kernel only.
+
 `FMMGEN_MAXORDER` is an exclusive bound in both generators, so a driver loops
 `order < FMMGEN_MAXORDER`.
 
