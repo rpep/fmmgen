@@ -1,0 +1,515 @@
+"""Run the generated FMM from Python, on NumPy arrays.
+
+    import fmmgen
+
+    fmm = fmmgen.FMM(order=6)                    # generate and compile (cached)
+    phi, field = fmm(positions, charges)         # potential and -grad(potential)
+
+    tree = fmm.build(positions)                  # or build the tree once ...
+    phi, field = tree(charges)                   # ... and solve many times
+
+    fmmgen.available_targets()                   # what this machine can run
+
+The operators and the C++ tree code of examples/ are compiled with the C++
+compiler found on this machine, the first time a combination of kernel, order
+and options is used, so nothing is interpreted at run time. Libraries are
+cached per user (see `cache_directory`).
+"""
+import ctypes
+import functools
+import hashlib
+import os
+import platform
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import sympy as sp
+
+__all__ = ["FMM", "Tree", "Target", "available_targets", "cache_directory"]
+
+_PACKAGE = Path(__file__).resolve().parent
+_SOURCES = ("tree.cpp", "calculate.cpp", "utils.cpp", "variant.cpp")
+_HEADERS = ("tree.hpp", "calculate.hpp", "utils.hpp", "variant.hpp")
+_VULKAN = ("vulkan/vulkan_fmm.cpp", "vulkan/vulkan_fmm.hpp", "vulkan/vulkan_context.hpp")
+_KIFMM = ("kifmm/kifmm.cpp", "kifmm/kifmm_tree.cpp", "kifmm/kifmm_operators.cpp")
+_KIFMM_HEADERS = ("kifmm/kifmm.hpp", "kifmm/kifmm_tree.hpp", "kifmm/kifmm_operators.hpp", "kifmm/vulkan_kifmm.hpp",
+                  "kifmm/fft_factors.hpp", "kifmm/fft_m2l.hpp", "kifmm/interpolation.hpp")
+_KIFMM_VULKAN = "kifmm/vulkan_kifmm.cpp"
+_INTERPOLATION = ("kifmm/interpolation.cpp", "kifmm/kifmm_tree.cpp")
+# Let the compiler vectorise loops over particles; unlike -ffast-math these change no results.
+_VECTOR = ("-O3", "-fopenmp-simd", "-fno-math-errno", "-fno-trapping-math")
+_OWN_TREE = ("kernel-independent", "interpolation")   # backends with a tree of their own, from examples/kifmm
+_METHODS = {"fmm": 0, "barnes-hut": 1, "direct": 2}
+
+_VULKAN_PROBE = r"""
+#include <vulkan/vulkan.h>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+int main() {
+  uint32_t n = 0;
+  vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+  std::vector<VkExtensionProperties> ext(n);
+  vkEnumerateInstanceExtensionProperties(nullptr, &n, ext.data());
+  const char *name = "VK_KHR_portability_enumeration";
+  VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+  app.apiVersion = VK_API_VERSION_1_1;
+  VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+  info.pApplicationInfo = &app;
+  for (auto &e : ext) if (!std::strcmp(e.extensionName, name)) {
+    info.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    info.enabledExtensionCount = 1;
+    info.ppEnabledExtensionNames = &name;
+  }
+  VkInstance instance;
+  if (vkCreateInstance(&info, nullptr, &instance) != VK_SUCCESS) return 1;
+  vkEnumeratePhysicalDevices(instance, &n, nullptr);
+  std::vector<VkPhysicalDevice> devices(n);
+  vkEnumeratePhysicalDevices(instance, &n, devices.data());
+  for (auto d : devices) {
+    VkPhysicalDeviceProperties p;
+    vkGetPhysicalDeviceProperties(d, &p);
+    std::puts(p.deviceName);
+  }
+  return n ? 0 : 1;
+}
+"""
+
+
+@dataclass(frozen=True)
+class Target:
+    """Whether a target can be used here, and with what, or why not. True if it can."""
+
+    available: bool
+    detail: str
+
+    def __bool__(self):
+        return self.available
+
+
+@dataclass(frozen=True)
+class _Compiler:
+    path: str
+    flags: tuple
+    link: tuple
+    openmp: bool
+    version: str
+
+    def run(self, args, cwd):
+        return subprocess.run([self.path, *map(str, args)], cwd=cwd, capture_output=True, text=True)
+
+
+def cache_directory():
+    """Where compiled libraries are kept: $FMMGEN_CACHE_DIR, or fmmgen/ in the user's cache directory."""
+    if os.environ.get("FMMGEN_CACHE_DIR"):
+        return Path(os.environ["FMMGEN_CACHE_DIR"])
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "fmmgen"
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "fmmgen"
+
+
+def _private_cache():
+    """The cache directory, created if needed. Libraries in it are executed, so nobody else may write there."""
+    d = cache_directory()
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = d.stat()
+    if st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise PermissionError(f"{d} must belong to you and not be writable by others: set FMMGEN_CACHE_DIR")
+    return d
+
+
+def _cpp(name):
+    """A C++ source: in the package once installed, in examples/ in a source checkout."""
+    for d in (_PACKAGE / "cpp", _PACKAGE.parent / "examples"):
+        if (d / name).exists():
+            return d / name
+    raise FileNotFoundError(f"fmmgen's C++ source {name} is missing from this installation")
+
+
+def _homebrew(*formulae):
+    """Prefixes in which Homebrew puts these formulae, if it is installed."""
+    roots = [Path(p) for p in ("/opt/homebrew", "/usr/local")] if sys.platform == "darwin" else []
+    return [r / "opt" / f for f in formulae for r in roots if (r / "opt" / f).exists()]
+
+
+@functools.lru_cache(maxsize=None)
+def _find_compiler():
+    """The first C++17 compiler that works, preferring one with OpenMP. None if there is none."""
+    if sys.platform == "win32":
+        return None
+    chosen = shlex.split(os.environ.get("CXX", ""))
+    names = chosen[:1] or [f"g++-{v}" for v in range(20, 8, -1)] + ["g++", "clang++", "c++"]
+    paths = list(dict.fromkeys(p for p in map(shutil.which, names) if p))
+    openmp = [(("-fopenmp",), ("-fopenmp",))]
+    for prefix in _homebrew("libomp"):   # Apple's clang has OpenMP, but not the runtime
+        openmp.append((("-Xpreprocessor", "-fopenmp", f"-I{prefix}/include"),
+                       (f"-L{prefix}/lib", f"-Wl,-rpath,{prefix}/lib", "-lomp")))
+    serial = [((f"-I{_cpp('serial/omp.h').parent}", "-Wno-unknown-pragmas"), ())]
+    with tempfile.TemporaryDirectory() as tmp:
+        test = Path(tmp) / "test.cpp"
+        test.write_text("#include <omp.h>\n#include <vector>\nint main() { std::vector<int> v(1); if constexpr (true) "
+                        "return omp_get_max_threads() < 1; }\n")
+        for options, has_openmp in ((openmp, True), (serial, False)):
+            for path in paths:
+                for flags, link in options:
+                    flags = ("-std=c++17", "-fPIC", *chosen[1:], *flags)
+                    cc = _Compiler(path, flags, link, has_openmp, "")
+                    if cc.run([*flags, test, "-o", "test", *link], tmp).returncode:
+                        continue
+                    if subprocess.run([str(Path(tmp) / "test")], capture_output=True).returncode:
+                        continue
+                    native = cc.run([*flags, "-march=native", test, "-o", "test", *link], tmp).returncode == 0
+                    flags += ("-march=native",) if native else ()
+                    version = cc.run(["--version"], tmp).stdout.splitlines()[0]
+                    return _Compiler(path, flags, link, has_openmp, version)
+    return None
+
+
+@functools.lru_cache(maxsize=None)
+def _find_vulkan():
+    """(Target, compile flags, link flags)."""
+    cc = _find_compiler()
+    if cc is None:
+        return Target(False, "needs a C++ compiler"), (), ()
+    hint = ": brew install molten-vk vulkan-loader vulkan-headers shaderc" if sys.platform == "darwin" else ""
+    if not shutil.which(os.environ.get("GLSLC", "glslc")):
+        return Target(False, "glslc, the shader compiler, was not found" + hint), (), ()
+    flags = tuple(f"-isystem{p}/include" for p in _homebrew("vulkan-headers"))
+    link = tuple(f for p in _homebrew("vulkan-loader") for f in (f"-L{p}/lib", f"-Wl,-rpath,{p}/lib")) + ("-lvulkan",)
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "probe.cpp").write_text(_VULKAN_PROBE)
+        if cc.run([*cc.flags, *flags, "probe.cpp", "-o", "probe", *link], tmp).returncode:
+            return Target(False, "the Vulkan headers or loader were not found" + hint), (), ()
+        try:
+            r = subprocess.run([str(Path(tmp) / "probe")], capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            return Target(False, "the Vulkan driver did not respond"), (), ()
+        if r.returncode:
+            return Target(False, "no Vulkan device or driver was found" + hint), (), ()
+    return Target(True, ", ".join(r.stdout.split("\n")[:-1])), flags, link
+
+
+@functools.lru_cache(maxsize=None)
+def _find_eigen():
+    """Compile flags for Eigen: $EIGEN3_INCLUDE_DIR, or the copy that comes with fmmgen, or one on this machine.
+
+    The last only matters in a source checkout without its submodules. None if there is none."""
+    places = [Path(os.environ["EIGEN3_INCLUDE_DIR"])] if os.environ.get("EIGEN3_INCLUDE_DIR") else [
+        _PACKAGE / "cpp" / "eigen", _PACKAGE.parent / "third_party" / "eigen",
+        *(p / "include" / "eigen3" for p in _homebrew("eigen")),
+        *(Path(p) / "include" / "eigen3" for p in ("/usr", "/usr/local", "/opt/local"))]
+    return next(((f"-isystem{p}",) for p in places if (p / "Eigen" / "SVD").exists()), None)
+
+
+def available_targets():
+    """{"cpu": Target, "vulkan": Target}: what `FMM` can run on here.
+
+    Each value is true if the target can be used, and its `detail` says what was found, or what is
+    missing. Checked on the first call, not on import, and remembered for the life of the process.
+    """
+    cc = _find_compiler()
+    if sys.platform == "win32":
+        cpu = Target(False, "Windows is not supported: use WSL")
+    elif cc is None:
+        cpu = Target(False, "no working C++17 compiler was found: install one, or set CXX")
+    else:
+        cpu = Target(True, cc.version + ("" if cc.openmp else ", without OpenMP: one thread only"))
+    return {"cpu": cpu, "vulkan": _find_vulkan()[0] if cc else Target(False, "needs a C++ compiler")}
+
+
+def _machine():
+    """Something that changes with the CPU: -march=native code must not be shared between different ones."""
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout
+        else:
+            with open("/proc/cpuinfo") as fh:
+                out = "".join(sorted({line for line in fh if line.startswith(("model name", "flags", "Features"))}))
+    except OSError:
+        out = ""
+    return platform.platform() + platform.machine() + out
+
+
+def _cache_key(kernel, options, cc, extra):
+    h = hashlib.sha256()
+    for f in sorted(_PACKAGE.glob("*.py")):
+        h.update(f.read_bytes())
+    for name in dict.fromkeys((*_SOURCES, *_HEADERS, *_VULKAN, *_KIFMM, *_KIFMM_HEADERS, _KIFMM_VULKAN,
+                               *_INTERPOLATION, "capi.cpp", "kifmm_capi.cpp", "guarded.hpp", "serial/omp.h")):
+        h.update(_cpp(name).read_bytes())
+    described = None
+    if kernel is not None:
+        pde = sorted((k, str(v)) for k, v in (kernel.pde or {}).items())
+        described = (sp.srepr(kernel.expr), sp.srepr(kernel.variables), pde, kernel.method)
+    h.update(repr((described, sorted(options.items()), cc, extra, _machine(), sp.__version__)).encode())
+    return h.hexdigest()[:32]
+
+
+def _compile(d, kernel, options, cc, vulkan):
+    """Generate the operators in d and build library.so there."""
+    from .backend import generate
+    from .kernel import Kernel
+
+    if kernel is None:
+        x, y, z = sp.symbols("x y z")
+        kernel = Kernel(1 / sp.sqrt(x**2 + y**2 + z**2), (x, y, z), name="laplace")
+    kifmm = options["backend"] == "kernel-independent"
+    own_tree = kifmm or options["backend"] == "interpolation"
+    kw = dict(compress=options["compress"]) if options["compress"] else {}
+    if vulkan:
+        kw["targets"] = ("vulkan",) if kifmm else ("cpu", "vulkan")
+    if not own_tree:
+        kw.update(potential=options["potential"], field=options["field"])
+    with open(os.devnull, "w") as quiet, redirect_stdout(quiet):
+        generate(kernel, options["order"], "operators", backend=options["backend"], orders=[options["order"]],
+                 language="c++", source_order=options["source_order"], planar=options["dim"] == 2, src_dir=str(d),
+                 include_dir=str(d), manifest=False, **kw)
+
+    sources = [_cpp(n) for n in (
+        (*(_KIFMM if kifmm else _INTERPOLATION), "kifmm_capi.cpp") if own_tree else (*_SOURCES, "capi.cpp"))]
+    flags = [*cc.flags, f"-I{d}", f"-I{_cpp('tree.hpp').parent}", f"-I{_cpp('guarded.hpp').parent}"]
+    link = list(cc.link)
+    if vulkan:
+        _, vk_flags, vk_link = _find_vulkan()
+        flags += ["-DFMMGEN_VULKAN", *vk_flags]
+        link += vk_link
+    if kifmm:
+        flags += _find_eigen()
+    elif own_tree:
+        flags.append("-DFMMGEN_INTERPOLATION")
+    if vulkan:
+        sources.append(_cpp(_KIFMM_VULKAN if kifmm else "vulkan/vulkan_fmm.cpp"))
+
+    def run(command):
+        r = subprocess.run([str(c) for c in command], cwd=d, capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError(f"compilation failed: {shlex.join(map(str, command))}\n{r.stderr[-4000:]}")
+
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+        if vulkan:
+            glslc = os.environ.get("GLSLC", "glslc")
+            list(pool.map(lambda f: run([glslc, "-O", "-mfmt=c", f, "-o", f"{f}.inc"]), sorted(d.glob("*.comp"))))
+        jobs = [(_VECTOR if own_tree else ("-O3",), s, d / f"{s.stem}.o") for s in sources]
+        if not own_tree:
+            # As in examples/Makefile: long straight-line code gains nothing from -O3, but the spherical
+            # operators are loops.
+            loops = options["backend"] == "spherical"
+            jobs.append((_VECTOR if loops else ("-O1",), d / "operators.cpp", d / "operators.o"))
+        list(pool.map(lambda j: run([cc.path, *flags, *j[0], "-c", j[1], "-o", j[2]]), jobs))
+    run([cc.path, *cc.flags, "-shared", *(j[2] for j in jobs), "-o", "library.so", *link])
+
+
+class _Library:
+    def __init__(self, path):
+        self.lib = ctypes.CDLL(str(path))
+        self.lock = threading.Lock()   # see capi.cpp
+        array = np.ctypeslib.ndpointer(np.float64, flags="C_CONTIGUOUS")
+        error = [ctypes.c_char_p, ctypes.c_size_t]
+        self.lib.fmmgen_create.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, array, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_double, ctypes.c_int, ctypes.c_int, *error]
+        self.lib.fmmgen_solve.argtypes = [ctypes.c_void_p, array, array, ctypes.c_int, *error]
+        self.lib.fmmgen_destroy.argtypes = [ctypes.c_void_p]
+        self.lib.fmmgen_destroy.restype = None
+
+    def call(self, name, *args):
+        error = ctypes.create_string_buffer(1024)
+        with self.lock:
+            if getattr(self.lib, name)(*args, error, len(error)):
+                raise RuntimeError(error.value.decode(errors="replace"))
+
+
+_LIBRARIES = {}
+_BUILDING = threading.Lock()
+
+
+def _library(kernel, options, vulkan):
+    cc = _find_compiler()
+    if cc is None:
+        raise RuntimeError(f"cannot compile the operators: {available_targets()['cpu'].detail}")
+    if kernel is not None and (kernel.derivs or kernel._radial_derivs_fn):
+        key = None   # Python hooks cannot be hashed reliably: build afresh
+    else:
+        extra = [_find_vulkan()[1:] if vulkan else None]
+        if options["backend"] == "kernel-independent":
+            extra.append(_find_eigen())
+        key = _cache_key(kernel, options, cc, extra)
+    with _BUILDING:
+        if key in _LIBRARIES:
+            return _LIBRARIES[key]
+        cached = _private_cache() / f"{key}.so" if key else None
+        if cached is None or not cached.exists():
+            with tempfile.TemporaryDirectory() as tmp:
+                _compile(Path(tmp), kernel, options, cc, vulkan)
+                if cached is None:
+                    return _Library(Path(tmp) / "library.so")   # stays mapped after the file goes
+                # Copy, then rename: another process never sees half a library.
+                part = cached.with_suffix(f".{os.getpid()}")
+                shutil.copy(Path(tmp) / "library.so", part)
+                os.replace(part, cached)
+        _LIBRARIES[key] = _Library(cached)
+        return _LIBRARIES[key]
+
+
+class FMM:
+    """A compiled FMM for one kernel and expansion order.
+
+    kernel: a scalar, three-dimensional `fmmgen.Kernel`. Default: Laplace, 1/r.
+    order: expansion order. Higher is more accurate and slower.
+    source_order: 0 for charges, 1 for dipoles, 2 for quadrupoles, ...
+    potential, field: what to compute; the field is minus the gradient of the potential.
+    dim: 3, or 2 for points in the plane z = 0 (the kernel, and dipole moments, stay three-dimensional).
+    target: "cpu", or "vulkan" to run the expensive stages on a GPU in single precision.
+    accurate: with target="vulkan", reduce the single precision error, at some cost in speed.
+    backend: how a cell is represented.
+        "cartesian": Taylor expansions, for any kernel and source order.
+        "spherical": spherical harmonics, for Laplace with charges on the CPU. Better at high accuracy.
+        "kernel-independent": densities on a surface, for Laplace, `fmmgen.kernel.yukawa` and
+        `fmmgen.kernel.helmholtz` with charges. Its order means something else: it runs from 2 to 16, or to 10 with
+        target="vulkan", and 6 gives about 1e-6. With `helmholtz`, which is complex, so are the results.
+        "interpolation": values on a grid, for any real kernel and source order on the CPU. Its order, from 2 to 12,
+        is the number of grid points along an edge: 8 gives about 1e-6 and 12 about 1e-8.
+
+    The first use of a combination generates and compiles the operators, which takes from seconds to
+    minutes, growing quickly with the order; after that they are loaded from `cache_directory()`.
+    """
+
+    def __init__(self, order=6, kernel=None, *, source_order=0, potential=True, field=True, dim=3, target="cpu",
+                 accurate=False, backend="cartesian"):
+        from .backend import _is_laplace
+        from .kernel import Kernel
+
+        if kernel is not None and not (isinstance(kernel, Kernel) and kernel.dim == 3):
+            raise TypeError("kernel must be a scalar, three-dimensional fmmgen.Kernel")
+        if dim not in (2, 3):
+            raise ValueError("dim must be 2 or 3")
+        if not (potential or field):
+            raise ValueError("at least one of potential and field is needed")
+        if order < source_order + 1:
+            raise ValueError(f"order must be at least {source_order + 1} for source_order={source_order}")
+        if target not in ("cpu", "vulkan"):
+            raise ValueError("target must be 'cpu' or 'vulkan'")
+        if accurate and target != "vulkan":
+            raise ValueError("accurate applies to target='vulkan': the CPU is already double precision")
+        if backend not in ("cartesian", "spherical", *_OWN_TREE):
+            raise ValueError("backend must be 'cartesian', 'spherical', 'kernel-independent' or 'interpolation'")
+        if kernel is not None and _is_laplace(kernel):
+            kernel = None
+        kifmm = backend == "kernel-independent"
+        if kifmm:
+            if source_order or dim != 3 or accurate:
+                raise ValueError("backend='kernel-independent' needs source_order=0 and dim=3, and has no accurate "
+                                 "option")
+        if backend == "interpolation" and (dim != 3 or target != "cpu"):
+            raise ValueError("backend='interpolation' needs dim=3 and target='cpu'")
+        if backend == "spherical" and (kernel is not None or source_order or target != "cpu"):
+            raise ValueError("backend='spherical' needs the Laplace kernel, source_order=0 and target='cpu'")
+        if target == "vulkan":
+            status = _find_vulkan()[0]
+            if not status:
+                raise RuntimeError(f"target='vulkan' is not available: {status.detail}")
+        if kifmm and _find_eigen() is None:
+            raise RuntimeError("backend='kernel-independent' needs Eigen: run git submodule update --init, or set "
+                               "EIGEN3_INCLUDE_DIR")
+        self.order, self.kernel, self.source_order, self.dim = order, kernel, source_order, dim
+        self.potential, self.field, self.target, self.accurate = potential, field, target, accurate
+        # The trace-free operators are the faster ones, where they exist.
+        self._compress = kernel is None and source_order <= 1 and dim == 3 and backend == "cartesian"
+        self.backend, self._complex = backend, kernel is not None and kernel.expr.has(sp.I)
+        options = dict(order=order, source_order=source_order, potential=potential, field=field, dim=dim,
+                       compress=self._compress, backend=backend)
+        if backend != "cartesian":   # the others always compute both, and `Tree` picks
+            options.update(potential=True, field=True)
+        self._library = _library(kernel, options, target == "vulkan")
+
+    @property
+    def source_size(self):
+        """Numbers per source: 1 for charges, 3 for dipoles, 6 for quadrupoles, ..."""
+        return (self.source_order + 1) * (self.source_order + 2) // 2
+
+    def build(self, positions, *, theta=None, ncrit=None):
+        """Build a tree over `positions`, (n, dim), to solve for many sets of sources.
+
+        theta: opening angle, 0.4 by default; smaller is more accurate and slower. The kernel-independent
+        and interpolation backends have none. ncrit: most particles in a leaf, by default 64. Those backends
+        use 256, or 128 on the CPU up to order 8.
+        """
+        if self.backend in _OWN_TREE and theta is not None:
+            raise ValueError(f"the {self.backend} backend has no opening angle: change the order instead")
+        return Tree(self, positions, 0.4 if theta is None else theta, ncrit or self._default_ncrit())
+
+    def _default_ncrit(self):
+        if self.backend not in _OWN_TREE:
+            return 64
+        return 128 if self.target == "cpu" and self.order <= 8 else 256
+
+    def __call__(self, positions, sources, *, theta=None, ncrit=None):
+        """Build a tree and solve once. See `build` and `Tree`."""
+        return self.build(positions, theta=theta, ncrit=ncrit)(sources)
+
+
+class Tree:
+    """A tree over fixed positions, from `FMM.build`. Call it with sources to solve."""
+
+    _handle = None
+
+    def __init__(self, fmm, positions, theta, ncrit):
+        x = np.ascontiguousarray(positions, dtype=np.float64)
+        if x.ndim != 2 or x.shape[1] != fmm.dim:
+            raise ValueError(f"positions must have shape (n, {fmm.dim}), not {x.shape}")
+        if len(x) == 0 or not np.isfinite(x).all():
+            raise ValueError("positions must be finite, and there must be at least one")
+        if not theta > 0 or ncrit < 1:
+            raise ValueError("theta must be positive and ncrit at least 1")
+        # The tree splits a cell until it holds fewer than ncrit particles, which never happens if that
+        # many coincide.
+        if fmm.backend not in _OWN_TREE and np.unique(x, axis=0, return_counts=True)[1].max() >= ncrit:
+            raise ValueError("ncrit must exceed the number of particles at any one position")
+        self.fmm, self.size = fmm, len(x)
+        handle = ctypes.c_void_p()
+        gpu = 0 if fmm.target == "cpu" else 2 if fmm.accurate else 1
+        fmm._library.call("fmmgen_create", ctypes.byref(handle), fmm.dim, x, len(x), ncrit, fmm.order, theta,
+                          int(fmm._compress), gpu)
+        self._handle = handle
+
+    def __call__(self, sources, method="fmm"):
+        """Sum over the sources, (n,) or (n, source_size), at every position, leaving out self-interaction.
+
+        method: "fmm", "barnes-hut", or "direct" for the exact sum. The last two always run on the CPU.
+        Returns the potential (n,), the field (n, 3), or both as a tuple, as chosen in `FMM`.
+        """
+        if method not in _METHODS:
+            raise ValueError(f"method must be one of {sorted(_METHODS)}")
+        if method == "barnes-hut" and self.fmm.backend in _OWN_TREE:
+            raise ValueError(f"the {self.fmm.backend} backend has no Barnes-Hut method")
+        number = np.complex128 if self.fmm._complex else np.float64
+        s = np.ascontiguousarray(sources, dtype=number)
+        size = self.fmm.source_size
+        if s.shape != (self.size, size) and not (size == 1 and s.shape == (self.size,)):
+            raise ValueError(f"sources must have shape ({self.size}, {size}), not {s.shape}")
+        columns = int(self.fmm.potential) + 3 * int(self.fmm.field)
+        if self.fmm.backend != "cartesian":
+            columns = 4   # always both
+        out = np.zeros((self.size, columns), dtype=number)
+        self.fmm._library.call("fmmgen_solve", self._handle, s.reshape(self.size, -1).view(np.float64),
+                               out.view(np.float64), _METHODS[method])
+        if not self.fmm.field:
+            return out[:, 0]
+        if not self.fmm.potential:
+            return out[:, -3:]
+        return out[:, 0], out[:, 1:]
+
+    def __del__(self):
+        if self._handle:
+            with self.fmm._library.lock:
+                self.fmm._library.lib.fmmgen_destroy(self._handle)
+            self._handle = None

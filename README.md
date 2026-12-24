@@ -6,7 +6,7 @@
 [![.github/workflows/actions.yml](https://github.com/rpep/fmmgen/actions/workflows/actions.yml/badge.svg)](https://github.com/rpep/fmmgen/actions/workflows/actions.yml)
 
 <p align="center">
-  <img src="assets/quadtree_2d.png" width="60%" alt="Adaptive quadtree over a clustered 2D particle distribution">
+  <img src="https://raw.githubusercontent.com/rpep/fmmgen/master/assets/quadtree_2d.png" width="60%" alt="Adaptive quadtree over a clustered 2D particle distribution">
 </p>
 <p align="center"><sub>An adaptive quadtree built from a clustered particle distribution, the kind fmmgen's
 generated operators and example tree code operate on.</sub></p>
@@ -29,7 +29,8 @@ drop straight into your own code rather than writing a tree code from scratch.
 
 fmmgen was originally written as part of the PhD research of Ryan Alexander Pepper at the University
 of Southampton, and is described in the accompanying paper (see [References](#references)
-below). fmmgen is licensed under the MIT License.
+below). fmmgen is licensed under the MIT License; packages
+of it also contain the headers of Eigen, under the MPL 2.0 and compatible licences.
 
 ## Features
 
@@ -43,7 +44,9 @@ below). fmmgen is licensed under the MIT License.
 - **C, C++, Fortran 90, or CUDA output**, plus an optional Cython wrapper (C/C++) so you can
   call the generated operators directly from Python while prototyping. Fortran output is a
   single free-form F90 module with `implicit none`, and supports everything except
-  `cython`, `atomic`, `gpu` and single precision.
+  `cython`, `atomic` and single precision.
+- **Runs from Python.** `fmmgen.FMM` compiles the generated operators and the tree code with your C++
+  compiler and runs them on NumPy arrays, on the CPU or, through Vulkan, a GPU.
 - **A ready-to-use tree code.** The `examples` folder contains a complete,
   OpenMP-parallelised FMM and Barnes-Hut implementation built on the generated
   operators, covering monopole, dipole, and quadrupole sources out of the box, in C++ and
@@ -54,14 +57,120 @@ below). fmmgen is licensed under the MIT License.
 
 ## Installation
 
-fmmgen requires Python 3.12+ and has few dependencies, the main one being SymPy. To try
-it out, install it and its requirements:
+fmmgen requires Python 3.12+ and has few dependencies, the main one being SymPy:
 
 ```bash
-git clone https://github.com/rpep/fmmgen.git
-cd fmmgen
-pip install .
+pip install fmmgen
 ```
+
+That is all it takes to generate code. To run it from Python as well, you need a C++17 compiler, on Linux
+or macOS. Without OpenMP (on a Mac: `brew install libomp`, or `gcc`) it uses a single thread. The compiler
+in `CXX` is preferred, if set.
+
+## Running from Python
+
+```python
+import numpy as np
+import fmmgen
+
+x = np.random.uniform(-1, 1, (100_000, 3))
+q = np.random.uniform(-1, 1, 100_000)
+
+fmm = fmmgen.FMM(order=6)     # generates and compiles on first use, then cached
+phi, field = fmm(x, q)        # potential, and field = -grad(potential)
+
+tree = fmm.build(x)           # for many sources at fixed positions
+phi, field = tree(q)
+exact, _ = tree(q, method="direct")
+```
+
+`fmmgen.available_targets()` says what this machine can run, and what is missing if it cannot:
+
+```python
+>>> fmmgen.available_targets()
+{'cpu': Target(available=True, detail='g++-15 (Homebrew GCC 15.2.0) 15.2.0'),
+ 'vulkan': Target(available=True, detail='Apple M2 Pro')}
+```
+
+`FMM(order=6, target="vulkan", accurate=True)` runs the expensive stages on the GPU in single precision; see
+`examples/README.md` for what that means for speed and accuracy. It takes any kernel made of functions that a
+shader can compute, which excludes only the likes of Bessel functions. The [other backends](#choosing-a-backend)
+can be faster or more accurate. `FMM(kernel=...)` takes any scalar
+three-dimensional [kernel](#other-kernels), such as `fmmgen.kernel.yukawa(1.0)`, and
+`source_order=1` dipoles. Compiled libraries are kept in the user's cache directory, or in
+`FMMGEN_CACHE_DIR`.
+
+### Choosing a backend
+
+`FMM(..., backend=...)` chooses how a group of particles is represented:
+
+| Backend | Kernels | Sources | Runs on |
+|---|---|---|---|
+| `"cartesian"` (default) | any | charges, dipoles, ... | CPU, GPU |
+| `"spherical"` | Laplace | charges | CPU |
+| `"kernel-independent"` | Laplace, Yukawa, Helmholtz | charges | CPU, GPU |
+| `"interpolation"` | any real one | charges, dipoles, ... | CPU |
+
+Times for one solve and relative errors of the field, for 100000 random charges in a cube on an M2 Pro (8+4 CPU
+cores, 19 GPU cores), with the best of the `ncrit` values tried:
+
+| Backend | Order | Laplace | Yukawa |
+|---|---|---|---|
+| Cartesian, CPU | 6 | 153 ms, 3e-6 | 582 ms, 2e-6 |
+| Cartesian, GPU, `accurate=True` | 6 | 22 ms, 3e-6 | 36 ms, 2e-6 |
+| spherical, CPU | 6 | 348 ms, 3e-7 | |
+| spherical, CPU | 10 | 485 ms, 2e-10 | |
+| kernel-independent, CPU | 6 | 85 ms, 4e-6 | 140 ms, 4e-6 |
+| kernel-independent, CPU | 10 | 212 ms, 4e-9 | 504 ms, 2e-9 |
+| kernel-independent, GPU | 6 | 6 ms, 5e-6 | 9 ms, 5e-6 |
+| interpolation, CPU | 6 | 46 ms, 1e-5 | 77 ms, 1e-5 |
+| interpolation, CPU | 8 | 88 ms, 4e-7 | 125 ms, 6e-7 |
+| interpolation, CPU | 12 | 121 ms, 2e-9 | 335 ms, 2e-9 |
+
+The order means something different for each, so compare errors. `accurate` belongs to the Cartesian backend.
+
+### Interpolation FMM
+
+```python
+from fmmgen.kernel import power_law
+
+fmm = fmmgen.FMM(order=8, kernel=power_law(2.5), backend="interpolation")
+phi, field = fmm(x, q)
+```
+
+This is a black-box FMM ([Fong and Darve, 2009](https://github.com/rpep/fmmgen/blob/master/REFERENCES.md)): it replaces the kernel by its interpolant on a grid in each cell, and needs
+only the kernel's values. So it takes any kernel, compiles in seconds at every order, and is often the fastest backend
+on a CPU. `order` is the number of grid points along the edge of a cell, from 2 to 12. The points are evenly spaced, for
+M2L to be done by FFT, and that has a limit: beyond 12 rounding errors grow again. The best errors are
+about 1e-9 for uniform points, but only 1e-6 for the field of a kernel without a singularity, like erf(r) / r, in
+clustered ones. For more digits use the kernel-independent or spherical backend.
+
+The kernel has to be smooth over a cell. One that oscillates many times across the domain needs too high an order: with 6
+wavelengths of cos(k r) / r along an edge of it, order 8 gave errors of 2e-5, and with 25, 0.8.
+
+### Kernel-independent FMM
+
+```python
+from fmmgen.kernel import helmholtz, yukawa
+
+fmm = fmmgen.FMM(order=6, kernel=yukawa(5.0), backend="kernel-independent")   # target="vulkan" for a GPU
+phi, field = fmm(x, q)
+
+waves = fmmgen.FMM(order=6, kernel=helmholtz(5.0), backend="kernel-independent")
+phi, field = waves(x, q + 0j)      # exp(i k r) / r: complex charges and results
+```
+
+This is a different method, which represents each cell by densities on a surface around it ([Ying, Biros and Zorin,
+2004](https://github.com/rpep/fmmgen/blob/master/REFERENCES.md)) and does M2L by FFT. `order` is the number of points along an edge of that surface. On the CPU it runs from 2 to
+16, in double precision, and each step gains about a digit: 6 gives about 1e-6 and 16 about 1e-13. On a GPU every
+stage runs there, in single precision, and it stops at 10; errors level off at about 1e-6, which order 6 reaches.
+
+Helmholtz is for low frequencies: at order 6 the error was 1e-5 to 3e-5 with 3 wavelengths across the domain, and 1% to
+2% with 6; order 8 gave 1e-4 or better for the latter. Building a tree also computes translation matrices, for each
+level unless the kernel is Laplace. That takes about 0.1 s at order 6 and 0.5 s at order 10, and 5 s at order 16.
+
+The matrices are computed with [Eigen](https://eigen.tuxfamily.org), which comes with the package. In a source
+checkout it is a submodule: `git submodule update --init`.
 
 ### Development
 
@@ -69,10 +178,20 @@ The project uses [uv](https://docs.astral.sh/uv/) for dependency management. To 
 development environment and run the test suite:
 
 ```bash
+git submodule update --init
 uv sync --all-groups
 uv run pytest tests
 uv run ruff check fmmgen tests
 ```
+
+Install the git hooks once to run the same lint on every commit and again before every push,
+so a push with failing lint is refused locally:
+
+```bash
+uv run pre-commit install
+```
+
+(`git push --no-verify` skips the hook; the `lint` job in CI is the check that cannot be skipped.)
 
 ## Example
 
@@ -116,7 +235,7 @@ potential = True
 field = False
 
 # Choose a language ('c', 'c++' or 'fortran'). 'fortran' writes <name>.f90, a Fortran 90
-# module, and does not support cython, atomic, gpu or precision='float'.
+# module, and does not support cython, atomic or precision='float'.
 language = 'c'
 
 # Choose the floating point precision of the generated code ('double' or 'float')
@@ -128,7 +247,8 @@ CSE = True
 # Choose at what order expressions like x*x*x*x*x are converted to pow(x, 5)
 minpow = 5
 
-# Enable/disable generation of Cython code to allow the use of the functions from Python:
+# Enable/disable generation of Cython code to allow the use of the functions from Python
+# (building it needs Cython: pip install "fmmgen[cython]"):
 cython = True
 
 # Wrap generated accumulation statements (e.g. 'M[0] += ...') in
@@ -147,12 +267,12 @@ harmonic_derivs = True
 # Nterms(p) = C(p+3,3) of the uncompressed form. This substantially reduces
 # the cost of M2L, the dominant operator at high expansion order, at the
 # cost of extra work in S2M/M2M/L2P. Currently supports source_order 0 or 1
-# only. See fmmgen.harmonic for the underlying identity, and [4] below.
+# only. See fmmgen.harmonic for the underlying identity, and REFERENCES.md.
 compress = False
 
-# Write CUDA '__device__' functions instead of plain C/C++. Not compatible
-# with cython=True, since there is no CUDA Cython wrapper.
-gpu = False
+# Where the operators should run. "cuda" writes CUDA '__device__' functions instead of plain
+# C/C++, and is not compatible with cython=True. ("cpu", "vulkan") adds Vulkan compute shaders.
+targets = "cpu"
 
 fmmgen.generate_code(order, module_name,
                      precision=precision,
@@ -166,7 +286,7 @@ fmmgen.generate_code(order, module_name,
                      atomic=atomic,
                      harmonic_derivs=harmonic_derivs,
                      compress=compress,
-                     gpu=gpu)
+                     targets=targets)
 
 
 # When Cython generation is enabled, it is possible to use the operator functions
@@ -211,6 +331,28 @@ one can enable or disable optimisations, which affects the run time significantl
 some compilers. `examples/fortran` holds the same example in Fortran 90, which uses
 `language='fortran'` to generate its operators.
 
+### Faster generation and compilation
+
+Generating and compiling high orders is expensive: both grow by roughly 2x per order, and order 8
+takes tens of seconds for each step (timings vary a lot with the machine and compiler). Three
+backwards-compatible options of `generate_code` help, none of which change the generated
+operators:
+
+- `jobs=N` (0 for all CPUs) builds and prints the operators in parallel worker processes.
+- `split=True` writes each operator to its own file, `<name>_<operator>.cpp` (for example
+  `operators_M2L_8.cpp`), so `make -j` can compile them concurrently; `<name>.cpp` keeps only the order-dispatch wrappers.
+  It works for every C and C++ generator: also `generate_kernel_code`, and the spherical backend with
+  `unroll=True` (its loop code is one small file). The manifest of `generate` lists the files.
+- `cache_dir` stores each order's generated text (JSON), so raising `order` only generates the new
+  orders. The default, `"auto"`, uses a private per-user directory in the system temporary
+  directory (`fmmgen-<uid>`); give a path to use another, or `None` to turn caching off.
+
+The generated operators are scalar straight-line code, so in our tests compiling them with `-O1`
+was noticeably quicker than `-O3` with no measurable change in run time. This may differ with
+your compiler, so check it on yours. `examples/Makefile` compiles the operators with `OPFLAGS`
+(`-O1` by default; set `OPFLAGS=${CXXFLAGS}` to use the same flags as everything else), and
+`make generate` uses all three options.
+
 In general, we do not recommend the use of the GNU compiler for this; in testing we find
 that the performance of the methods is significantly worse than when compiled with the
 Intel compiler. This has a side effect: we find that the symbolic algebra optimisations
@@ -218,17 +360,169 @@ have less of an effect on performance with the Intel compiler, which can factor
 expressions more effectively to avoid repeated computations than the GNU compiler at
 high optimisation levels.
 
+## Other kernels
+
+fmmgen is not limited to the Laplace kernel. Describe any translation-invariant kernel with
+`fmmgen.Kernel` and pass it to `generate_code` (or call `fmmgen.kernel.generate_kernel_code`
+directly to choose individual orders):
+
+```python
+import sympy as sp
+from fmmgen import generate_code
+from fmmgen.kernel import Kernel, power_law, lennard_jones
+
+x, y, z, k = sp.symbols("x y z k")
+r = sp.sqrt(x**2 + y**2 + z**2)
+laplace = {(2, 0, 0): 1, (0, 2, 0): 1, (0, 0, 2): 1}
+
+yukawa = Kernel(sp.exp(-k * r) / r, (x, y, z), params={"k": 0.7},
+                pde={**laplace, (0, 0, 0): -k**2})      # pde is optional
+generate_code(6, "yukawa", kernel=yukawa, CSE=True)      # orders 1..5: yukawa.h / yukawa.c
+
+# dipole sources of a dispersion kernel (integer powers are printed as multiplications)
+from fmmgen.kernel import generate_kernel_code
+generate_kernel_code(power_law(6), 8, "disp", source_order=1)
+```
+
+This emits S2M, M2M, M2L, L2L, L2P, M2P, P2P and P2P_batch, in 1 to 3 dimensions, in C, C++ or
+Fortran 90, with the same array layout as the Laplace operators. Sources of order `source_order`
+(0 charges, 1 dipoles, 2 quadrupoles, ...) have potential sum_m S_m d^m G(x - y) over the
+multi-indices of that order, derived from the kernel's derivative tensor for any kernel. M2M and L2L
+are kernel-independent Taylor shifts. The kernel enters only through the derivative tensor, which is
+evaluated by a recurrence in r^2 for radial kernels (no symbolic differentiation of the full kernel),
+or by `sp.diff` for non-radial ones. A `pde=` dictionary lets Laplace-, Helmholtz-, Yukawa- and
+biharmonic-type kernels get the higher derivatives from lower ones, and a `derivs=` callable replaces
+the derivative scheme entirely. `fmmgen.kernel` also ships power laws, Lennard-Jones, Morse,
+Buckingham, `erfc(a r)/r`, `erf(a r)/r`, Yukawa and softened gravity.
+
+Kernel parameters are baked in at generation time.
+
+### Backends and the manifest
+
+`fmmgen.generate(kernel, order, name, backend="cartesian", language="c")` is the front door for
+any kernel, scalar or tensor-valued. A *backend* decides how the kernel becomes operators; the
+Cartesian Taylor backend is the one that ships. `generate` writes `<name>.json` next to the
+sources, a manifest listing the files, the functions, the array sizes per order, the channels and
+the dependencies, so a driver can check what was generated:
+
+```python
+import fmmgen
+from fmmgen.kernel import yukawa
+
+man = fmmgen.generate(yukawa(1.0), 8, "yukawa", orders=[2, 4, 6, 8], language="c++")
+man.layouts[4]            # {'multipole': 35, 'local': 35, 'source': 1, 'output': 4}
+fmmgen.recommend(fmmgen.Problem(yukawa(1.0)), [4, 8])   # advice per order, never a silent choice
+```
+
+The Cartesian backend picks the fastest generator that applies. The Laplace kernel 1/r in three
+dimensions goes through `generate_code` (harmonic-aware derivative tensors); every other kernel goes
+through `generate_kernel_code`. Both emit the same operators with the same array layouts, and the manifest
+records the choice as `options["engine"]`. Two variants are emitted alongside the full operators when asked
+for, and listed with their layouts under `variants` in the manifest:
+
+- `planar=True` (any three-dimensional kernel): sources and targets confined to the z = 0 plane, with
+  moments still full 3D. Operators `S2Mxy_p`, `M2Lxy_p`, ... , `P2Pxy`, `P2P_batchxy` take smaller arrays
+  (n_z <= source order for the multipole array, n_z <= 1 for the local array, or 0 without the field). It is
+  also an option of `generate_code` and `generate_kernel_code`, and so of vector and separable kernels.
+- `compress=True` (the Laplace kernel only): trace-free operators `S2Mc_p`, ... with (p+1)^2 coefficients.
+
+#### CPU and GPU from one call
+
+`targets=("cpu", "vulkan")`, on `generate` or `generate_code`, also writes the M2L and P2P operators as
+Vulkan compute shaders. They are printed from the same expressions as the C or C++ operators, so the two
+share their expansions coefficient for coefficient: one program can use both, or choose at runtime.
+
+```python
+fmmgen.generate_code(8, "operators", CSE=True, minpow=11, harmonic_derivs=True, compress=True,
+                     language="c++", targets=("cpu", "vulkan"))
+```
+
+This writes `operators.{h,cpp}` exactly as without the option, plus `operators_*.comp` and
+`operators_vulkan.h`. `examples/README.md` shows how to build and run the example FMM with them, on macOS
+(through MoltenVK) or elsewhere. The shaders are single precision. They work for any
+three-dimensional kernel with one channel, in any units.
+
+`targets="cuda"` writes the same operators as CUDA `__device__` functions instead, to call from kernels of your own.
+There is no CUDA driver yet (see `TODO.md`).
+
+`FMMGEN_MAXORDER` is an exclusive bound in both generators, so a driver loops
+`order < FMMGEN_MAXORDER`.
+
+The spherical-harmonic backend (`backend="spherical"`, Laplace charges or dipoles) uses (p+1)^2 real coefficients
+per expansion, an O(p^4) M2L or an O(p^3) rotation-based one (`m2l="rotation"`, or the cached
+`M2Lrot_setup_p`/`M2Lrot_apply_p` pair for a uniform tree), and keeps improving at orders where the Cartesian
+operators are impractical to generate. In our single-thread micro-benchmarks (worst-case geometry, signed
+random charges, a shared machine, timings good to about 20%) the Laplace Cartesian operators were faster at
+moderate accuracy, about 3e-4 and looser, and the spherical ones were the only way to 1e-6 and 1e-8, so use
+`fmmgen.recommend` as a starting point, not as a verdict, and measure on your own tree. `planar=True` works
+here too: for charges in the z = 0 plane the coefficients with n + |m| odd vanish, so the planar expansions hold
+(p+1)(p+2)/2 entries, the O(p^4) operators do about a quarter of the work and the z field is exactly zero (the
+rotation-based M2L has no planar form, so `M2Lxy_p` is the plain sum). There is no compressed variant, since the
+expansion is already trace-free.
+
+The kernel-independent backend (`backend="kernel-independent"`) writes a header with the kernel as a C function, and
+shaders with `targets="vulkan"`. It has no operators to call one at a time: `examples/kifmm` has its drivers.
+
+`backend` may also be a mapping, `{4: "cartesian", "default": "other"}`, to use different backends at
+different orders. Backends coexist: in a mixed build each backend writes `<name>_<backend>.*` with its
+functions prefixed `<backend>_`, so everything links into one program. Backends are registered with
+`register_backend`. `examples/kernels` generates a non-Laplace kernel in C++ and Fortran 90 and
+checks it against direct summation, and `docs/design/backends-and-passes.md` is the draft design for
+tree-level passes and FFT-based backends.
+
+### Per-particle parameters and mixing rules
+
+Per-particle parameters with a separable mixing rule (Lennard-Jones with geometric or
+Lorentz-Berthelot mixing, per-particle epsilon and sigma) are handled by
+`fmmgen.separable.SeparableKernel`. The pair interaction is written as a short sum of radial
+kernels with per-particle weights, and each group of channels sharing one radial kernel is
+generated as one multi-channel operator set, with the functions of group `g` prefixed
+`<name>_g<g>_` in C and C++ (a module per group in Fortran):
+
+```python
+from fmmgen.separable import SeparableKernel
+
+lj = SeparableKernel.lennard_jones("geometric")   # r^-12 and r^-6 groups, 1 channel each
+lj.generate("lj", 8)                              # lj_g0.h/.c and lj_g1.h/.c
+```
+
+Geometric mixing gives 2 channels. Lorentz-Berthelot mixing expands binomially into 13 channels
+on r^-12 and 7 on r^-6, and `SeparableKernel.lennard_jones_lowrank` compresses the sigma factors
+to a given tolerance. The derivative tensor of a group is computed once and shared by its
+channels, which saves derivative work but not the contraction in M2L.
+
+### Tensor-valued kernels and Helmholtz
+
+A kernel given as an array is a tensor kernel. `contract` is an einsum-style string,
+"kernel,source->output", and defaults to `"ij,j->i"` for a matrix:
+
+```python
+import numpy as np
+from fmmgen import Kernel
+from fmmgen.vector import stokeslet
+
+x, y, z = X = sp.symbols("x y z")
+r = sp.sqrt(x**2 + y**2 + z**2)
+G = np.eye(3, dtype=int) / r + np.einsum("i,j->ij", np.array(X, dtype=object), np.array(X, dtype=object)) / r**3
+vk = Kernel(G)                    # one channel per distinct non-zero entry
+st = stokeslet()                  # the same kernel as one biharmonic kernel with order-2 sources
+st.generate("stokes", 6)          # one operator set per group: stokes_g0.h/.c, ...
+```
+
+Each group is a scalar kernel generated with `nchannels` source channels, and its functions are
+prefixed `<name>_g<i>_` in C and C++ (in Fortran each group is its own module), so all groups link
+into one program. `stokeslet()` and `kelvin(nu)` use a registered decomposition into a single
+biharmonic kernel, which is much cheaper than splitting the channels. `source_weights`, `output` and
+`direct` convert between your source vectors, the operator arrays and a direct sum.
+
+`helmholtz_cos(k)` and `helmholtz_sin(k)` are the real and imaginary parts of exp(i k r) / r. For a
+complex source a + ib generate each with `nchannels=2`. They are accurate for low frequency only (k times
+the box size up to about 4).
+
 ## References
 
-The code was developed with particular reference to the following academic papers.
-
-[1] Visscher, P. B., & Apalkov, D. M. (2010). Simple recursive implementation of fast multipole method. Journal of Magnetism and Magnetic Materials, 322(2), 275-281. https://doi.org/10.1016/j.jmmm.2009.09.033
-
-[2] Coles, J. P., & Masella, M. (2015). The fast multipole method and point dipole moment polarizable force fields. The Journal of Chemical Physics, 142(2), 24109. https://doi.org/10.1063/1.4904922
-
-[3] Beatson, R. and Greengard, L. (1997) A short course on fast multipole methods. In "Wavelets, Multilevel Methods and Elliptic PDEs", Oxford University Press, ISBN 0 19 850190 0
-
-[4] Coles, J. P., & Bieri, F. (2020). An optimizing symbolic algebra approach for generating fast multipole method operators. Computer Physics Communications, 251, 107081. https://doi.org/10.1016/j.cpc.2019.107081 (arXiv:1811.06332) - the `compress` option is fmmgen's implementation of the traceless/trace-free Cartesian tensor reduction discussed here.
+The papers and software that the methods here come from are in [REFERENCES.md](https://github.com/rpep/fmmgen/blob/master/REFERENCES.md), by the part of fmmgen that
+uses them. The Cartesian operators, with which it began, follow Visscher and Apalkov (2010) and Coles and Masella (2015).
 
 In addition, I would also point anyone interested in the Fast Multipole Method to the [video tutorial series](https://www.youtube.com/playlist?list=PLpa6_YduENMF080NikNninGG-7e1hK1eQ) of Dr. Rio Yokota of the Tokyo Institute of Technology for an overview and short course developing the 2-D method in a step-by-step way.
 

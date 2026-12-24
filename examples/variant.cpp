@@ -3,8 +3,13 @@
 #include "utils.hpp"
 #include <stdexcept>
 
+#ifdef FMMGEN_SPHERICAL
+static size_t full_msize(size_t order) { return FMMGEN_MULTIPOLESIZE[order]; }
+static size_t full_lsize(size_t order) { return FMMGEN_LOCALSIZE[order]; }
+#else
 static size_t full_msize(size_t order) { return Msize(order, FMMGEN_SOURCEORDER); }
 static size_t full_lsize(size_t order) { return Lsize(order, FMMGEN_SOURCEORDER); }
+#endif
 
 static const FMMVariant kFull = {
     S2M, M2M, M2L, L2L, L2P, M2P, full_msize, full_lsize, "uncompressed",

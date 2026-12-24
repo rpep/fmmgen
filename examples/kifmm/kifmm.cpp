@@ -1,0 +1,275 @@
+#include "kifmm.hpp"
+#include "operators_kifmm.h"
+#ifndef FMMGEN_VULKAN   // the Vulkan solver has its own stages, and only needs direct()
+#include "fft_m2l.hpp"
+#include "kifmm_operators.hpp"
+#include "kifmm_tree.hpp"
+#endif
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <vector>
+
+namespace {
+
+constexpr int NC = FMMGEN_KIFMM_COMPONENTS;
+
+//! Charges at points, or densities on a surface, as separate arrays. q[1] is only used if NC is 2.
+struct Sources { const double *x, *y, *z, *q[2]; };
+
+/*! Add the potential of sources [begin, end), and the field if asked for, at
+    (x, y, z) to `sum`, with the kernel s G(s r). A coincident source does not act. */
+template <bool Field>
+inline void evaluate(const Sources &from, size_t begin, size_t end, double x, double y, double z, double s, double *sum) {
+  double pr = 0, pi = 0, xr = 0, xi = 0, yr = 0, yi = 0, zr = 0, zi = 0;
+  const double *const qr = from.q[0], *const qi = from.q[NC - 1];
+  #pragma omp simd reduction(+:pr, pi, xr, xi, yr, yi, zr, zi)
+  for (size_t j = begin; j < end; j++) {
+    const double dx = x - from.x[j], dy = y - from.y[j], dz = z - from.z[j];
+    const double r2 = dx*dx + dy*dy + dz*dz, apart = r2 > 0.0 ? 1.0 : 0.0;
+    double g[2] = {0.0, 0.0}, f[2] = {0.0, 0.0};
+    fmmgen_kifmm_kernel(std::sqrt(r2 + (1.0 - apart)), s, g, f);
+    const double a = apart * qr[j], b = NC == 2 ? apart * qi[j] : 0.0;
+    pr += g[0]*a - g[1]*b;
+    if (NC == 2) pi += g[0]*b + g[1]*a;
+    if (!Field) continue;
+    const double fr = f[0]*a - f[1]*b, fi = NC == 2 ? f[0]*b + f[1]*a : 0.0;
+    xr += dx*fr; yr += dy*fr; zr += dz*fr;
+    if (NC == 2) xi += dx*fi, yi += dy*fi, zi += dz*fi;
+  }
+  const double re[4] = {pr, xr, yr, zr}, im[4] = {pi, xi, yi, zi};
+  for (int k = 0; k < (Field ? 4 : 1); k++) {
+    sum[NC * k] += re[k];
+    if (NC == 2) sum[NC * k + 1] += im[k];
+  }
+}
+
+//! One array per component from interleaved ones.
+struct Arrays {
+  std::vector<double> x, y, z, q[2];
+  explicit Arrays(size_t n) : x(n), y(n), z(n) { for (int c = 0; c < NC; c++) q[c].resize(n); }
+  Sources view() const { return {x.data(), y.data(), z.data(), {q[0].data(), q[1].data()}}; }
+};
+
+}  // namespace
+
+void KIFMM::direct(const double *x, size_t n, const double *q, double *F) {
+  Arrays all(n);
+  for (size_t i = 0; i < n; i++) {
+    all.x[i] = x[3*i]; all.y[i] = x[3*i + 1]; all.z[i] = x[3*i + 2];
+    for (int c = 0; c < NC; c++) all.q[c][i] = q[NC*i + c];
+  }
+  const Sources from = all.view();
+  #pragma omp parallel for
+  for (size_t i = 0; i < n; i++) {
+    double sum[4 * NC] = {};
+    evaluate<true>(from, 0, n, x[3*i], x[3*i + 1], x[3*i + 2], 1.0, sum);
+    std::copy(sum, sum + 4 * NC, F + 4 * NC * i);
+  }
+}
+
+#ifndef FMMGEN_VULKAN
+
+using namespace kifmm;
+
+namespace {
+
+//! y (+)= scale A x, for a row-major A with `stride` columns.
+void multiply(const double *A, size_t rows, size_t stride, double scale, const double *x, double *y, bool add) {
+  for (size_t i = 0; i < rows; i++) {
+    const double *a = A + i * stride * NC;
+    double re = 0.0, im = 0.0;
+    if (NC == 1) {
+      #pragma omp simd reduction(+:re)
+      for (size_t j = 0; j < stride; j++) re += a[j] * x[j];
+    } else {
+      #pragma omp simd reduction(+:re, im)
+      for (size_t j = 0; j < stride; j++) {
+        re += a[2*j] * x[2*j] - a[2*j + 1] * x[2*j + 1];
+        im += a[2*j] * x[2*j + 1] + a[2*j + 1] * x[2*j];
+      }
+    }
+    y[NC * i] = scale * re + (add ? y[NC * i] : 0.0);
+    if (NC == 2) y[NC * i + 1] = scale * im + (add ? y[NC * i + 1] : 0.0);
+  }
+}
+
+}  // namespace
+
+struct KIFMM::Impl {
+  Octree tree;
+  Lists lists;
+  bool far = false;
+  std::unique_ptr<Operators<double>> op;
+  std::unique_ptr<FftM2L<NC>> m2l;
+  Arrays bodies;
+  std::vector<std::vector<double>> surfaces[2];   // x, y, z per level, of the inner and the outer surface
+  std::vector<double> up, down;             // per cell: densities, check potentials
+
+  Impl(const double *x, size_t n, size_t ncrit, size_t order) : tree(build_octree(x, n, ncrit)), bodies(n) {
+    lists = build_lists(tree, 6 * ((uint32_t)order - 1) * ((uint32_t)order - 1) + 2);
+    for (size_t m = 0; m < n; m++) {
+      bodies.x[m] = tree.body[m][0]; bodies.y[m] = tree.body[m][1]; bodies.z[m] = tree.body[m][2];
+    }
+    far = !lists.families.empty() || !lists.cells.empty() || !lists.far.values.empty();
+    if (!far) return;
+    std::vector<double> scales{1.0};
+    if (!FMMGEN_KIFMM_HOMOGENEOUS) {
+      scales.clear();
+      for (uint32_t l = FAR_LEVEL; l <= tree.depth(); l++) scales.push_back(std::ldexp(tree.H, -(int)l));
+    }
+    op.reset(new Operators<double>((uint32_t)order, scales));
+    const size_t stride = op->stride;
+    for (int s = 0; s < 2; s++) for (uint32_t l = 0; l <= tree.depth(); l++) {
+      std::vector<double> xyz(3 * stride, 0.0);
+      for (size_t k = 0; k < op->surface; k++) for (int d = 0; d < 3; d++)
+        xyz[d * stride + k] = (s ? OUTER : INNER) * std::ldexp(op->points[4*k + d], -(int)l);
+      surfaces[s].push_back(xyz);
+    }
+    up.assign(tree.cells.size() * stride * NC, 0.0);
+    down.resize(up.size());
+    if (!lists.families.empty())
+      m2l.reset(new FftM2L<NC>(order, op->surface_to_lattice, tree, lists.families, std::move(op->factors),
+                               FMMGEN_KIFMM_HOMOGENEOUS));
+  }
+
+  size_t set_of(uint32_t level) const { return FMMGEN_KIFMM_HOMOGENEOUS ? 0 : level - FAR_LEVEL; }
+  const double *matrix(uint32_t level, uint32_t slot) const {
+    return &op->matrices[set_of(level)][(size_t)slot * op->surface * op->stride * NC];
+  }
+  double *row(std::vector<double> &v, size_t cell) const { return &v[cell * op->stride * NC]; }
+
+  //! Position of a body, or point of a surface, seen from the centre of another cell.
+  double shift(uint32_t from, uint32_t to, int d) const { return tree.cells[from].centre(d) - tree.cells[to].centre(d); }
+
+  //! Potential of the bodies of `leaf` on a surface of `cell`.
+  void to_surface(uint32_t leaf, uint32_t cell, int which, double *check) const {
+    const Span from = tree.cells[leaf].bodies;
+    const double *at = surfaces[which][tree.cells[cell].level].data();
+    const double s[3] = {shift(cell, leaf, 0), shift(cell, leaf, 1), shift(cell, leaf, 2)};
+    for (size_t k = 0; k < op->surface; k++)
+      evaluate<false>(bodies.view(), from.begin, from.end, at[k] + s[0], at[op->stride + k] + s[1],
+                      at[2 * op->stride + k] + s[2], tree.H, check + NC * k);
+  }
+
+  //! Potential and field of densities on a surface of `cell` at the bodies of `leaf`. parts: scratch for them.
+  void to_points(uint32_t cell, uint32_t leaf, int which, const double *density, std::vector<double> *parts,
+                 std::vector<double> &out) const {
+    const size_t n = op->surface, stride = op->stride;
+    const double *at = surfaces[which][tree.cells[cell].level].data();
+    Sources from{at, at + stride, at + 2 * stride, {density, density}};
+    if (NC == 2) for (int c = 0; c < 2; c++) {
+      for (size_t k = 0; k < n; k++) parts[c][k] = density[2*k + c];
+      from.q[c] = parts[c].data();
+    }
+    const Span to = tree.cells[leaf].bodies;
+    const double s[3] = {shift(leaf, cell, 0), shift(leaf, cell, 1), shift(leaf, cell, 2)};
+    for (uint32_t m = to.begin; m < to.end; m++)
+      evaluate<true>(from, 0, n, bodies.x[m] + s[0], bodies.y[m] + s[1], bodies.z[m] + s[2], tree.H,
+                     &out[(size_t)4 * NC * (m - to.begin)]);
+  }
+
+  void upward() {
+    #pragma omp parallel
+    {
+      std::vector<double> check(op->stride * NC), half(op->stride * NC);
+      #pragma omp for schedule(dynamic, 8)
+      for (size_t i = 0; i < lists.leaves.size(); i++) {
+        const uint32_t c = lists.leaves[i], level = tree.cells[c].level;
+        if (level < FAR_LEVEL) continue;
+        std::fill(check.begin(), check.end(), 0.0);
+        to_surface(c, c, 1, check.data());
+        multiply(matrix(level, UP_FIRST), op->surface, op->stride, 1.0, check.data(), half.data(), false);
+        multiply(matrix(level, UP_SECOND), op->surface, op->stride, tree.cells[c].h(), half.data(), row(up, c), false);
+      }
+      for (uint32_t level = tree.depth(); level-- > FAR_LEVEL;) {
+        #pragma omp for schedule(dynamic, 8)
+        for (uint32_t c = tree.levels[level]; c < tree.levels[level + 1]; c++) {
+          const OctreeCell &cell = tree.cells[c];
+          if (cell.leaf() || !cell.bodies.size()) continue;
+          std::fill(row(up, c), row(up, c) + op->stride * NC, 0.0);
+          for (uint32_t o = 0; o < 8; o++)
+            if (tree.cells[cell.child + o].bodies.size())
+              multiply(matrix(level, M2M + o), op->surface, op->stride, 1.0, row(up, cell.child + o), row(up, c), true);
+        }
+      }
+    }
+  }
+
+  void downward() {
+    #pragma omp parallel
+    {
+      #pragma omp for schedule(dynamic)
+      for (size_t i = 0; i < lists.cells.size(); i++)
+        for (uint32_t j = lists.local.offsets[i]; j < lists.local.offsets[i + 1]; j++)
+          to_surface(lists.local.values[j], lists.cells[i], 0, row(down, lists.cells[i]));
+      for (uint32_t level = FAR_LEVEL; level < tree.depth(); level++) {
+        #pragma omp for schedule(dynamic, 8)
+        for (uint32_t c = tree.levels[level]; c < tree.levels[level + 1]; c++) {
+          const OctreeCell &cell = tree.cells[c];
+          if (cell.leaf() || !cell.bodies.size()) continue;
+          for (uint32_t o = 0; o < 8; o++)
+            if (tree.cells[cell.child + o].bodies.size())
+              multiply(matrix(level, L2L + o), op->surface, op->stride, 1.0, row(down, c), row(down, cell.child + o), true);
+        }
+      }
+    }
+  }
+
+  void solve(const double *q, double *F) {
+    const size_t n = tree.original.size();
+    #pragma omp parallel for
+    for (size_t m = 0; m < n; m++)
+      for (int c = 0; c < NC; c++) bodies.q[c][m] = q[NC * (size_t)tree.original[m] + c];
+    if (far) {
+      #pragma omp parallel for
+      for (size_t i = 0; i < down.size(); i++) down[i] = 0.0;
+      upward();
+      // The matrices are for the kernel s G(s r), where s is the cell's half-width.
+      if (m2l) m2l->run(up, down, op->stride * NC, [](uint32_t level) { return std::ldexp(1.0, (int)level); });
+      downward();
+    }
+
+    // The kernel is H G(H d), and its slope minus the gradient with respect to d = r / H.
+    const double potential = 1.0 / tree.H, field = 1.0 / (tree.H * tree.H);
+    #pragma omp parallel
+    {
+      const size_t values = far ? op->stride * NC : 0;
+      std::vector<double> half(values), density(values), parts[2], out;
+      for (auto &v : parts) v.resize(values);
+      #pragma omp for schedule(dynamic, 4)
+      for (size_t i = 0; i < lists.leaves.size(); i++) {
+        const uint32_t leaf = lists.leaves[i], level = tree.cells[leaf].level;
+        const Span to = tree.cells[leaf].bodies;
+        out.assign((size_t)4 * NC * to.size(), 0.0);
+        for (uint32_t j = lists.near.offsets[i]; j < lists.near.offsets[i + 1]; j++) {
+          const uint32_t from = lists.near.values[j];
+          const Span span = tree.cells[from].bodies;
+          const double s[3] = {shift(leaf, from, 0), shift(leaf, from, 1), shift(leaf, from, 2)};
+          for (uint32_t m = to.begin; m < to.end; m++)
+            evaluate<true>(bodies.view(), span.begin, span.end, bodies.x[m] + s[0], bodies.y[m] + s[1],
+                           bodies.z[m] + s[2], tree.H, &out[(size_t)4 * NC * (m - to.begin)]);
+        }
+        for (uint32_t j = lists.far.offsets[i]; far && j < lists.far.offsets[i + 1]; j++)
+          to_points(lists.far.values[j], leaf, 0, row(up, lists.far.values[j]), parts, out);
+        if (far && level >= FAR_LEVEL) {
+          multiply(matrix(level, DOWN_FIRST), op->surface, op->stride, 1.0, row(down, leaf), half.data(), false);
+          multiply(matrix(level, DOWN_SECOND), op->surface, op->stride, tree.cells[leaf].h(), half.data(), density.data(),
+                   false);
+          to_points(leaf, leaf, 1, density.data(), parts, out);
+        }
+        for (uint32_t m = to.begin; m < to.end; m++)
+          for (int k = 0; k < 4 * NC; k++)
+            F[(size_t)4 * NC * tree.original[m] + k] = out[(size_t)4 * NC * (m - to.begin) + k]
+                                                       * (k < NC ? potential : field);
+      }
+    }
+  }
+};
+
+KIFMM::KIFMM(const double *x, size_t n, size_t ncrit, size_t order) : impl(new Impl(x, n, ncrit, order)) {}
+KIFMM::~KIFMM() = default;
+void KIFMM::solve(const double *q, double *F) { impl->solve(q, F); }
+
+#endif
