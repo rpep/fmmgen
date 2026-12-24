@@ -4,6 +4,7 @@ from sympy.printing.fortran import FCodePrinter as FBase
 import logging
 import re
 import sympy as sp
+from sympy.codegen.ast import Assignment
 from sympy import cse
 from sympy.polys.polyfuncs import horner as sp_horner
 from fmmgen.opts import basic as opts
@@ -34,7 +35,33 @@ def integral_exponent(e):
     return None
 
 
-class CCodePrinter(C99Base):
+class _LargeNumbers:
+    """Prints exact numbers beyond 64 bits as floating point ones. C has no integers that large, and a
+    fraction like (1e-10)**12, written out, can have a denominator that even a double cannot hold."""
+
+    def _print_Integer(self, expr):
+        return str(int(expr)) if abs(int(expr)) < 2**63 else self._print(sp.Float(expr, 17))
+
+    def _print_Rational(self, expr):
+        if max(abs(expr.p), expr.q) < 2**63:
+            return super()._print_Rational(expr)
+        return self._print(sp.Float(expr, 17))
+
+
+class _HalfPowers:
+    """Prints powers like x**(-5/2) with sqrt: pow is slow, and keeps loops from being vectorised."""
+
+    def _print_Pow(self, expr, **kwargs):
+        e = expr.exp
+        if not (e.is_Rational and e.q == 2 and 1 < abs(e.p) < 32):
+            return super()._print_Pow(expr, **kwargs)
+        base = self._print(expr.base)
+        root = self._print(sp.Pow(expr.base, sp.S.Half, evaluate=False))
+        product = "*".join([root] + [f"({base})"] * (abs(e.p) // 2))
+        return f"(1.0/({product}))" if e.p < 0 else f"({product})"
+
+
+class CCodePrinter(_LargeNumbers, _HalfPowers, C99Base):
     def __init__(self, settings={}, minpow=False):
         super(C99Base, self).__init__(settings)
         self.minpow = minpow
@@ -55,7 +82,7 @@ class CCodePrinter(C99Base):
             return super()._print_Pow(expr)
 
 
-class CXXCodePrinter(CXX11Base):
+class CXXCodePrinter(_LargeNumbers, _HalfPowers, CXX11Base):
     def __init__(self, settings={}, minpow=False):
         super(CXX11Base, self).__init__(settings)
         self.minpow = minpow
@@ -76,7 +103,7 @@ class CXXCodePrinter(CXX11Base):
             return super()._print_Pow(expr)
 
 
-class FortranCodePrinter(FBase):
+class FortranCodePrinter(_LargeNumbers, FBase):
     """Free-form Fortran 90 expression printer.
 
     Differences from stock sympy that matter here:
@@ -226,9 +253,36 @@ class FortranStatementWriter:
 class GLSLCodePrinter(CCodePrinter):
     """GLSL expressions, for the single precision compute shaders of fmmgen.vulkan."""
 
+    # GLSL has no erf, and its sin and cos are too inaccurate: fmmgen.vulkan defines these.
+    _FUNCTIONS = {"sin": "sine", "cos": "cosine", "erf": "errorFunction", "erfc": "errorFunctionC"}
+
+    def __init__(self, minpow=False):
+        super().__init__({"user_functions": self._FUNCTIONS, "math_macros": {}}, minpow=minpow)
+
     def _print_Integer(self, expr):
         # Coefficients pass 2^31 at high order, which GLSL rejects as an integer literal.
         return f"{int(expr)}.0"
+
+    def _print_Exp1(self, expr):
+        return self._print(expr.evalf(17))
+
+    _print_Pi = _print_NumberSymbol = _print_Exp1
+
+    # CSE hoists conditions into temporaries, and every temporary is a float. No "=" in them, or
+    # FunctionPrinter would take it for an assignment.
+    def _print_Relational(self, expr):
+        opposite = {sp.Ge: sp.Lt, sp.Le: sp.Gt}.get(type(expr))
+        if opposite:
+            return f"(1.0 - {self._print(opposite(*expr.args, evaluate=False))})"
+        return f"float({super()._print_Relational(expr)})"
+
+    def _print_Piecewise(self, expr):
+        out = self._print(expr.args[-1][0])
+        statement = isinstance(expr.args[0][0], Assignment)
+        for value, cond in reversed(expr.args[:-1]):
+            test, value = f"{self._print(cond)} > 0.5", self._print(value)
+            out = f"if ({test}) {{ {value} }} else {{ {out} }}" if statement else f"(({test}) ? ({value}) : ({out}))"
+        return out
 
 
 language_mapping = {
@@ -254,11 +308,11 @@ class SymbolIterator:
 
 
 class FunctionPrinter:
-    def __init__(self, language="c", precision="double", debug=True, gpu=False, minpow=False, horner=False):
+    def __init__(self, language="c", precision="double", debug=True, cuda=False, minpow=False, horner=False):
         logger.info(f'Function Printer created with precision "{precision}"')
 
-        self.gpu = gpu
-        if self.gpu:
+        self.cuda = cuda
+        if self.cuda:
             logger.info("Writing CUDA __device__ functions is enabled")
 
         if not debug:
@@ -284,8 +338,8 @@ class FunctionPrinter:
         if language == "fortran":
             if precision != "double":
                 raise NotImplementedError("Fortran output supports precision='double' only")
-            if gpu:
-                raise NotImplementedError("Fortran output does not support gpu=True")
+            if cuda:
+                raise NotImplementedError("there is no CUDA Fortran output")
             self.statements = FortranStatementWriter(self.printer)
         # Argument lists of every Fortran routine generated so far, in order,
         # as {name: [(argname, kind)]} with kind one of "scalar", "in", "inout".
@@ -452,7 +506,7 @@ class FunctionPrinter:
 
         combined_inputs = ", ".join([str(x) + " " + str(y) for x, y in zip(types, inputs)])
 
-        if self.gpu:
+        if self.cuda:
             return "__device__ void {}({})".format(name, combined_inputs)
         else:
             return "void {}({})".format(name, combined_inputs)
@@ -625,7 +679,7 @@ class FunctionPrinter:
             + ["const {} * {} S".format(pr, restrict), "size_t begin", "size_t end",
                "{} * {} {}".format(pr, restrict, LHS)]
         )
-        header = "void {}({})".format(name, args)
+        header = "{}void {}({})".format("__device__ " * self.cuda, name, args)
 
         # symbols here IS the coordinate list (strings): 2-wide for the
         # planar batch kernels, 3-wide otherwise.

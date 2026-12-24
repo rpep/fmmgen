@@ -662,6 +662,20 @@ def _write_sources(path_for, name, hext, fext, language, chunks, wrappers, split
             f.write(prelude + code)
 
 
+def check_targets(targets, language):
+    """Raise if the combination is not supported. Returns whether to write CUDA functions."""
+    unknown = set(targets) - {"cpu", "vulkan", "cuda"}
+    if unknown or not targets:
+        raise ValueError(f"unknown targets {sorted(unknown)}: choose from 'cpu', 'vulkan' and 'cuda'")
+    if "cuda" in targets and len(targets) > 1:
+        raise ValueError("the 'cuda' target cannot be combined with others: it writes the same files")
+    if "vulkan" in targets and "cpu" not in targets:
+        raise ValueError("targets must include 'cpu' with 'vulkan': the shaders cover M2L and P2P only")
+    if language == "fortran" and set(targets) != {"cpu"}:
+        raise NotImplementedError("the 'vulkan' and 'cuda' targets need C or C++ output")
+    return "cuda" in targets
+
+
 def generate_code(
     order,
     name,
@@ -677,7 +691,6 @@ def generate_code(
     field=True,
     source_order=0,
     atomic=False,
-    gpu=False,
     minpow=0,
     horner=False,
     language="c",
@@ -711,7 +724,7 @@ def generate_code(
         and the FMMGEN_* constants as module parameters instead of macros.
         Arrays are 1-based assumed-size, P2P_batch takes inclusive 1-based
         source bounds, and the order-dispatch wrappers `stop` on an order
-        that was not generated. cython, atomic, gpu and precision='float' are
+        that was not generated. cython, atomic and precision='float' are
         not supported with it; compress and planar are.
 
     cython_wrapper, bool:
@@ -862,8 +875,10 @@ def generate_code(
         C++ only.
 
     targets, sequence of str:
-        Where the operators should run. "cpu" (always needed) writes the C, C++
-        or Fortran sources. Adding "vulkan" also writes single precision compute
+        Where the operators should run. "cpu" writes the C, C++ or Fortran
+        sources. "cuda", on its own, writes the same operators as CUDA
+        __device__ functions, to call from kernels of your own; there is no
+        driver for them yet. Adding "vulkan" to "cpu" also writes single precision compute
         shaders for M2L and P2P, {name}_*.comp, and {name}_vulkan.h, from the
         same expressions and with the same expansion layouts, so CPU and GPU can
         be mixed within one solve or chosen between at runtime. The CPU output
@@ -875,29 +890,25 @@ def generate_code(
         of Laplace 1/r (monopole sources, any p, 1-3 dimensions; minpow 0 means automatic). Delegates to
         fmmgen.kernel.generate_kernel_code with orders 1..order-1 (as without ``kernel``); the Laplace-only
         options (compress, planar, source_order, harmonic_derivs, cython,
-        atomic, gpu) do not apply. With kernel=None nothing changes.
+        atomic) do not apply. With kernel=None nothing changes.
     """
     targets = (targets,) if isinstance(targets, str) else tuple(targets)
-    unknown = set(targets) - {"cpu", "vulkan"}
-    if unknown:
-        raise ValueError(f"unknown targets {sorted(unknown)}: choose from 'cpu' and 'vulkan'")
-    if "cpu" not in targets:
-        raise ValueError("targets must include 'cpu': the shaders cover M2L and P2P only")
-    if "vulkan" in targets and (kernel is not None or language == "fortran"):
-        raise NotImplementedError("the 'vulkan' target supports the Laplace kernel with C or C++ output only")
+    cuda = check_targets(targets, language)
+    if cuda and cython:
+        raise NotImplementedError("there is no Cython wrapper for CUDA functions")
 
     if kernel is not None:
         from fmmgen.kernel import generate_kernel_code
 
         generate_kernel_code(kernel, order - 1, name, language=language, CSE=CSE, potential=potential, field=field,
-                             minpow=minpow or None, include_dir=include_dir, src_dir=src_dir)
+                             minpow=minpow or None, include_dir=include_dir, src_dir=src_dir, targets=targets)
         return
     if save_opscounts:
         f = open(save_opscounts, "w")
 
     assert language in ["c", "c++", "fortran"], "Language must be 'c', 'c++' or 'fortran'"
     if language == "fortran":
-        unsupported = {"cython": cython, "atomic": atomic, "gpu": gpu}
+        unsupported = {"cython": cython, "atomic": atomic}
         bad = [k for k, v in unsupported.items() if v]
         if bad:
             raise NotImplementedError(f"language='fortran' does not support: {', '.join(bad)}")
@@ -930,10 +941,12 @@ def generate_code(
         logger.info("Harmonic compression enabled")
     if CSE:
         logger.info("CSE Enabled")
-        p = FunctionPrinter(language=language, precision=precision, debug=False, minpow=minpow, horner=horner)
+        p = FunctionPrinter(language=language, precision=precision, debug=False, cuda=cuda, minpow=minpow,
+                            horner=horner)
     else:
         logger.info("CSE Disabled")
-        p = FunctionPrinter(language=language, precision=precision, debug=True, minpow=minpow, horner=horner)
+        p = FunctionPrinter(language=language, precision=precision, debug=True, cuda=cuda, minpow=minpow,
+                            horner=horner)
 
     header = ""
     body = ""
@@ -984,7 +997,8 @@ def generate_code(
         if order <= orders[-1]:
             raise ValueError("order must exceed the largest of orders (FMMGEN_MAXORDER is exclusive)")
         start = cfg["start"] = orders[0]
-    printer_kwargs = dict(language=language, precision=precision, debug=not CSE, minpow=minpow, horner=horner)
+    printer_kwargs = dict(language=language, precision=precision, debug=not CSE, cuda=cuda, minpow=minpow,
+                          horner=horner)
     if language == "fortran" and jobs != 1:
         # The Fortran printer records each routine's argument list on the
         # printer object itself (see FunctionPrinter.signatures), which
@@ -1144,10 +1158,7 @@ def generate_code(
     if shaders:
         vulkan.write_shaders(name, src_dir or ".", shaders, cfg)
 
-    if cython and gpu:
-        raise Warning("Cannot write a Cython wrapper for GPU code; skipping")
-
-    elif cython:
+    if cython:
         logger.info(f"Generating Cython wrapper: {name}_wrap.pyx")
         library = f"{name}"
 

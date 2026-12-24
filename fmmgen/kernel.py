@@ -58,7 +58,7 @@ from .printers import FunctionPrinter
 
 __all__ = ["Kernel", "generate_kernel_code", "multi_indices", "Dref", "derivative_layers",
            "numeric_derivative_tensor", "power_law", "lennard_jones", "morse", "buckingham", "ewald_real",
-           "gaussian_screened_coulomb", "softened_power", "yukawa", "helmholtz_cos", "helmholtz_sin"]
+           "gaussian_screened_coulomb", "softened_power", "yukawa", "helmholtz", "helmholtz_cos", "helmholtz_sin"]
 
 R = sp.Symbol("R")  # plain symbol: the printer defines it when it sees it
 _Rpos = sp.Symbol("R", positive=True)
@@ -503,6 +503,7 @@ class _DTensor:
         layers, names = derivative_layers(kernel, pmax)
         self.loc = {}
         self.arrays = []  # (name, Matrix)
+        self.keys = (names, [[key for key, _ in layer] for layer in layers], [])  # names, keys and arrays by layer
         refs = {}
         uses_fk = False
         for lname, layer in zip(names, layers):
@@ -524,9 +525,13 @@ class _DTensor:
                                          for a in e.atoms(MatrixElement))
                 exprs.append(e)
             self.arrays.append((lname, sp.Matrix(exprs)))
+            self.keys[2].append(self.arrays[-1][1])
         if uses_fk:
             fs = kernel.radial_derivs(pmax)
             self.arrays.insert(0, (FK, sp.Matrix([_to_plain_R(f) for f in fs])))
+            zero = (0,) * kernel.dim
+            self.keys = ([FK, *self.keys[0]], [[("E", zero, k) for k in range(pmax + 1)], *self.keys[1]],
+                         [self.arrays[0][1], *self.keys[2]])
         missing = [n for n in multi_indices(kernel.dim, pmax) if n not in self.loc]
         if missing:
             raise ValueError(f"derivative scheme did not define D_n for {missing[:3]}...")
@@ -870,6 +875,7 @@ def generate_kernel_code(
     nchannels=1,
     prefix="",
     planar=False,
+    targets=("cpu",),
 ):
     """Write {name}.h/.c (or .cpp) -- or {name}.f90 -- for `kernel`.
 
@@ -906,6 +912,9 @@ def generate_kernel_code(
     same arguments but smaller multipole and local arrays (n_z <= source_order, and n_z <= 1 with the
     field, n_z <= 0 without): see FMMGEN_PLANAR_MULTIPOLESIZE and FMMGEN_PLANAR_LOCALSIZE, indexed by order.
 
+    targets: as in `generate_code`. "vulkan" needs three dimensions and one channel, and functions that GLSL
+    has or `fmmgen.vulkan` adds.
+
     report: optional dict, filled with {(op, p): (opscount, seconds)}.
     """
     if planar and kernel.dim != 3:
@@ -916,15 +925,26 @@ def generate_kernel_code(
         raise ValueError("prefix must be a valid C identifier fragment")
     if language not in ("c", "c++", "fortran"):
         raise ValueError("language must be c, c++ or fortran")
+    from .writer import check_targets
+
+    targets = (targets,) if isinstance(targets, str) else tuple(targets)
+    cuda = check_targets(targets, language)
     s, nch = source_order, nchannels
     dim, vars_ = kernel.dim, kernel.variables
+    if "vulkan" in targets and (dim != 3 or nch != 1):
+        raise NotImplementedError("the 'vulkan' target supports three-dimensional kernels with one channel")
     orders = list(orders) if orders is not None else list(range(s + 1, order + 1))
     if min(orders) < s:
         raise ValueError("every order must be >= source_order")
     order = max(orders)
     start = min(orders)
-    p = FunctionPrinter(language=language, debug=not CSE, minpow=64 if minpow is None else minpow)
+    p = FunctionPrinter(language=language, debug=not CSE, cuda=cuda, minpow=64 if minpow is None else minpow)
     coords = list(vars_)
+    shaders = None
+    if "vulkan" in targets:
+        from . import vulkan
+
+        shaders = vulkan.KernelShaders(kernel, s, len(shell_indices(dim, s)), debug=not CSE)
     header, body = "", ""
     if report is None:
         report = {}
@@ -983,6 +1003,14 @@ def generate_kernel_code(
             report[("D-derivation", str(q))] = (0, tD)
             if planar:
                 planar_emit("M2L", "L", ops, keep_l, in_m, coords + [Mxy], Dt)
+            if shaders:
+                arrays = vulkan._scaled_tensor(Dt, coords)
+                degrees = [[sum(n) for n in source_indices(dim, q, s)], [sum(n) for n in multi_indices(dim, q - s)]]
+                shaders.add_m2l(q, "full", arrays, ops, degrees)
+                if planar:
+                    kept = [[d[i] for i in keep] for d, keep in zip(degrees, (keep_m, keep_l))]
+                    arrays, ops = _planar_arrays(arrays, _planar_ops(ops, keep_l, in_m, zsym), zsym)
+                    shaders.add_m2l(q, "planar", arrays, ops, kept)
         if "L2L" in operators:
             ops = _ops_L2L(dim, vars_, q, s, nch)
             emit(f"L2L_{q}", "Ls", ops, coords + [Lq])
@@ -1014,6 +1042,14 @@ def generate_kernel_code(
                                              [str(v) for v in vars_], shell * nch)
             header += head
             body += _dedupe_R(code) + "\n" if language != "fortran" else code + "\n"
+
+        if shaders:
+            shaders.add_p2p("full", P2P, potential)
+            if planar:
+                shaders.add_p2p("planar", P2P_xy, potential)
+
+    if shaders:
+        shaders.write(name, src_dir or include_dir or ".", prefix)
 
     osize = ((1 if potential else 0) + (dim if field else 0)) * nch
     planar_tables = None
@@ -1154,6 +1190,16 @@ def yukawa(k=1.0, dim=3, **kw):
 
 def _helmholtz_pde(k, dim):
     return {**{tuple(2 if j == i else 0 for j in range(dim)): 1 for i in range(dim)}, tuple([0] * dim): k**2}
+
+
+def helmholtz(k=1.0, **kw):
+    """exp(i k r) / r, for complex sources, in three dimensions. k may have a positive imaginary part.
+
+    Only the kernel-independent backend takes a complex kernel. For the Cartesian one, generate
+    `helmholtz_cos` and `helmholtz_sin` separately.
+    """
+    k = _as_number(k.real) + sp.I * _as_number(k.imag) if isinstance(k, complex) else _as_number(k)
+    return Kernel.radial(sp.exp(sp.I * k * _r) / _r, _r, 3, pde=kw.pop("pde", _helmholtz_pde(k, 3)), **kw)
 
 
 def helmholtz_cos(k=1.0, dim=3, **kw):

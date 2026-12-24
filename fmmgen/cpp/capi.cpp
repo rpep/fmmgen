@@ -3,6 +3,7 @@
 // One library is built per kernel, order and set of options. The operator
 // variant is a global in the tree code, so calls into one library must not
 // overlap; fmmgen.runtime holds a lock.
+#include "guarded.hpp"
 #include "tree.hpp"
 #include "variant.hpp"
 #include "operators.h"
@@ -10,7 +11,6 @@
 #include "vulkan/vulkan_fmm.hpp"
 #endif
 
-#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -53,20 +53,6 @@ struct TreeSolver : Solver {
     tree.compute_field_fmm(out);
   }
 };
-
-template <typename F>
-int guarded(char *error, size_t length, F f) {
-  try {
-    f();
-    return 0;
-  } catch (const std::exception &e) {
-    std::strncpy(error, e.what(), length - 1);
-  } catch (...) {
-    std::strncpy(error, "unknown C++ exception", length - 1);
-  }
-  error[length - 1] = '\0';
-  return 1;
-}
 
 }  // namespace
 

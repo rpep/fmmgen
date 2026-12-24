@@ -4,8 +4,9 @@ version = "3.0.0a1"
 description = "Generate and run fast multipole and Barnes-Hut codes, for any kernel, expansion order and source order"
 authors = [{ name = "Ryan Pepper", email = "ryan.pepper1@gmail.com" }]
 readme = "README.md"
-license = "MIT"
-license-files = ["LICENSE"]
+# fmmgen is MIT. The packages also contain the headers of Eigen, which is mostly MPL-2.0.
+license = "MIT AND MPL-2.0 AND BSD-3-Clause AND Apache-2.0"
+license-files = ["LICENSE", "third_party/eigen/COPYING.*"]
 keywords = ["fast multipole method", "FMM", "Barnes-Hut", "n-body", "code generation", "GPU"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -47,10 +48,11 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.sdist]
-include = ["/fmmgen", "/examples", "/tests", "/docs", "/LICENSE", "/README.md"]
+include = ["/fmmgen", "/examples", "/tests", "/docs", "/LICENSE", "/README.md",
+           "/third_party/eigen/Eigen", "/third_party/eigen/COPYING.*"]
 exclude = ["/examples/operators*", "/examples/main"]
 
-# fmmgen.runtime compiles the example's tree code, so the wheel carries a copy of it.
+# fmmgen.runtime compiles the example's tree code, so the wheel carries a copy of it, and of Eigen (a submodule).
 [tool.hatch.build.targets.wheel.force-include]
 "examples/tree.cpp" = "fmmgen/cpp/tree.cpp"
 "examples/tree.hpp" = "fmmgen/cpp/tree.hpp"
@@ -62,6 +64,9 @@ exclude = ["/examples/operators*", "/examples/main"]
 "examples/variant.hpp" = "fmmgen/cpp/variant.hpp"
 "examples/vulkan/vulkan_fmm.cpp" = "fmmgen/cpp/vulkan/vulkan_fmm.cpp"
 "examples/vulkan/vulkan_fmm.hpp" = "fmmgen/cpp/vulkan/vulkan_fmm.hpp"
+"examples/vulkan/vulkan_context.hpp" = "fmmgen/cpp/vulkan/vulkan_context.hpp"
+"examples/kifmm" = "fmmgen/cpp/kifmm"
+"third_party/eigen/Eigen" = "fmmgen/cpp/eigen/Eigen"
 
 [tool.black]
 line-length = 120

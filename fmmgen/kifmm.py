@@ -1,0 +1,765 @@
+"""The kernel-independent FMM: Vulkan compute shaders, and the kernel as a C function for the CPU.
+
+A cell is represented by densities on a cube around it that reproduce its potential, instead of
+by the coefficients of an expansion (Ying, Biros and Zorin, J. Comput. Phys. 196, 591, 2004).
+All that needs of the kernel is its value, so the shaders here are the same for every kernel
+except for one function, which is printed from the SymPy expression. M2L is a convolution
+between two such cubes, and is done by FFT.
+
+`write_kifmm` writes {name}_kifmm.h, which has the kernel as a C function in double precision. That
+is all the CPU solver needs, and both solvers compute their translation matrices from it. For Vulkan
+it also writes, for each order p (points along an edge of the cube):
+
+* {name}_KI_P2S_{p}.comp (particles to a surface: S2M and P2L), {name}_KI_S2P_{p}.comp (the
+  reverse: L2P and M2P), {name}_KI_translate_{p}.comp (M2M, L2L and the change from potentials
+  to densities) and {name}_KI_{forward,product,inverse}_{p}.comp (M2L);
+* {name}_KI_P2P.comp.
+
+The header embeds the shaders, once glslc has compiled them, if FMMGEN_VULKAN is defined.
+
+examples/kifmm/ has the drivers, kifmm.cpp and vulkan_kifmm.cpp. They need Eigen for the singular value decompositions.
+M2L is grouped by parent, and the pseudo-inverse is applied as two factors. Inspired by exafmm-t (Wang, Yokota
+and Barba, JOSS 6, 3145, 2021).
+
+The shaders work in units of the root cell's half-width H, and in single precision. For the
+kernel G they evaluate H G(H d), which for a kernel like 1/r does not depend on H.
+
+A density on a closed surface can reproduce any solution of a second-order elliptic equation
+outside of it, so the kernel has to be the fundamental solution of one: laplacian(G) + c G = 0
+away from the origin. That covers Laplace, Yukawa and Helmholtz.
+"""
+import os
+import re
+
+import sympy as sp
+
+from .printers import CCodePrinter, GLSLCodePrinter
+
+MIN_ORDER = 2
+MAX_ORDER = {"cpu": 16, "vulkan": 10}
+SHADERS = ("P2S", "S2P", "translate", "forward", "product", "inverse")
+_r, _s, _u = sp.symbols("r s u", positive=True)
+
+
+def helmholtz_constant(kernel):
+    """c such that laplacian(G) + c G = 0 for r > 0, or a ValueError saying why the kernel does not qualify."""
+    if kernel.dim != 3 or kernel.profile is None:
+        raise ValueError("the kernel must be three-dimensional and depend on the distance only")
+    R = sp.Symbol("R", positive=True)
+    g = kernel.profile
+    c = sp.simplify(-(sp.diff(g, R, 2) + 2 * sp.diff(g, R) / R) / g)
+    if c.free_symbols:
+        raise ValueError("the kernel must satisfy laplacian(G) + c G = 0, as those of Laplace, Yukawa and Helmholtz do")
+    c = complex(c)
+    if abs(complex(sp.limit(R * g, R, 0))) == 0:
+        raise ValueError("the kernel must be singular at r = 0")
+    decay = decay_rate(c)
+    if decay and abs(complex((5 * g).subs(R, 5 / decay))) > abs(complex(g.subs(R, 1 / decay))):
+        raise ValueError("the kernel must not grow with distance")
+    return c
+
+
+def decay_rate(c):
+    """a, where solutions of laplacian(G) + c G = 0 fall off as exp(-a r)."""
+    return abs((c**0.5).imag) if c.imag or c.real < 0 else 0.0
+
+
+def _scaled(kernel):
+    """The kernel s G(s r), and minus its radial derivative over r, split into real and imaginary parts.
+
+    Returns [value] and [slope], with two entries each for a complex kernel. slope times the displacement
+    is the field."""
+    g = kernel.profile.subs(sp.Symbol("R", positive=True), _s * _r)
+    value = sp.powsimp(sp.expand(_s * g))
+    slope = sp.expand(-sp.diff(value, _r) / _r)
+    parts = [e.as_real_imag() for e in (value, slope)]
+    if all(sp.simplify(im) == 0 for _, im in parts):
+        return [[sp.powsimp(sp.expand(re_))] for re_, _ in parts]
+    return [[sp.powsimp(sp.expand(e)) for e in p] for p in parts]
+
+
+def is_homogeneous(kernel):
+    """Whether G(s r) = G(r) / s, so that one set of translation matrices serves every level."""
+    return not any(e.has(_s) for part in _scaled(kernel) for e in part)
+
+
+def _reciprocal(e):
+    """Negative powers of r as powers of u = 1/r."""
+    return e.replace(lambda p: p.is_Pow and p.base == _r and p.exp.is_Integer and p.exp < 0,
+                     lambda p: _u ** (-p.exp))
+
+
+def _statements(exprs, names, printer, kind):
+    """Assignments of exprs to names, after common subexpression elimination."""
+    temporaries, reduced = sp.cse(exprs, symbols=(sp.Symbol(f"t{i}") for i in range(10000)))
+    lines = [f"  {kind} {t} = {printer.doprint(e)};" for t, e in temporaries]
+    return lines + [f"  {n} = {printer.doprint(e)};" for n, e in zip(names, reduced)]
+
+
+def _glsl_kernel(kernel):
+    value, slope = _scaled(kernel)
+    exprs = [_reciprocal(sp.expand(e)) for e in value + slope]
+    # sin and cos of the same angle come from one call.
+    angles = sorted({f.args[0] for e in exprs for f in e.atoms(sp.sin, sp.cos)}, key=str)
+    printer = GLSLCodePrinter(minpow=64)
+    n, lines = len(value), []
+    for i, a in enumerate(angles):
+        lines.append(f"  vec2 phase{i} = unitPhase({printer.doprint(a)});")
+        exprs = [e.subs({sp.cos(a): sp.Symbol(f"phase{i}.x"), sp.sin(a): sp.Symbol(f"phase{i}.y")}) for e in exprs]
+    names = ["value", "slope"] if n == 1 else ["value.x", "value.y", "slope.x", "slope.y"]
+    only_value = lines + _statements(exprs[:n], names[:n], printer, "float")
+    return _KERNEL.replace("@VALUE@", "\n".join(only_value)).replace(
+        "@BOTH@", "\n".join(lines + _statements(exprs, names, printer, "float")))
+
+
+def vectorisable(code):
+    """(code, helpers): C code that calls our own exp, sin and cos, and their definitions if it does."""
+    code, uses = re.subn(r"\b(exp|sin|cos)\(", r"fmmgen_\1(", code)
+    return code, _C_MATH if uses else ""
+
+
+def _c_kernel(kernel):
+    value, slope = _scaled(kernel)
+    names = [f"value[{i}]" for i in range(len(value))] + [f"slope[{i}]" for i in range(len(value))]
+    body = "\n".join(_statements(value + slope, names, CCodePrinter(minpow=64), "double"))
+    body, helpers = vectorisable(body)
+    return (helpers +
+            "/* s G(s r), and minus its derivative over r: real part, then the imaginary part if there is one. */\n"
+            f"static inline void fmmgen_kifmm_kernel(double r, double s, double *value, double *slope) {{\n{body}\n"
+            "  (void)s;\n}\n")
+
+
+def surface_points(p):
+    return 6 * (p - 1) ** 2 + 2
+
+
+def _shaders(kernel, p):
+    """{shader: GLSL} for order p, or for P2P if p is None."""
+    components = len(_scaled(kernel)[0])
+    n = surface_points(p) if p else 0
+    head = ["#version 450", f"// Generated by fmmgen: kernel-independent FMM, {f'order {p}' if p else 'P2P'}.",
+            f"#define COMPLEX {int(components == 2)}"]
+    if p:
+        head += [f"const uint ORDER = {p}u;      // surface points along an edge of the cube",
+                 f"const uint SURFACE = {n}u;  // surface points in total",
+                 f"const uint STRIDE = {(n + 3) // 4 * 4}u;   // rounded up, for vec4 access"]
+    head = "\n".join(head) + "\n" + _COMMON
+    if not p:
+        return {"P2P": head + _glsl_kernel(kernel) + _P2P}
+    particles, m2l = head + _glsl_kernel(kernel), head + _M2L_COMMON
+    return {"P2S": particles + _P2S, "S2P": particles + _S2P, "translate": head + _TRANSLATE,
+            "forward": m2l + _FORWARD, "product": m2l + _PRODUCT, "inverse": m2l + _INVERSE}
+
+
+def output_files(name, orders, targets):
+    shaders = [f"{name}_KI_{s}_{p}.comp" for p in orders for s in SHADERS] + [f"{name}_KI_P2P.comp"]
+    return shaders * ("vulkan" in targets) + [f"{name}_kifmm.h"]
+
+
+def write_kifmm(kernel, name, orders, out_dir, targets=("cpu",)):
+    """Write the header for `kernel`, and the shaders if targets has "vulkan". Returns the file names."""
+    c = helmholtz_constant(kernel)
+    most = min(MAX_ORDER[t] for t in targets)
+    if any(not MIN_ORDER <= p <= most for p in orders):
+        raise ValueError(f"kernel-independent orders run from {MIN_ORDER} to {most} for {', '.join(targets)}: "
+                         "pass orders=[...]")
+    # Shaders left by an earlier run would otherwise still be picked up by a *.comp glob.
+    stale = re.compile(re.escape(name) + r"_KI_\w+\.comp(?:\.inc)?")
+    for old in os.listdir(out_dir):
+        if stale.fullmatch(old):
+            os.remove(os.path.join(out_dir, old))
+    texts = {}
+    if "vulkan" in targets:
+        texts[f"{name}_KI_P2P"] = _shaders(kernel, None)["P2P"]
+        for p in orders:
+            texts.update({f"{name}_KI_{s}_{p}": t for s, t in _shaders(kernel, p).items()})
+    for stem, text in texts.items():
+        with open(os.path.join(out_dir, f"{stem}.comp"), "w") as fh:
+            fh.write(text)
+
+    guard = f"FMMGEN_{re.sub(r'[^A-Za-z0-9]', '_', name).upper()}_KIFMM_H"
+    out = [f"#ifndef {guard}", f"#define {guard}", "/* Generated by fmmgen: see fmmgen/kifmm.py. */",
+           "#include <math.h>", "#include <stddef.h>", "#include <stdint.h>", "#include <string.h>", "",
+           f"#define FMMGEN_KIFMM_COMPONENTS {len(_scaled(kernel)[0])}  /* 1 for a real kernel, 2 for a complex one */",
+           f"#define FMMGEN_KIFMM_HOMOGENEOUS {int(is_homogeneous(kernel))}",
+           f"#define FMMGEN_KIFMM_DECAY {decay_rate(c)!r}  /* a, where the kernel falls off as exp(-a r) */", "",
+           _c_kernel(kernel)]
+    if texts:
+        out += _embedded(name, orders, texts)
+    out += ["#endif", ""]
+    with open(os.path.join(out_dir, f"{name}_kifmm.h"), "w") as fh:
+        fh.write("\n".join(out))
+    return output_files(name, orders, targets)
+
+
+def _embedded(name, orders, texts):
+    """The compiled shaders, as tables."""
+    def ref(stem):
+        return f"{{{stem}_spirv, sizeof({stem}_spirv)}}"
+
+    out = ["#ifdef FMMGEN_VULKAN",
+           f"/* Compile every {name}_KI_*.comp first, with glslc -O -mfmt=c x.comp -o x.comp.inc */",
+           "typedef struct {", "  const uint32_t *spirv;", "  size_t bytes;", "} FmmgenKifmmShader;", "",
+           "typedef struct {", "  int order;",
+           "  FmmgenKifmmShader to_surface, to_points, translate, forward, product, inverse;",
+           "} FmmgenKifmmOrder;", ""]
+    for stem in texts:
+        out += [f"static const uint32_t {stem}_spirv[] =", f'#include "{stem}.comp.inc"', ";"]
+    out += ["", f"static const FmmgenKifmmShader fmmgen_kifmm_p2p = {ref(f'{name}_KI_P2P')};",
+            "static const FmmgenKifmmOrder fmmgen_kifmm_orders[] = {"]
+    out += [f"  {{{p}, " + ",\n   ".join(ref(f"{name}_KI_{s}_{p}") for s in SHADERS) + "}," for p in orders]
+    return out + ["};", "#endif", ""]
+
+
+# The C library's exp, sin and cos keep a compiler from vectorising the loops over particles, except on
+# some platforms, and those loops are most of the work. These are accurate to about 2e-16 (exp for
+# arguments up to 700, sin and cos up to 1e6) and have no branches.
+_C_MATH = """\
+static inline double fmmgen_exp(double x) {
+  const double shift = 6755399441055744.0;   /* 1.5 * 2^52: adding it leaves the nearest integer in the low bits */
+  const double low = x < -708.0 ? -708.0 : x, t = low * 1.4426950408889634 + shift, n = t - shift;
+  const double y = (low - n * 0.6931471803691238) - n * 1.9082149292705877e-10;
+  double sum = 1.0/6227020800.0, power;
+  uint64_t bits;
+  sum = sum*y + 1.0/479001600.0; sum = sum*y + 1.0/39916800.0; sum = sum*y + 1.0/3628800.0;
+  sum = sum*y + 1.0/362880.0; sum = sum*y + 1.0/40320.0; sum = sum*y + 1.0/5040.0; sum = sum*y + 1.0/720.0;
+  sum = sum*y + 1.0/120.0; sum = sum*y + 1.0/24.0; sum = sum*y + 1.0/6.0; sum = sum*y + 0.5;
+  sum = sum*y + 1.0; sum = sum*y + 1.0;
+  memcpy(&bits, &t, 8);
+  bits = (bits + 1023) << 52;
+  memcpy(&power, &bits, 8);
+  return sum * power;
+}
+
+/* sin(x + quarter * pi/2) */
+static inline double fmmgen_sine(double x, uint64_t quarter) {
+  const double shift = 6755399441055744.0, t = x * 0.6366197723675814 + shift, n = t - shift;
+  const double y = (x - n * 1.5707963267341256) - n * 6.077100506506192e-11, z = y*y;
+  double s = 1.0/355687428096000.0, c = 1.0/20922789888000.0, value;
+  uint64_t bits;
+  s = s*z - 1.0/1307674368000.0; s = s*z + 1.0/6227020800.0; s = s*z - 1.0/39916800.0; s = s*z + 1.0/362880.0;
+  s = s*z - 1.0/5040.0; s = s*z + 1.0/120.0; s = s*z - 1.0/6.0; s = y + y*z*s;
+  c = c*z - 1.0/87178291200.0; c = c*z + 1.0/479001600.0; c = c*z - 1.0/3628800.0; c = c*z + 1.0/40320.0;
+  c = c*z - 1.0/720.0; c = c*z + 1.0/24.0; c = c*z - 0.5; c = c*z + 1.0;
+  memcpy(&bits, &t, 8);
+  bits += quarter;
+  value = (bits & 1) ? c : s;
+  return (bits & 2) ? -value : value;
+}
+static inline double fmmgen_sin(double x) { return fmmgen_sine(x, 0); }
+static inline double fmmgen_cos(double x) { return fmmgen_sine(x, 1); }
+
+"""
+
+
+# ----------------------------------------------------------------------------
+# GLSL. Only the kernel depends on the problem. Everything stays within the limits that
+# Vulkan 1.1 guarantees: 128 invocations per workgroup, 16 KiB of shared memory.
+# ----------------------------------------------------------------------------
+
+_COMMON = """\
+const uint GROUP_SIZE = 64u;
+const uint NONE = 0xffffffffu;
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Particles are stored relative to the centre of their leaf, so close pairs keep
+// full accuracy wherever they are in the domain. The offset between two centres
+// is exact in single precision, but must be computed by the host: a compiler that
+// reassociates x + (a - b) into (x + a) - b would lose all of that accuracy.
+struct Block {
+  float shiftX;  // Receiving cell's centre minus the source leaf's centre.
+  float shiftY;
+  float shiftZ;
+  uint begin;  // Source particles.
+  uint end;
+};
+
+vec2 complexMul(vec2 a, vec2 b) {
+  return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+// Charges, densities, matrices and potentials.
+#if COMPLEX
+#define VALUE vec2
+#define ZERO vec2(0.0)
+#else
+#define VALUE float
+#define ZERO 0.0
+#endif
+
+"""
+
+_KERNEL = """\
+layout(constant_id = 0) const float s = 1.0;  // the root cell's half-width
+
+#if COMPLEX
+struct Source { float x; float y; float z; float re; float im; };
+#define FIELD mat2x4  // real and imaginary parts of (potential, field)
+vec3 position(Source q) { return vec3(q.x, q.y, q.z); }
+VALUE charge(Source q) { return vec2(q.re, q.im); }
+#else
+#define Source vec4
+#define FIELD vec4    // potential, field
+vec3 position(Source q) { return q.xyz; }
+VALUE charge(Source q) { return q.w; }
+#endif
+
+// cos and sin. Vulkan only promises an absolute error of 2^-11 for its own; these polynomials
+// reach single precision.
+vec2 unitPhase(float angle) {
+  float turns = angle * 0.6366197723675814;
+  float nearest = floor(turns + 0.5);
+  float x = (turns - nearest) * 1.5707963267948966;
+  float x2 = x * x;
+  float sine = x + x * x2 * (-1.6666654611e-1 + x2 * (8.3321608736e-3 - x2 * 1.9515295891e-4));
+  float cosine = 1.0 - 0.5 * x2 + x2 * x2 * (4.166664568e-2 + x2 * (-1.388731625e-3 + x2 * 2.443315712e-5));
+  int quadrant = int(nearest) & 3;
+  vec2 turned = (quadrant & 1) != 0 ? vec2(-sine, cosine) : vec2(cosine, sine);
+  return (quadrant & 2) != 0 ? -turned : turned;
+}
+
+// The kernel at distance r = 1 / u.
+VALUE kernelValue(float r, float u) {
+  VALUE value;
+@VALUE@
+  return value;
+}
+
+// Also minus its derivative over r.
+void kernelBoth(float r, float u, out VALUE value, out VALUE slope) {
+@BOTH@
+}
+
+VALUE times(VALUE a, VALUE b) {
+#if COMPLEX
+  return complexMul(a, b);
+#else
+  return a * b;
+#endif
+}
+
+// Potential at displacement d = target - source of a charge q. Coincident points do not interact.
+VALUE potential(vec3 d, VALUE q) {
+  float r2 = dot(d, d);
+  if (r2 == 0.0) return ZERO;
+  float u = inversesqrt(r2);
+  return times(kernelValue(r2 * u, u), q);
+}
+
+// Potential, and minus its gradient with respect to the target.
+FIELD field(vec3 d, VALUE q) {
+  float r2 = dot(d, d);
+  if (r2 == 0.0) return FIELD(0.0);
+  float u = inversesqrt(r2);
+  VALUE value, slope;
+  kernelBoth(r2 * u, u, value, slope);
+  value = times(value, q);
+  slope = times(slope, q);
+#if COMPLEX
+  return mat2x4(vec4(value.x, d * slope.x), vec4(value.y, d * slope.y));
+#else
+  return vec4(value, d * slope);
+#endif
+}
+
+"""
+
+_P2P = """\
+// Near field: one invocation per target, looping over its leaf's source blocks.
+layout(push_constant) uniform Push { uint first; uint last; } pc;
+
+layout(std430, binding = 0) readonly buffer Targets { uvec4 targets[]; };  // xyz bits, leaf
+layout(std430, binding = 1) readonly buffer Sources { Source sources[]; };
+layout(std430, binding = 2) readonly buffer Offsets { uint offsets[]; };
+layout(std430, binding = 3) readonly buffer Blocks { Block blocks[]; };
+layout(std430, binding = 4) buffer Results { FIELD results[]; };
+
+void main() {
+  uint t = pc.first + gl_GlobalInvocationID.x;
+  if (t >= pc.last) return;
+  vec3 x = uintBitsToFloat(targets[t].xyz);
+  uint leaf = targets[t].w;
+  uint last = offsets[leaf + 1u];
+  FIELD sum = FIELD(0.0);
+  for (uint b = offsets[leaf]; b < last; ++b) {
+    Block block = blocks[b];
+    vec3 local = x + vec3(block.shiftX, block.shiftY, block.shiftZ);
+    for (uint s = block.begin; s < block.end; ++s) {
+      Source source = sources[s];
+      sum += field(local - position(source), charge(source));
+    }
+  }
+  results[t] += sum;
+}
+"""
+
+_P2S = """\
+// Check potentials on a cell's surface from particles. Serves both P2M (outer
+// surface, own particles) and P2L (inner surface, X-list particles).
+layout(push_constant) uniform Push { uint first; uint last; float alpha; } pc;
+
+struct Item { uint row; uint blockBegin; uint blockEnd; float halfWidth; };
+
+layout(std430, binding = 0) readonly buffer Items { Item items[]; };
+layout(std430, binding = 1) readonly buffer Blocks { Block blocks[]; };
+layout(std430, binding = 2) readonly buffer Sources { Source sources[]; };
+layout(std430, binding = 3) readonly buffer Surface { vec4 surface[]; };
+layout(std430, binding = 4) buffer Check { VALUE check[]; };
+
+void main() {
+  uint id = pc.first + gl_GlobalInvocationID.x;
+  if (id >= pc.last) return;
+  Item item = items[id / SURFACE];
+  uint k = id % SURFACE;
+  vec3 offset = pc.alpha * item.halfWidth * surface[k].xyz;
+  VALUE sum = ZERO;
+  for (uint b = item.blockBegin; b < item.blockEnd; ++b) {
+    Block block = blocks[b];
+    vec3 local = offset + vec3(block.shiftX, block.shiftY, block.shiftZ);
+    for (uint s = block.begin; s < block.end; ++s) {
+      Source source = sources[s];
+      sum += potential(local - position(source), charge(source));
+    }
+  }
+  check[item.row * STRIDE + k] += sum;
+}
+"""
+
+_S2P = """\
+// Potential and field at particles from equivalent densities on surfaces.
+// Serves both L2P (outer surface, own cell) and M2P (inner surface, W list).
+layout(push_constant) uniform Push { uint first; uint last; float alpha; } pc;
+
+struct Entry { float shiftX; float shiftY; float shiftZ; float halfWidth; uint row; };
+
+layout(std430, binding = 0) readonly buffer Targets { uvec4 targets[]; };
+layout(std430, binding = 1) readonly buffer Offsets { uint offsets[]; };
+layout(std430, binding = 2) readonly buffer Entries { Entry entries[]; };
+layout(std430, binding = 3) readonly buffer Surface { vec4 surface[]; };
+layout(std430, binding = 4) readonly buffer Density { VALUE density[]; };
+layout(std430, binding = 5) buffer Results { FIELD results[]; };
+
+void main() {
+  uint t = pc.first + gl_GlobalInvocationID.x;
+  if (t >= pc.last) return;
+  vec3 x = uintBitsToFloat(targets[t].xyz);
+  uint leaf = targets[t].w;
+  uint last = offsets[leaf + 1u];
+  FIELD sum = FIELD(0.0);
+  for (uint e = offsets[leaf]; e < last; ++e) {
+    Entry entry = entries[e];
+    vec3 local = x + vec3(entry.shiftX, entry.shiftY, entry.shiftZ);
+    float scale = pc.alpha * entry.halfWidth;
+    uint base = entry.row * STRIDE;
+    for (uint k = 0u; k < SURFACE; ++k) {
+      sum += field(local - scale * surface[k].xyz, density[base + k]);
+    }
+  }
+  results[t] += sum;
+}
+"""
+
+_TRANSLATE = """\
+// Batched dense matrix-vector products: y[dst] (+)= sum_t scale * M[mat] x[src].
+// Used for the split pseudo-inverses and for the M2M and L2L translations.
+// Grouping all terms of one destination in a single item avoids write races.
+layout(push_constant) uniform Push { uint first; uint last; uint itemOffset; uint terms; uint accumulate; } pc;
+
+struct Term { uint dst; uint src; uint matrix; float scale; };
+
+layout(std430, binding = 0) readonly buffer Terms { Term terms[]; };
+layout(std430, binding = 1) readonly buffer Matrices { vec4 matrices[]; };
+layout(std430, binding = 2) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 3) buffer Output { VALUE y[]; };
+
+void main() {
+  uint id = pc.first + gl_GlobalInvocationID.x;
+  if (id >= pc.last) return;
+  uint item = pc.itemOffset + (id / SURFACE) * pc.terms;
+  uint row = id % SURFACE;
+  // Each vec4 holds four real or two complex entries.
+#if COMPLEX
+  const uint width = STRIDE / 2u;
+#else
+  const uint width = STRIDE / 4u;
+#endif
+  VALUE sum = ZERO;
+  for (uint t = 0u; t < pc.terms; ++t) {
+    Term term = terms[item + t];
+    if (term.src == NONE) continue;
+    uint m = (term.matrix * SURFACE + row) * width;
+    uint v = term.src * width;
+    VALUE partial = ZERO;
+    for (uint j = 0u; j < width; ++j) {
+      vec4 a = matrices[m + j];
+      vec4 b = x[v + j];
+#if COMPLEX
+      partial += vec2(dot(vec4(a.x, -a.y, a.z, -a.w), b), dot(a, b.yxwz));
+#else
+      partial += dot(a, b);
+#endif
+    }
+    sum += term.scale * partial;
+  }
+  uint target = terms[item].dst * STRIDE + row;
+  y[target] = pc.accumulate != 0u ? y[target] + sum : sum;
+}
+"""
+
+_M2L_COMMON = """\
+// M2L works on families: the eight children of one parent. Spectra are stored
+// frequency-major, [frequency][family][child], so that the Hadamard stage, which
+// handles one frequency per workgroup, reads contiguous memory.
+const uint GRID = 2u * ORDER;       // convolution grid edge
+#if COMPLEX
+const uint MODES = GRID;          // kx modes kept: all of them,
+#else
+const uint MODES = ORDER + 1u;      // or half, by symmetry, for real input
+#endif
+
+uint spectrumIndex(uint frequency, uint families, uint family, uint child) {
+  return (frequency * families + family) * 8u + child;
+}
+
+"""
+
+_FORWARD = """\
+// Forward DFT of upward equivalent densities. Orders are tiny (grid edge <= 20)
+// and 7/8 of the input is zero padding, so pruned dense 1D transforms beat a
+// general FFT here and work for every order. One workgroup produces one kx plane
+// of one child, which keeps shared memory small.
+layout(push_constant) uniform Push { uint familyOffset; uint families; } pc;
+
+layout(std430, binding = 0) readonly buffer Families { uint firstChild[]; };
+layout(std430, binding = 1) readonly buffer Lattice { int latticeToSurface[]; };
+layout(std430, binding = 2) readonly buffer Twiddles { vec2 twiddles[]; };
+layout(std430, binding = 3) readonly buffer Density { VALUE density[]; };
+layout(std430, binding = 4) writeonly buffer Spectra { vec2 spectra[]; };
+
+shared vec2 planeX[ORDER * ORDER];
+shared vec2 planeY[GRID * ORDER];
+
+void main() {
+  uint family = gl_WorkGroupID.x >> 3u;
+  uint child = gl_WorkGroupID.x & 7u;
+  uint kx = gl_WorkGroupID.y;
+  uint base = (firstChild[pc.familyOffset + family] + child) * STRIDE;
+
+  for (uint i = gl_LocalInvocationIndex; i < ORDER * ORDER; i += GROUP_SIZE) {
+    vec2 sum = vec2(0.0);
+    for (uint x = 0u; x < ORDER; ++x) {
+      int k = latticeToSurface[i * ORDER + x];
+      if (k < 0) continue;
+      vec2 twiddle = twiddles[(kx * x) % GRID];
+#if COMPLEX
+      sum += complexMul(density[base + uint(k)], twiddle);
+#else
+      sum += density[base + uint(k)] * twiddle;
+#endif
+    }
+    planeX[i] = sum;
+  }
+  barrier();
+  for (uint i = gl_LocalInvocationIndex; i < GRID * ORDER; i += GROUP_SIZE) {
+    uint ky = i % GRID;
+    uint z = i / GRID;
+    vec2 sum = vec2(0.0);
+    for (uint y = 0u; y < ORDER; ++y) {
+      sum += complexMul(planeX[z * ORDER + y], twiddles[(ky * y) % GRID]);
+    }
+    planeY[i] = sum;
+  }
+  barrier();
+  for (uint i = gl_LocalInvocationIndex; i < GRID * GRID; i += GROUP_SIZE) {
+    uint ky = i % GRID;
+    uint kz = i / GRID;
+    vec2 sum = vec2(0.0);
+    for (uint z = 0u; z < ORDER; ++z) {
+      sum += complexMul(planeY[z * GRID + ky], twiddles[(kz * z) % GRID]);
+    }
+    spectra[spectrumIndex(kx * GRID * GRID + i, pc.families, family, child)] = sum;
+  }
+}
+"""
+
+_PRODUCT = """\
+// Frequency-space M2L. A workgroup handles one frequency for 64 target families
+// and caches that frequency's kernel table in shared memory once.
+//
+// Each family/neighbour pair is an 8x8 complex block, but its entries depend only
+// on the offset between the children: along each axis it is a 2x2 Toeplitz matrix
+//   | y0 |   | m0  m+ | | x0 |    y0 = m0 (x0 + x1) + (m+ - m0) x1
+//   | y1 | = | m-  m0 | | x1 |    y1 = m0 (x0 + x1) + (m- - m0) x0
+// which takes 3 products instead of 4, so 27 instead of 64 in three dimensions.
+// The kernel factors are precomputed, and the final additions are shared by all
+// neighbours. Factors of touching children are built from zeros, so no near-field
+// test is required.
+//
+// The products are deliberately written without local arrays: Metal does not
+// reliably unroll loops over them, and the resulting spills more than double the
+// run time.
+const uint PRODUCTS = 27u;
+const uint TABLE = 27u * PRODUCTS;
+
+layout(push_constant) uniform Push { uint targetOffset; uint targetFamilies; uint sourceFamilies; } pc;
+
+layout(std430, binding = 0) readonly buffer Neighbours { uint neighbours[]; };
+layout(std430, binding = 1) readonly buffer Kernel { vec2 kernel[]; };
+layout(std430, binding = 2) readonly buffer SourceSpectra { vec2 sourceSpectra[]; };
+layout(std430, binding = 3) writeonly buffer TargetSpectra { vec2 targetSpectra[]; };
+
+shared vec2 cached[TABLE];
+
+#define DECLARE9(a, b, c, d, e, f, g, h, i) \\
+  vec2 a = vec2(0.0), b = a, c = a, d = a, e = a, f = a, g = a, h = a, i = a
+
+// The nine products of one z factor; v0..v3 are the sources combined along z.
+#define PRODUCTS9(o, a, b, c, d, e, f, g, h, i, v0, v1, v2, v3)  \\
+  a += complexMul(cached[row + o + 0u], (v0 + v2) + (v1 + v3)); \\
+  b += complexMul(cached[row + o + 1u], v1 + v3);         \\
+  c += complexMul(cached[row + o + 2u], v0 + v2);         \\
+  d += complexMul(cached[row + o + 3u], v2 + v3);         \\
+  e += complexMul(cached[row + o + 4u], v3);          \\
+  f += complexMul(cached[row + o + 5u], v2);          \\
+  g += complexMul(cached[row + o + 6u], v0 + v1);         \\
+  h += complexMul(cached[row + o + 7u], v1);          \\
+  i += complexMul(cached[row + o + 8u], v0)
+
+void main() {
+  uint frequency = gl_WorkGroupID.y;
+  for (uint i = gl_LocalInvocationIndex; i < TABLE; i += GROUP_SIZE) {
+    cached[i] = kernel[frequency * TABLE + i];
+  }
+  barrier();
+
+  uint family = gl_WorkGroupID.x * GROUP_SIZE + gl_LocalInvocationIndex;
+  if (family >= pc.targetFamilies) return;
+
+  DECLARE9(a0, a1, a2, a3, a4, a5, a6, a7, a8);  // z factor (x0 + x1)
+  DECLARE9(b0, b1, b2, b3, b4, b5, b6, b7, b8);  // z factor x1
+  DECLARE9(c0, c1, c2, c3, c4, c5, c6, c7, c8);  // z factor x0
+
+  uint links = (pc.targetOffset + family) * 27u;
+  for (uint d = 0u; d < 27u; ++d) {
+    uint neighbour = neighbours[links + d];
+    if (neighbour == NONE) continue;
+    uint base = spectrumIndex(frequency, pc.sourceFamilies, neighbour, 0u);
+    vec2 x0 = sourceSpectra[base];
+    vec2 x1 = sourceSpectra[base + 1u];
+    vec2 x2 = sourceSpectra[base + 2u];
+    vec2 x3 = sourceSpectra[base + 3u];
+    vec2 x4 = sourceSpectra[base + 4u];
+    vec2 x5 = sourceSpectra[base + 5u];
+    vec2 x6 = sourceSpectra[base + 6u];
+    vec2 x7 = sourceSpectra[base + 7u];
+    uint row = d * PRODUCTS;
+    PRODUCTS9(0u, a0, a1, a2, a3, a4, a5, a6, a7, a8,
+          (x0 + x4), (x1 + x5), (x2 + x6), (x3 + x7));
+    PRODUCTS9(9u, b0, b1, b2, b3, b4, b5, b6, b7, b8, x4, x5, x6, x7);
+    PRODUCTS9(18u, c0, c1, c2, c3, c4, c5, c6, c7, c8, x0, x1, x2, x3);
+  }
+
+  // Undo the factorisation along x and y, then z.
+  uint base = spectrumIndex(frequency, pc.targetFamilies, family, 0u);
+  vec2 s0 = a0 + a1 + a3 + a4;
+  vec2 s1 = a0 + a2 + a3 + a5;
+  vec2 s2 = a0 + a1 + a6 + a7;
+  vec2 s3 = a0 + a2 + a6 + a8;
+  targetSpectra[base] = s0 + (b0 + b1 + b3 + b4);
+  targetSpectra[base + 1u] = s1 + (b0 + b2 + b3 + b5);
+  targetSpectra[base + 2u] = s2 + (b0 + b1 + b6 + b7);
+  targetSpectra[base + 3u] = s3 + (b0 + b2 + b6 + b8);
+  targetSpectra[base + 4u] = s0 + (c0 + c1 + c3 + c4);
+  targetSpectra[base + 5u] = s1 + (c0 + c2 + c3 + c5);
+  targetSpectra[base + 6u] = s2 + (c0 + c1 + c6 + c7);
+  targetSpectra[base + 7u] = s3 + (c0 + c2 + c6 + c8);
+}
+"""
+
+_INVERSE = """\
+// Inverse DFT onto the downward check surface, pruned to the ORDER^3 lattice
+// corner. kx planes are processed PLANES at a time; the host picks PLANES so the
+// shared arrays fit the device.
+layout(constant_id = 1) const uint PLANES = 1u;
+
+layout(push_constant) uniform Push { uint familyOffset; uint families; } pc;
+
+struct Family { uint firstChild; float scale; };
+
+layout(std430, binding = 0) readonly buffer Families { Family familyTable[]; };
+layout(std430, binding = 1) readonly buffer Lattice { uint surfaceToLattice[]; };
+layout(std430, binding = 2) readonly buffer Twiddles { vec2 twiddles[]; };
+layout(std430, binding = 3) readonly buffer Spectra { vec2 spectra[]; };
+layout(std430, binding = 4) buffer Check { VALUE check[]; };
+
+shared vec2 planesZ[PLANES * GRID * ORDER];
+shared vec2 planesY[PLANES * ORDER * ORDER];
+shared VALUE sums[SURFACE];
+
+vec2 conjugateTwiddle(uint k) {
+  vec2 w = twiddles[k % GRID];
+  return vec2(w.x, -w.y);
+}
+
+void main() {
+  for (uint k = gl_LocalInvocationIndex; k < SURFACE; k += GROUP_SIZE) sums[k] = ZERO;
+  uint family = gl_WorkGroupID.x >> 3u;
+  uint child = gl_WorkGroupID.x & 7u;
+  const uint slab = GRID * ORDER;
+  const uint tile = ORDER * ORDER;
+
+  for (uint first = 0u; first < MODES; first += PLANES) {
+    for (uint i = gl_LocalInvocationIndex; i < PLANES * slab; i += GROUP_SIZE) {
+      uint kx = first + i / slab;
+      if (kx >= MODES) break;
+      uint ky = i % GRID;
+      uint z = (i / GRID) % ORDER;
+      vec2 sum = vec2(0.0);
+      for (uint kz = 0u; kz < GRID; ++kz) {
+        uint frequency = (kx * GRID + kz) * GRID + ky;
+        sum += complexMul(spectra[spectrumIndex(frequency, pc.families, family, child)],
+                  conjugateTwiddle(kz * z));
+      }
+      planesZ[i] = sum;
+    }
+    barrier();
+    for (uint i = gl_LocalInvocationIndex; i < PLANES * tile; i += GROUP_SIZE) {
+      uint plane = i / tile;
+      if (first + plane >= MODES) break;
+      uint y = i % ORDER;
+      uint z = (i / ORDER) % ORDER;
+      vec2 sum = vec2(0.0);
+      for (uint ky = 0u; ky < GRID; ++ky) {
+        sum += complexMul(planesZ[(plane * ORDER + z) * GRID + ky],
+                  conjugateTwiddle(ky * y));
+      }
+      planesY[i] = sum;
+    }
+    barrier();
+    for (uint k = gl_LocalInvocationIndex; k < SURFACE; k += GROUP_SIZE) {
+      uint point = surfaceToLattice[k];
+      uint x = point % ORDER;
+      uint yz = point / ORDER;
+      VALUE sum = ZERO;
+      for (uint plane = 0u; plane < PLANES && first + plane < MODES; ++plane) {
+        uint kx = first + plane;
+        vec2 term = complexMul(planesY[plane * tile + yz], conjugateTwiddle(kx * x));
+#if COMPLEX
+        sum += term;
+#else
+        // Interior modes stand for themselves and their conjugate partner.
+        sum += (kx == 0u || kx == ORDER) ? term.x : 2.0 * term.x;
+#endif
+      }
+      sums[k] += sum;
+    }
+    barrier();
+  }
+
+  Family entry = familyTable[pc.familyOffset + family];
+  uint base = (entry.firstChild + child) * STRIDE;
+  for (uint k = gl_LocalInvocationIndex; k < SURFACE; k += GROUP_SIZE) {
+    check[base + k] += entry.scale * sums[k];
+  }
+}
+"""

@@ -29,7 +29,8 @@ drop straight into your own code rather than writing a tree code from scratch.
 
 fmmgen was originally written as part of the PhD research of Ryan Alexander Pepper at the University
 of Southampton, and is described in the accompanying paper (see [References](#references)
-below). fmmgen is licensed under the MIT License.
+below). fmmgen is licensed under the MIT License; packages
+of it also contain the headers of Eigen, under the MPL 2.0 and compatible licences.
 
 ## Features
 
@@ -43,7 +44,7 @@ below). fmmgen is licensed under the MIT License.
 - **C, C++, Fortran 90, or CUDA output**, plus an optional Cython wrapper (C/C++) so you can
   call the generated operators directly from Python while prototyping. Fortran output is a
   single free-form F90 module with `implicit none`, and supports everything except
-  `cython`, `atomic`, `gpu` and single precision.
+  `cython`, `atomic` and single precision.
 - **Runs from Python.** `fmmgen.FMM` compiles the generated operators and the tree code with your C++
   compiler and runs them on NumPy arrays, on the CPU or, through Vulkan, a GPU.
 - **A ready-to-use tree code.** The `examples` folder contains a complete,
@@ -91,11 +92,85 @@ exact, _ = tree(q, method="direct")
  'vulkan': Target(available=True, detail='Apple M2 Pro')}
 ```
 
-`FMM(order=6, target="vulkan", accurate=True)` runs on the GPU in single precision (Laplace kernel only; see
-`examples/README.md` for what that means for speed and accuracy). `FMM(kernel=...)` takes any scalar
+`FMM(order=6, target="vulkan", accurate=True)` runs the expensive stages on the GPU in single precision; see
+`examples/README.md` for what that means for speed and accuracy. It takes any kernel made of functions that a
+shader can compute, which excludes only the likes of Bessel functions. The [other backends](#choosing-a-backend)
+can be faster or more accurate. `FMM(kernel=...)` takes any scalar
 three-dimensional [kernel](#other-kernels), such as `fmmgen.kernel.yukawa(1.0)`, and
 `source_order=1` dipoles. Compiled libraries are kept in the user's cache directory, or in
 `FMMGEN_CACHE_DIR`.
+
+### Choosing a backend
+
+`FMM(..., backend=...)` chooses how a group of particles is represented:
+
+| Backend | Kernels | Sources | Runs on |
+|---|---|---|---|
+| `"cartesian"` (default) | any | charges, dipoles, ... | CPU, GPU |
+| `"spherical"` | Laplace | charges | CPU |
+| `"kernel-independent"` | Laplace, Yukawa, Helmholtz | charges | CPU, GPU |
+| `"interpolation"` | any real one | charges, dipoles, ... | CPU |
+
+Times for one solve and relative errors of the field, for 100000 random charges in a cube on an M2 Pro (8+4 CPU
+cores, 19 GPU cores), with the best of the `ncrit` values tried:
+
+| Backend | Order | Laplace | Yukawa |
+|---|---|---|---|
+| Cartesian, CPU | 6 | 153 ms, 3e-6 | 582 ms, 2e-6 |
+| Cartesian, GPU, `accurate=True` | 6 | 22 ms, 3e-6 | 36 ms, 2e-6 |
+| spherical, CPU | 6 | 348 ms, 3e-7 | |
+| spherical, CPU | 10 | 485 ms, 2e-10 | |
+| kernel-independent, CPU | 6 | 85 ms, 4e-6 | 140 ms, 4e-6 |
+| kernel-independent, CPU | 10 | 212 ms, 4e-9 | 504 ms, 2e-9 |
+| kernel-independent, GPU | 6 | 6 ms, 5e-6 | 9 ms, 5e-6 |
+| interpolation, CPU | 6 | 46 ms, 1e-5 | 77 ms, 1e-5 |
+| interpolation, CPU | 8 | 88 ms, 4e-7 | 125 ms, 6e-7 |
+| interpolation, CPU | 12 | 121 ms, 2e-9 | 335 ms, 2e-9 |
+
+The order means something different for each, so compare errors. `accurate` belongs to the Cartesian backend.
+
+### Interpolation FMM
+
+```python
+from fmmgen.kernel import power_law
+
+fmm = fmmgen.FMM(order=8, kernel=power_law(2.5), backend="interpolation")
+phi, field = fmm(x, q)
+```
+
+This is a black-box FMM (Fong and Darve [6]): it replaces the kernel by its interpolant on a grid in each cell, and needs
+only the kernel's values. So it takes any kernel, compiles in seconds at every order, and is often the fastest backend
+on a CPU. `order` is the number of grid points along the edge of a cell, from 2 to 12. The points are evenly spaced, for
+M2L to be done by FFT, and that has a limit: beyond 12 rounding errors grow again. The best errors are
+about 1e-9 for uniform points, but only 1e-6 for the field of a kernel without a singularity, like erf(r) / r, in
+clustered ones. For more digits use the kernel-independent or spherical backend.
+
+The kernel has to be smooth over a cell. One that oscillates many times across the domain needs too high an order: with 6
+wavelengths of cos(k r) / r along an edge of it, order 8 gave errors of 2e-5, and with 25, 0.8.
+
+### Kernel-independent FMM
+
+```python
+from fmmgen.kernel import helmholtz, yukawa
+
+fmm = fmmgen.FMM(order=6, kernel=yukawa(5.0), backend="kernel-independent")   # target="vulkan" for a GPU
+phi, field = fmm(x, q)
+
+waves = fmmgen.FMM(order=6, kernel=helmholtz(5.0), backend="kernel-independent")
+phi, field = waves(x, q + 0j)      # exp(i k r) / r: complex charges and results
+```
+
+This is a different method, which represents each cell by densities on a surface around it (Ying, Biros and Zorin
+[5]) and does M2L by FFT. `order` is the number of points along an edge of that surface. On the CPU it runs from 2 to
+16, in double precision, and each step gains about a digit: 6 gives about 1e-6 and 16 about 1e-13. On a GPU every
+stage runs there, in single precision, and it stops at 10; errors level off at about 1e-6, which order 6 reaches.
+
+Helmholtz is for low frequencies: at order 6 the error was 1e-5 to 3e-5 with 3 wavelengths across the domain, and 1% to
+2% with 6; order 8 gave 1e-4 or better for the latter. Building a tree also computes translation matrices, for each
+level unless the kernel is Laplace. That takes about 0.1 s at order 6 and 0.5 s at order 10, and 5 s at order 16.
+
+The matrices are computed with [Eigen](https://eigen.tuxfamily.org), which comes with the package. In a source
+checkout it is a submodule: `git submodule update --init`.
 
 ### Development
 
@@ -103,6 +178,7 @@ The project uses [uv](https://docs.astral.sh/uv/) for dependency management. To 
 development environment and run the test suite:
 
 ```bash
+git submodule update --init
 uv sync --all-groups
 uv run pytest tests
 uv run ruff check fmmgen tests
@@ -159,7 +235,7 @@ potential = True
 field = False
 
 # Choose a language ('c', 'c++' or 'fortran'). 'fortran' writes <name>.f90, a Fortran 90
-# module, and does not support cython, atomic, gpu or precision='float'.
+# module, and does not support cython, atomic or precision='float'.
 language = 'c'
 
 # Choose the floating point precision of the generated code ('double' or 'float')
@@ -194,9 +270,9 @@ harmonic_derivs = True
 # only. See fmmgen.harmonic for the underlying identity, and [4] below.
 compress = False
 
-# Write CUDA '__device__' functions instead of plain C/C++. Not compatible
-# with cython=True, since there is no CUDA Cython wrapper.
-gpu = False
+# Where the operators should run. "cuda" writes CUDA '__device__' functions instead of plain
+# C/C++, and is not compatible with cython=True. ("cpu", "vulkan") adds Vulkan compute shaders.
+targets = "cpu"
 
 fmmgen.generate_code(order, module_name,
                      precision=precision,
@@ -210,7 +286,7 @@ fmmgen.generate_code(order, module_name,
                      atomic=atomic,
                      harmonic_derivs=harmonic_derivs,
                      compress=compress,
-                     gpu=gpu)
+                     targets=targets)
 
 
 # When Cython generation is enabled, it is possible to use the operator functions
@@ -361,7 +437,11 @@ fmmgen.generate_code(8, "operators", CSE=True, minpow=11, harmonic_derivs=True, 
 
 This writes `operators.{h,cpp}` exactly as without the option, plus `operators_*.comp` and
 `operators_vulkan.h`. `examples/README.md` shows how to build and run the example FMM with them, on macOS
-(through MoltenVK) or elsewhere. The shaders are single precision and cover the Laplace kernel only.
+(through MoltenVK) or elsewhere. The shaders are single precision. They work for any
+three-dimensional kernel with one channel, in any units.
+
+`targets="cuda"` writes the same operators as CUDA `__device__` functions instead, to call from kernels of your own.
+There is no CUDA driver yet (see `TODO.md`).
 
 `FMMGEN_MAXORDER` is an exclusive bound in both generators, so a driver loops
 `order < FMMGEN_MAXORDER`.
@@ -377,6 +457,9 @@ here too: for charges in the z = 0 plane the coefficients with n + |m| odd vanis
 (p+1)(p+2)/2 entries, the O(p^4) operators do about a quarter of the work and the z field is exactly zero (the
 rotation-based M2L has no planar form, so `M2Lxy_p` is the plain sum). There is no compressed variant, since the
 expansion is already trace-free.
+
+The kernel-independent backend (`backend="kernel-independent"`) writes a header with the kernel as a C function, and
+shaders with `targets="vulkan"`. It has no operators to call one at a time: `examples/kifmm` has its drivers.
 
 `backend` may also be a mapping, `{4: "cartesian", "default": "other"}`, to use different backends at
 different orders. Backends coexist: in a mixed build each backend writes `<name>_<backend>.*` with its
@@ -445,6 +528,10 @@ The code was developed with particular reference to the following academic paper
 [3] Beatson, R. and Greengard, L. (1997) A short course on fast multipole methods. In "Wavelets, Multilevel Methods and Elliptic PDEs", Oxford University Press, ISBN 0 19 850190 0
 
 [4] Coles, J. P., & Bieri, F. (2020). An optimizing symbolic algebra approach for generating fast multipole method operators. Computer Physics Communications, 251, 107081. https://doi.org/10.1016/j.cpc.2019.107081 (arXiv:1811.06332) - the `compress` option is fmmgen's implementation of the traceless/trace-free Cartesian tensor reduction discussed here.
+
+[5] Ying, L., Biros, G., & Zorin, D. (2004). A kernel-independent adaptive fast multipole algorithm in two and three dimensions. Journal of Computational Physics, 196(2), 591-626. https://doi.org/10.1016/j.jcp.2003.11.021 - the `kernel-independent` backend. Inspired by exafmm-t: Wang, T., Yokota, R., & Barba, L. A. (2021). ExaFMM: a high-performance fast multipole method library with C++ and Python interfaces. Journal of Open Source Software, 6(61), 3145. https://doi.org/10.21105/joss.03145
+
+[6] Fong, W., & Darve, E. (2009). The black-box fast multipole method. Journal of Computational Physics, 228(23), 8712-8725. https://doi.org/10.1016/j.jcp.2009.08.031 - the `interpolation` backend, but on evenly spaced points.
 
 In addition, I would also point anyone interested in the Fast Multipole Method to the [video tutorial series](https://www.youtube.com/playlist?list=PLpa6_YduENMF080NikNninGG-7e1hK1eQ) of Dr. Rio Yokota of the Tokyo Institute of Technology for an overview and short course developing the 2-D method in a step-by-step way.
 

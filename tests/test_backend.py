@@ -53,7 +53,8 @@ def test_recommend_is_advice_per_order(two_more_backends):
     rec = fmmgen.recommend(Problem(power_law(1)), [4, 8])
     assert rec[4][0][0] == "cheap" and rec[8][0][0] == "dear"  # ranking changes with order
     names = [n for n, _, _ in rec[4]]
-    assert {"cartesian", "spherical"} == set(names[-2:]) and names[:2] == ["cheap", "dear"]  # unknown costs last
+    assert names[:2] == ["cheap", "dear"]  # unknown costs last
+    assert set(names[2:]) == {"cartesian", "spherical", "kernel-independent", "interpolation"}
     dip = fmmgen.recommend(Problem(power_law(1), source_order=1), [4])
     reasons = {n: why for n, _, why in dip[4]}
     assert reasons["cheap"] == "charges only" and reasons["cartesian"] == "" and "charges only" in reasons["spherical"]

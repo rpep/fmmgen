@@ -1,7 +1,8 @@
 # Backends and passes: design draft
 
-Status: draft for review. Nothing here is implemented beyond the backend registry,
-`Problem`, manifests and function prefixes (`fmmgen/backend.py`).
+Status: draft for review. Implemented so far: the backend registry, `Problem`, manifests and function
+prefixes (`fmmgen/backend.py`), and two backends of the "pass" tier: `kernel-independent` (`fmmgen/kifmm.py`), for the CPU
+and Vulkan, and `interpolation` (`fmmgen/interpolation.py`), for the CPU. That one owns its tree and runs all passes in one call, rather than through the interface below.
 
 ## Goals
 
@@ -71,8 +72,10 @@ on surface grids, or spherical-harmonic coefficients.
 3. one inverse transform per target box; scatter into the local expansions.
 
 The pass owns its workspace (from `ctx`), is thread-safe across target boxes, and declares the FFT
-library in the manifest `dependencies`. Planned candidates: kernel-independent (equivalent surfaces,
-pseudo-inverse tables); Cartesian Taylor with the lattice-times-index FFT (prototyped outside this repository).
+library in the manifest `dependencies`. The kernel-independent backend (equivalent surfaces,
+pseudo-inverse tables) and the interpolation backend (values on a grid) share a pass that works this way
+(`examples/kifmm/fft_m2l.hpp`), with dense DFTs instead of a library, as its grids are small. A candidate is
+Cartesian Taylor with the lattice-times-index FFT (prototyped outside this repository).
 
 ## Manifest additions
 
@@ -84,7 +87,8 @@ the existing `by_order` and `parts`.
 
 - Batch granularity for FFT passes: per level, or per tile of target boxes for cache and memory.
 - GPU: the same pass contract with device pointers, or a separate tier. For now `targets=("cpu", "vulkan")`
-  generates whole-list M2L and P2P shaders for the Cartesian Laplace operators, driven by `examples/vulkan`.
+  generates whole-list M2L and P2P shaders for the Cartesian operators, driven by `examples/vulkan`.
 - Precision: single and double, and whether FFT backends keep their own precision option.
-- Complex-valued kernels (Helmholtz): channel pairs, or native complex arrays.
+- Complex-valued kernels (Helmholtz): channel pairs, or native complex arrays. The kernel-independent backend uses
+  native complex arrays.
 - How `recommend` works from a tolerance, since order means different accuracy per backend.
