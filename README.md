@@ -6,7 +6,7 @@
 [![.github/workflows/actions.yml](https://github.com/rpep/fmmgen/actions/workflows/actions.yml/badge.svg)](https://github.com/rpep/fmmgen/actions/workflows/actions.yml)
 
 <p align="center">
-  <img src="assets/quadtree_2d.png" width="60%" alt="Adaptive quadtree over a clustered 2D particle distribution">
+  <img src="https://raw.githubusercontent.com/rpep/fmmgen/master/assets/quadtree_2d.png" width="60%" alt="Adaptive quadtree over a clustered 2D particle distribution">
 </p>
 <p align="center"><sub>An adaptive quadtree built from a clustered particle distribution, the kind fmmgen's
 generated operators and example tree code operate on.</sub></p>
@@ -44,6 +44,8 @@ below). fmmgen is licensed under the MIT License.
   call the generated operators directly from Python while prototyping. Fortran output is a
   single free-form F90 module with `implicit none`, and supports everything except
   `cython`, `atomic`, `gpu` and single precision.
+- **Runs from Python.** `fmmgen.FMM` compiles the generated operators and the tree code with your C++
+  compiler and runs them on NumPy arrays, on the CPU or, through Vulkan, a GPU.
 - **A ready-to-use tree code.** The `examples` folder contains a complete,
   OpenMP-parallelised FMM and Barnes-Hut implementation built on the generated
   operators, covering monopole, dipole, and quadrupole sources out of the box, in C++ and
@@ -54,14 +56,46 @@ below). fmmgen is licensed under the MIT License.
 
 ## Installation
 
-fmmgen requires Python 3.12+ and has few dependencies, the main one being SymPy. To try
-it out, install it and its requirements:
+fmmgen requires Python 3.12+ and has few dependencies, the main one being SymPy:
 
 ```bash
-git clone https://github.com/rpep/fmmgen.git
-cd fmmgen
-pip install .
+pip install fmmgen
 ```
+
+That is all it takes to generate code. To run it from Python as well, you need a C++17 compiler, on Linux
+or macOS. Without OpenMP (on a Mac: `brew install libomp`, or `gcc`) it uses a single thread. The compiler
+in `CXX` is preferred, if set.
+
+## Running from Python
+
+```python
+import numpy as np
+import fmmgen
+
+x = np.random.uniform(-1, 1, (100_000, 3))
+q = np.random.uniform(-1, 1, 100_000)
+
+fmm = fmmgen.FMM(order=6)     # generates and compiles on first use, then cached
+phi, field = fmm(x, q)        # potential, and field = -grad(potential)
+
+tree = fmm.build(x)           # for many sources at fixed positions
+phi, field = tree(q)
+exact, _ = tree(q, method="direct")
+```
+
+`fmmgen.available_targets()` says what this machine can run, and what is missing if it cannot:
+
+```python
+>>> fmmgen.available_targets()
+{'cpu': Target(available=True, detail='g++-15 (Homebrew GCC 15.2.0) 15.2.0'),
+ 'vulkan': Target(available=True, detail='Apple M2 Pro')}
+```
+
+`FMM(order=6, target="vulkan", accurate=True)` runs on the GPU in single precision (Laplace kernel only; see
+`examples/README.md` for what that means for speed and accuracy). `FMM(kernel=...)` takes any scalar
+three-dimensional [kernel](#other-kernels), such as `fmmgen.kernel.yukawa(1.0)`, and
+`source_order=1` dipoles. Compiled libraries are kept in the user's cache directory, or in
+`FMMGEN_CACHE_DIR`.
 
 ### Development
 
@@ -137,7 +171,8 @@ CSE = True
 # Choose at what order expressions like x*x*x*x*x are converted to pow(x, 5)
 minpow = 5
 
-# Enable/disable generation of Cython code to allow the use of the functions from Python:
+# Enable/disable generation of Cython code to allow the use of the functions from Python
+# (building it needs Cython: pip install "fmmgen[cython]"):
 cython = True
 
 # Wrap generated accumulation statements (e.g. 'M[0] += ...') in
@@ -314,6 +349,21 @@ for, and listed with their layouts under `variants` in the manifest:
   (n_z <= source order for the multipole array, n_z <= 1 for the local array, or 0 without the field). It is
   also an option of `generate_code` and `generate_kernel_code`, and so of vector and separable kernels.
 - `compress=True` (the Laplace kernel only): trace-free operators `S2Mc_p`, ... with (p+1)^2 coefficients.
+
+#### CPU and GPU from one call
+
+`targets=("cpu", "vulkan")`, on `generate` or `generate_code`, also writes the M2L and P2P operators as
+Vulkan compute shaders. They are printed from the same expressions as the C or C++ operators, so the two
+share their expansions coefficient for coefficient: one program can use both, or choose at runtime.
+
+```python
+fmmgen.generate_code(8, "operators", CSE=True, minpow=11, harmonic_derivs=True, compress=True,
+                     language="c++", targets=("cpu", "vulkan"))
+```
+
+This writes `operators.{h,cpp}` exactly as without the option, plus `operators_*.comp` and
+`operators_vulkan.h`. `examples/README.md` shows how to build and run the example FMM with them, on macOS
+(through MoltenVK) or elsewhere. The shaders are single precision and cover the Laplace kernel only.
 
 `FMMGEN_MAXORDER` is an exclusive bound in both generators, so a driver loops
 `order < FMMGEN_MAXORDER`.

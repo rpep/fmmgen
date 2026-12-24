@@ -38,6 +38,29 @@ jobs:
           path: junit/results.xml
           reporter: java-junit
 
+  package:
+    # The wheel as users get it: installed away from the source tree, then used to compile and run an FMM.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+    runs-on: ${{ matrix.os }}
+    name: Package on ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: '3.12'
+      - name: Build
+        run: uv build && uvx twine check --strict dist/*
+      - name: Install and run
+        run: |
+          uv venv "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv" dist/*.whl pytest
+          cp tests/test_runtime.py "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP" && venv/bin/python -m pytest test_runtime.py
+
   lint:
     runs-on: ubuntu-latest
     steps:

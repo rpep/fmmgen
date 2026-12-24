@@ -165,12 +165,16 @@ class CartesianBackend(Backend):
         engine = self.engine(problem)
         variants = [v for v, wanted in (("compressed", compress), ("planar", planar)) if wanted]
         layouts = {v: {p: self.layout(problem, p, v).__dict__ for p in orders} for v in variants}  # validates
+        targets = options.pop("targets", ("cpu",))
+        targets = [targets] if isinstance(targets, str) else list(targets)
+        if engine != "laplace" and targets != ["cpu"]:
+            raise NotImplementedError("targets other than 'cpu' support the scalar Laplace kernel only")
         if engine == "laplace":
             from .writer import generate_code
 
             generate_code(max(orders) + 1, name, orders=orders, language=language, prefix=prefix,
                           source_order=problem.source_order, potential=problem.potential, field=problem.field,
-                          compress=compress, planar=planar, harmonic_derivs=True,
+                          compress=compress, planar=planar, harmonic_derivs=True, targets=targets,
                           CSE=options.pop("CSE", True), minpow=options.pop("minpow", 64), **options)
         else:
             from .kernel import generate_kernel_code
@@ -181,6 +185,12 @@ class CartesianBackend(Backend):
                                  **options)
         ext = {"c": ("h", "c"), "c++": ("h", "cpp"), "fortran": (None, "f90")}[language]
         files = [f"{name}.{e}" for e in ext if e]
+        if "vulkan" in targets:
+            from .vulkan import shader_files
+
+            files += shader_files(name, [f"M2L{v}_{p}" for p in orders
+                                         for v in [""] + ["c"] * bool(compress) + ["xy"] * bool(planar)]
+                                  + [f"P2P{v}{a}" for v in [""] + ["xy"] * bool(planar) for a in ("", "_accurate")])
         ops = ["S2M", "M2M", "M2L", "L2L", "L2P", "M2P", "P2P"]
         ops = [o for o in ops if o in options.get("operators", ops)]
         suffixes = [""] + (["c"] if compress else []) + (["xy"] if planar else [])
@@ -192,7 +202,8 @@ class CartesianBackend(Backend):
         return Manifest(self.name, problem.kernel.name, language, orders, problem.source_order, problem.nchannels,
                         list(self.tiers), files, functions,
                         {p: self.layout(problem, p).__dict__ for p in orders}, list(self.dependencies), prefix=prefix,
-                        options={"engine": engine, "compress": compress, "planar": planar}, variants=layouts)
+                        options={"engine": engine, "compress": compress, "planar": planar, "targets": targets},
+                        variants=layouts)
 
 
 class SphericalBackend(Backend):

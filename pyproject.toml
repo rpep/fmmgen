@@ -1,16 +1,36 @@
 [project]
 name = "fmmgen"
-version = "0.2.0"
-description = "Tool for generating functions to generate Cartesian multipole expansions and fast multipole and Barnes-Hut codes that use these"
-authors = [{ name = "Ryan Pepper", email = "ryan.pepper@onyxinsight.com" }]
+version = "3.0.0a1"
+description = "Generate and run fast multipole and Barnes-Hut codes, for any kernel, expansion order and source order"
+authors = [{ name = "Ryan Pepper", email = "ryan.pepper1@gmail.com" }]
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["fast multipole method", "FMM", "Barnes-Hut", "n-body", "code generation", "GPU"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Topic :: Software Development :: Code Generators",
+]
 requires-python = ">=3.12"
 dependencies = [
     "numpy>=1.23.4,<3",
     "sympy>=1.11.1,<2",
-    "Cython>=0.29.32",
 ]
+
+[project.optional-dependencies]
+# To build the wrapper that generate_code(cython=True) writes.
+cython = ["Cython>=0.29.32", "setuptools>=68"]
+
+[project.urls]
+Homepage = "https://github.com/rpep/fmmgen"
+Issues = "https://github.com/rpep/fmmgen/issues"
+Paper = "https://arxiv.org/abs/2005.12351"
 
 [dependency-groups]
 dev = [
@@ -19,11 +39,29 @@ dev = [
     "ruff>=0.15.0,<1",
     "pre-commit>=4",
     "setuptools>=68",
+    "Cython>=0.29.32",
 ]
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.sdist]
+include = ["/fmmgen", "/examples", "/tests", "/docs", "/LICENSE", "/README.md"]
+exclude = ["/examples/operators*", "/examples/main"]
+
+# fmmgen.runtime compiles the example's tree code, so the wheel carries a copy of it.
+[tool.hatch.build.targets.wheel.force-include]
+"examples/tree.cpp" = "fmmgen/cpp/tree.cpp"
+"examples/tree.hpp" = "fmmgen/cpp/tree.hpp"
+"examples/calculate.cpp" = "fmmgen/cpp/calculate.cpp"
+"examples/calculate.hpp" = "fmmgen/cpp/calculate.hpp"
+"examples/utils.cpp" = "fmmgen/cpp/utils.cpp"
+"examples/utils.hpp" = "fmmgen/cpp/utils.hpp"
+"examples/variant.cpp" = "fmmgen/cpp/variant.cpp"
+"examples/variant.hpp" = "fmmgen/cpp/variant.hpp"
+"examples/vulkan/vulkan_fmm.cpp" = "fmmgen/cpp/vulkan/vulkan_fmm.cpp"
+"examples/vulkan/vulkan_fmm.hpp" = "fmmgen/cpp/vulkan/vulkan_fmm.hpp"
 
 [tool.black]
 line-length = 120

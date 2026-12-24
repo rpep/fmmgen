@@ -19,6 +19,8 @@ fmmgen.generate_code(order, "operators",
                      compress=True,
                      planar=True,
                      language='c++',
+                     # Add 'vulkan' for GPU shaders of the same operators (see `make VULKAN=1`).
+                     targets=('cpu', 'vulkan') if os.environ.get('FMMGEN_VULKAN', '0') == '1' else ('cpu',),
                      # Speed knobs (output is identical): jobs = worker processes (0 = all
                      # CPUs); split = one operators_<operator>.cpp file per operator so `make -j`
                      # can compile them in parallel (False = one operators.cpp, as before).
