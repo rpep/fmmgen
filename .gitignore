@@ -28,6 +28,7 @@ operators.c
 *.s
 *.pyc
 junit/
+dist/
 .claude/
 examples/.fmmgen_cache/
 examples/operators*.comp
