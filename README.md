@@ -191,6 +191,9 @@ M2L to be done by FFT, and that has a limit: beyond 12 rounding errors grow agai
 about 1e-9 for uniform points, but only 1e-6 for the field of a kernel without a singularity, like erf(r) / r, in
 clustered ones. For more digits use the kernel-independent or spherical backend.
 
+With `target="vulkan"` every stage runs on the GPU, in single precision, so the order stops at 8 and the errors at a few
+times 1e-6. In clustered points the field of a kernel without a singularity is only good to about 1e-3.
+
 The kernel has to be smooth over a cell. One that oscillates many times across the domain needs too high an order: with 6
 wavelengths of cos(k r) / r along an edge of it, order 8 gave errors of 2e-5, and with 25, 0.8.
 
