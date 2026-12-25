@@ -28,7 +28,8 @@ struct VulkanKIFMM::Impl : VulkanSolver {
   std::vector<Buffer> matrices;              // one per set of operators, as a device may not bind them all as one
   std::vector<Term> terms;
 
-  Impl(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t m) : VulkanSolver(SHAPE) {
+  Impl(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t m, bool accurate)
+      : VulkanSolver(SHAPE, accurate) {
     for (const FmmgenKifmmOrder &o : fmmgen_kifmm_orders) if (o.order == (int)order) shaders = &o;
     if (!shaders) throw std::runtime_error("no kernel-independent shaders were generated for this order");
     begin(x, n, ncrit, y, m, 6 * ((uint32_t)order - 1) * ((uint32_t)order - 1) + 2);
@@ -214,8 +215,9 @@ struct VulkanKIFMM::Impl : VulkanSolver {
   void solve(const double *q, double *F) { run(q, F); }
 };
 
-VulkanKIFMM::VulkanKIFMM(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t m)
-    : impl(new Impl(x, n, ncrit, order, y, m)) {}
+VulkanKIFMM::VulkanKIFMM(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t m,
+                         bool accurate)
+    : impl(new Impl(x, n, ncrit, order, y, m, accurate)) {}
 VulkanKIFMM::~VulkanKIFMM() = default;
 void VulkanKIFMM::solve(const double *q, double *F) { impl->solve(q, F); }
 std::string VulkanKIFMM::device_name() const { return impl->vk->properties.deviceName; }

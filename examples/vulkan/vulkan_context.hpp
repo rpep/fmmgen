@@ -24,7 +24,7 @@ inline void check(VkResult r, const char *what) {
 constexpr uint32_t LOCAL_SIZE = 64;   // local_size_x of the generated shaders
 
 // Push constants. zero is there for the P2P shaders: see `opaque` in them.
-struct Range { uint32_t first, last, zero, separate; };   // separate: P2P has targets of its own
+struct Range { uint32_t first, last, zero; };
 
 enum class Memory {
   Upload,    // written by the CPU, read by the GPU
@@ -188,9 +188,10 @@ public:
   }
 
   //! A pipeline that only ever runs on these buffers, ready for record() and submit().
-  void make_pipeline(Pipeline &p, const uint32_t *spirv, size_t bytes, const std::vector<Buffer> &buffers) {
+  void make_pipeline(Pipeline &p, const uint32_t *spirv, size_t bytes, const std::vector<Buffer> &buffers,
+                     const std::vector<uint32_t> &constants = {}) {
     const uint32_t n = (uint32_t)buffers.size();
-    compile(p, spirv, bytes, n, sizeof(Range));
+    compile(p, spirv, bytes, n, sizeof(Range), constants);
     p.pool = make_pool(1, n);
     p.set = make_set(p.pool, p, buffers);
     p.fence = make_fence();

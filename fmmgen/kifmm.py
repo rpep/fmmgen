@@ -507,13 +507,22 @@ FIELD sourceField(vec3 d, Source q) {
 
 _P2P = """\
 // Near field: one invocation per target, looping over its leaf's source blocks.
-layout(push_constant) uniform Push { uint first; uint last; } pc;
+// Constants, as a test at run time inside the loop would take longer than some kernels.
+layout(constant_id = 1) const uint MODE = 0u;
+const bool ACCURATE = (MODE & 1u) != 0u;  // positions have a second float, with what the first rounds off
+const bool SEPARATE = (MODE & 2u) != 0u;  // the targets are other points than the sources
+layout(push_constant) uniform Push { uint first; uint last; uint zero; } pc;
 
 layout(std430, binding = 0) readonly buffer Targets { uvec4 targets[]; };  // xyz bits, leaf
 layout(std430, binding = 1) readonly buffer Sources { Source sources[]; };
 layout(std430, binding = 2) readonly buffer Offsets { uint offsets[]; };
 layout(std430, binding = 3) readonly buffer Blocks { Block blocks[]; };
 layout(std430, binding = 4) buffer Results { FIELD results[]; };
+layout(std430, binding = 5) readonly buffer SourceLow { vec4 sourceLow[]; };
+layout(std430, binding = 6) readonly buffer TargetLow { vec4 targetLow[]; };
+
+// Fast-math compilers (Metal's) reorder sums. They cannot see through an exclusive or with this zero.
+vec3 opaque(vec3 v) { return uintBitsToFloat(floatBitsToUint(v) ^ pc.zero); }
 
 void main() {
   uint t = pc.first + gl_GlobalInvocationID.x;
@@ -524,11 +533,21 @@ void main() {
   FIELD sum = FIELD(0.0);
   for (uint b = offsets[leaf]; b < last; ++b) {
     Block block = blocks[b];
-    vec3 local = x + vec3(block.shiftX, block.shiftY, block.shiftZ);
+    vec3 shift = vec3(block.shiftX, block.shiftY, block.shiftZ);
+    vec3 local = x + shift, error = vec3(0.0);
+    if (ACCURATE) {
+      local = opaque(local);
+      vec3 e = opaque(local - shift);
+      error = opaque(opaque(shift - opaque(local - e)) + opaque(x - e) + targetLow[t].xyz);
+    }
+    FIELD part = FIELD(0.0);  // adding up each leaf first loses fewer digits
     for (uint s = block.begin; s < block.end; ++s) {
       Source source = sources[s];
-      sum += sourceField(local - position(source), source);
+      vec3 d = local - position(source);
+      if (ACCURATE) d = opaque(d) + (error - sourceLow[s].xyz);
+      part += sourceField(d, source);
     }
+    sum += part;
   }
   results[t] += sum;
 }

@@ -55,15 +55,16 @@ public:
   Octree tree;
   Lists lists;
 
-  explicit VulkanSolver(const Shape &s)
-      : shape(s), NQ(s.source_size * s.components) {}
+  VulkanSolver(const Shape &s, bool pairs)
+      : shape(s), NQ(s.source_size * s.components), accurate(pairs) {}
   ~VulkanSolver() { release(); }
   VulkanSolver(const VulkanSolver &) = delete;
   VulkanSolver &operator=(const VulkanSolver &) = delete;
 
 protected:
   std::vector<uint32_t> constants;           // specialization constants 2, 3, ... of every shader
-  float unit = 1.0f;                         // and 0; 1 is for M2L
+  float unit = 1.0f;                         // and 0; 1 is for M2L and P2P
+  const bool accurate;                       // P2P with positions as pairs of floats
   VkDescriptorPool pool = VK_NULL_HANDLE;
   Buffer targets, sources, results;
 
@@ -91,9 +92,9 @@ protected:
     return b;
   }
 
-  const Pipeline &compile(const Shader &s, uint32_t buffers, uint32_t planes = 1) {
+  const Pipeline &compile(const Shader &s, uint32_t buffers, uint32_t second = 1) {
     pipelines.emplace_back(new Pipeline);
-    std::vector<uint32_t> all{0, planes};
+    std::vector<uint32_t> all{0, second};
     std::memcpy(&all[0], &unit, 4);
     all.insert(all.end(), constants.begin(), constants.end());
     vk->compile(*pipelines.back(), s.spirv, s.bytes, buffers, sizeof(Push), all);
@@ -217,7 +218,7 @@ protected:
     tree = build_octree(x, n, ncrit, y, m);
     lists = build_lists(tree, points);
     const uint32_t sets = 32 + 8 * tree.depth();
-    pool = vk->make_pool(sets, 6 * sets);
+    pool = vk->make_pool(sets, 6 * sets + 1);
     fence = vk->make_fence();
     const size_t nt = tree.target.size();
     targets = buffer(16 * nt, Memory::Upload);
@@ -238,19 +239,27 @@ protected:
     lists = {};
   }
 
+  //! What single precision rounds off each position.
+  Buffer low(const std::vector<std::array<double, 3>> &positions) {
+    std::vector<std::array<float, 4>> out(positions.size());
+    for (size_t i = 0; i < out.size(); i++)
+      for (int d = 0; d < 3; d++) out[i][d] = (float)(positions[i][d] - (double)(float)positions[i][d]);
+    return table(out);
+  }
+
   void record_p2p(const Shader &shader) {
     Buffer offsets = table(lists.near.offsets), near = table(blocks(lists.near, lists.leaves));
-    const Pipeline &p2p = compile(shader, 5);
-    const VkDescriptorSet set = bind(p2p, {targets, sources, offsets, near, results});
+    const Pipeline &p2p = compile(shader, 7, (accurate ? 1u : 0u) | (tree.separate ? 2u : 0u));
+    const Buffer source_low = accurate ? low(tree.body) : targets;   // unused, but something must be bound
+    const Buffer target_low = accurate && tree.separate ? low(tree.target) : source_low;
+    const VkDescriptorSet set = bind(p2p, {targets, sources, offsets, near, results, source_low, target_low});
     std::vector<double> cost(lists.leaves.size(), 0.0);
     for (uint32_t row = 0; row < cost.size(); row++)
       for (uint32_t i = lists.near.offsets[row]; i < lists.near.offsets[row + 1]; i++)
         cost[row] += tree.cells[lists.near.values[i]].bodies.size();
     record_bodies("P2P", cost, [&](VkCommandBuffer c, size_t first, size_t last) {
       use(c, p2p, set);
-      Push push{};
-      push.add = tree.separate;
-      dispatch(c, p2p, push, first, last);
+      dispatch(c, p2p, Push{}, first, last);
     });
   }
 

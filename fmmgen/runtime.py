@@ -417,11 +417,8 @@ class FMM:
         if kernel is not None and _is_laplace(kernel):
             kernel = None
         kifmm = backend == "kernel-independent"
-        if kifmm:
-            if dim != 3 or accurate:
-                raise ValueError("backend='kernel-independent' needs dim=3, and has no accurate option")
-        if backend == "interpolation" and (dim != 3 or accurate):
-            raise ValueError("backend='interpolation' needs dim=3, and has no accurate option")
+        if backend in _OWN_TREE and dim != 3:
+            raise ValueError(f"backend='{backend}' needs dim=3")
         if backend == "spherical" and (kernel is not None or source_order or target != "cpu"):
             raise ValueError("backend='spherical' needs the Laplace kernel, source_order=0 and target='cpu'")
         if target == "vulkan":

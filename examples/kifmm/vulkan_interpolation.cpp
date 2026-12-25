@@ -25,8 +25,8 @@ struct VulkanInterpolationFMM::Impl : VulkanSolver {
   double factor = 1.0;                // that brings the kernel into the range of single precision
   const FmmgenInterpolationOrder *shaders = nullptr;
 
-  Impl(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t m)
-      : VulkanSolver(SHAPE), p((uint32_t)order), points(p * p * p) {
+  Impl(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t m, bool accurate)
+      : VulkanSolver(SHAPE, accurate), p((uint32_t)order), points(p * p * p) {
     for (const FmmgenInterpolationOrder &o : fmmgen_interpolation_orders) if (o.order == (int)order) shaders = &o;
     if (!shaders) throw std::runtime_error("no interpolation shaders were generated for this order");
     begin(x, n, ncrit, y, m, points);
@@ -183,7 +183,7 @@ struct VulkanInterpolationFMM::Impl : VulkanSolver {
 };
 
 VulkanInterpolationFMM::VulkanInterpolationFMM(const double *x, size_t n, size_t ncrit, size_t order, const double *y,
-                                               size_t m)
-    : impl(new Impl(x, n, ncrit, order, y, m)) {}
+                                               size_t m, bool accurate)
+    : impl(new Impl(x, n, ncrit, order, y, m, accurate)) {}
 VulkanInterpolationFMM::~VulkanInterpolationFMM() = default;
 void VulkanInterpolationFMM::solve(const double *q, double *F) { impl->solve(q, F); }

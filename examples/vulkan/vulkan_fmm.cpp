@@ -28,7 +28,7 @@ constexpr double M2L_PER_SUBMIT = 2e10;
 
 //! Cut [0, n) into ranges of roughly `budget`, given the work of each item.
 template <typename Work>
-std::vector<Range> split(size_t n, double budget, uint32_t max_groups, Work work, bool separate = false) {
+std::vector<Range> split(size_t n, double budget, uint32_t max_groups, Work work) {
   std::vector<Range> out;
   const size_t most = (size_t)max_groups * LOCAL_SIZE;
   size_t first = 0;
@@ -36,7 +36,7 @@ std::vector<Range> split(size_t n, double budget, uint32_t max_groups, Work work
   for (size_t i = 0; i < n; i++) {
     sum += work(i);
     if (sum >= budget || i + 1 - first == most || i + 1 == n) {
-      if (sum > 0) out.push_back({(uint32_t)first, (uint32_t)(i + 1), 0, separate});
+      if (sum > 0) out.push_back({(uint32_t)first, (uint32_t)(i + 1), 0});
       first = i + 1;
       sum = 0;
     }
@@ -184,7 +184,7 @@ struct VulkanFMM<D>::Impl {
     std::vector<Buffer> p2p_buffers{cell, body, S, F, p2p_group, p2p_source, range, leaf, target};
     if (accurate) p2p_buffers.insert(p2p_buffers.end(), {low, target_low});
     constants(near->constants, 1, p2p_buffers);
-    vk->make_pipeline(p2p, near->spirv, near->spirv_bytes, p2p_buffers);
+    vk->make_pipeline(p2p, near->spirv, near->spirv_bytes, p2p_buffers, {tree.separate});
 
     // Cells and particles without any work are never dispatched, so their output must start out as zero.
     std::memset(L.data, 0, 4 * nc * op->lsize);
@@ -194,8 +194,7 @@ struct VulkanFMM<D>::Impl {
     vk->record(m2l, split(order.size(), M2L_PER_SUBMIT, most, [&](size_t i) { return product * (double)count(order[i]); }),
                timers, "M2L");
     const uint32_t *leaf_of = leaf.as<uint32_t>();
-    vk->record(p2p, split(nt, P2P_PER_SUBMIT, most, [&](size_t m) { return targets[leaf_of[m]]; }, tree.separate),
-               timers, "P2P");
+    vk->record(p2p, split(nt, P2P_PER_SUBMIT, most, [&](size_t m) { return targets[leaf_of[m]]; }), timers, "P2P");
   }
 
   void solve(double *out) {

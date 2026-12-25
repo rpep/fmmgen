@@ -116,7 +116,8 @@ layout(std430, binding = 5) readonly buffer Sources {{ uint source[]; }};
 layout(std430, binding = 6) readonly buffer Ranges {{ uvec2 range[]; }};    // first body, count
 layout(std430, binding = 7) readonly buffer Leaves {{ uint leaf[]; }};      // leaf of each target
 layout(std430, binding = 8) readonly buffer Targets {{ vec4 target[]; }};  // like `body`, which it is by default
-{low}{constants}layout(push_constant) uniform Range {{ uint first; uint last; uint zero; uint separate; }};
+{low}{constants}layout(push_constant) uniform Range {{ uint first; uint last; uint zero; }};
+layout(constant_id = 0) const uint SEPARATE = 0u;  // are the targets other points? a test at run time is slow here
 
 // Fast-math compilers (Metal's) reorder sums, which would undo the error compensation below. An
 // exclusive or with a zero they cannot see through stops that, at a fraction of the cost of `precise`.
@@ -141,7 +142,7 @@ void main() {{
     uint end = range[b].x + range[b].y;
     for (uint u = range[b].x; u < end; u++) {{
       vec3 d = {displacement};
-      if (separate == 0u ? u == t : d == vec3(0.0)) continue;
+      if (SEPARATE == 0u ? u == t : d == vec3(0.0)) continue;
       P2P(d.x, d.y, d.z, u);
     }}
     // Compensated (Kahan) summation over leaves.

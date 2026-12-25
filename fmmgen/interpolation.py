@@ -154,12 +154,9 @@ FIELD field(vec3 d, float charge) {
 
 # A particle does not act on itself. Others may be at the same place, if the kernel is finite there; but if the targets
 # are other points, one that is at a source stands for that particle.
-_P2P = kifmm._P2P.replace("uint last; } pc;", "uint last; uint unused[2]; uint separate; } pc;").replace(
-    "      sum += sourceField(local - position(source), source);\n", """\
-      vec3 d = local - position(source);
-      if (pc.separate != 0u ? d == vec3(0.0) : s == t) continue;
-      sum += sourceField(d, source);
-""")
+_P2P = kifmm._P2P.replace("      part +=", """\
+      if (SEPARATE ? d == vec3(0.0) : s == t) continue;
+      part +=""")
 
 _POLYNOMIAL = """\
 const float WEIGHT[ORDER] = float[ORDER](@WEIGHTS@);
@@ -367,6 +364,21 @@ def _p2m(p, source_order):
         SCALE=" * ".join(["1.0"] + ["-leaf.inverse"] * source_order))
 
 
+def _with_inverse(code):
+    """Multiply by 1/R instead of dividing by R: that is a single instruction on a GPU, and division is slow."""
+    def powers(m):
+        return "*".join(["inverseR"] * m[1].count("R"))
+
+    out = re.sub(r"\(1 / \(((?:R\*)*R)\)\)", lambda m: f"({powers(m)})", code)
+    out = re.sub(r"/\(?((?:R\*)*R)\b\)?", lambda m: f"*({powers(m)})", out)
+    if out == code:
+        return code
+    out, n = re.subn(r"float R = sqrt\((.*)\);", r"""float R2 = \1;
+  float inverseR = inversesqrt(max(R2, 1e-37));
+  float R = R2*inverseR;""", out)
+    return out if n == 1 else code
+
+
 def _shaders(kernel, orders, source_order):
     """({name: GLSL}, the C function for the constants in it, their number)"""
     variables, constants, printer = list(kernel.variables), _Constants(), _printer()
@@ -374,6 +386,7 @@ def _shaders(kernel, orders, source_order):
     def body(ops, order):
         ops = [constants.extract(_scaled(e, order + 1 + (k > 0), variables)) for k, e in enumerate(ops)]
         code = _glsl_body(printer, "F", sp.Matrix(ops), variables)
+        code = _with_inverse(code)
         code = re.sub(r"\bconstants\[(\d+)\]", rf"{_CONSTANT}\1", code)
         lines = [f"  float {v} = d.{c};" for v, c in zip(variables, "xyz")]
         return "\n".join(lines + [f"  F[{k}] = 0.0;" for k in range(len(ops))] + [code])
