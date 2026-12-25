@@ -431,8 +431,7 @@ VALUE potential(vec3 d, VALUE q) {
 // Potential, and minus its gradient with respect to the target.
 FIELD field(vec3 d, VALUE q) {
   float r2 = dot(d, d);
-  if (r2 == 0.0) return FIELD(0.0);
-  float u = inversesqrt(r2);
+  float u = r2 == 0.0 ? 0.0 : inversesqrt(r2);  // a branch would make P2P 15% slower
   VALUE value, slope;
   kernelBoth(r2 * u, u, value, slope);
   value = times(value, q);
@@ -487,8 +486,7 @@ VALUE sourcePotential(vec3 d, Source q) {
 
 FIELD sourceField(vec3 d, Source q) {
   float r2 = dot(d, d);
-  if (r2 == 0.0) return FIELD(0.0);
-  float u = inversesqrt(r2), r = r2 * u, ex = d.x * u, ey = d.y * u, ez = d.z * u;
+  float u = r2 == 0.0 ? 0.0 : inversesqrt(r2), r = r2 * u, ex = d.x * u, ey = d.y * u, ez = d.z * u;
   float S[NUMBERS] = q.moments;
 #if COMPLEX
   float total[8];

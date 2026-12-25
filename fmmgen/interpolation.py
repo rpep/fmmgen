@@ -154,9 +154,10 @@ FIELD field(vec3 d, float charge) {
 
 # A particle does not act on itself. Others may be at the same place, if the kernel is finite there; but if the targets
 # are other points, one that is at a source stands for that particle.
-_P2P = kifmm._P2P.replace("      part +=", """\
-      if (SEPARATE ? d == vec3(0.0) : s == t) continue;
-      part +=""")
+_P2P = kifmm._P2P.replace("part += sourceField(d, source);", """\
+bool skip = SEPARATE ? d == vec3(0.0) : s == t;
+      d.x = skip ? 1.0 : d.x;  // nothing times something finite is faster than a branch
+      part += sourceField(d, source) * float(!skip);""")
 
 _POLYNOMIAL = """\
 const float WEIGHT[ORDER] = float[ORDER](@WEIGHTS@);
