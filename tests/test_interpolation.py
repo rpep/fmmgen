@@ -166,9 +166,10 @@ def test_few_particles(solver, n):
 
 def test_options(solver):
     x, q = points("cube", 1000), np.ones(1000)
-    phi, field = solver()(x, q)
-    np.testing.assert_array_equal(solver(field=False)(x, q), phi)
-    np.testing.assert_array_equal(solver(potential=False)(x, q), field)
+    fmm = solver()
+    rounding = 0 if fmm.target == "cpu" else 1e-5   # other shaders, which round differently
+    for options, both in zip((dict(field=False), dict(potential=False)), fmm(x, q)):
+        np.testing.assert_allclose(solver(**options)(x, q), both, rtol=0, atol=rounding * np.abs(both).max())
     with pytest.raises(ValueError, match="interpolation"):
         solver(dim=2)
     with pytest.raises(ValueError, match="opening angle"):

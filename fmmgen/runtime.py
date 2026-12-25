@@ -276,7 +276,8 @@ def _compile(d, kernel, options, cc, vulkan):
     if vulkan:
         kw["targets"] = ("vulkan",) if own_tree else ("cpu", "vulkan")
     if not own_tree:
-        kw.update(potential=options["potential"], field=options["field"])
+        # The spherical operators compute the potential on the way to the field.
+        kw.update(potential=options["potential"] or options["backend"] == "spherical", field=options["field"])
     with open(os.devnull, "w") as quiet, redirect_stdout(quiet):
         generate(kernel, options["order"], "operators", backend=options["backend"], orders=[options["order"]],
                  language="c++", source_order=options["source_order"], planar=options["dim"] == 2, src_dir=str(d),
@@ -294,6 +295,9 @@ def _compile(d, kernel, options, cc, vulkan):
         flags += _find_eigen()
     elif own_tree:
         flags.append("-DFMMGEN_INTERPOLATION")
+    wanted = [(name.upper(), int(options[name])) for name in ("potential", "field")]
+    if own_tree:
+        flags += [f"-DFMMGEN_{name}={value}" for name, value in wanted]
     if vulkan:
         sources.append(_cpp(_KIFMM_VULKAN if kifmm else _INTERPOLATION_VULKAN if own_tree else "vulkan/vulkan_fmm.cpp"))
 
@@ -305,7 +309,9 @@ def _compile(d, kernel, options, cc, vulkan):
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
         if vulkan:
             glslc = os.environ.get("GLSLC", "glslc")
-            list(pool.map(lambda f: run([glslc, "-O", "-mfmt=c", f, "-o", f"{f}.inc"]), sorted(d.glob("*.comp"))))
+            defines = [f"-DWANT_{name}={value}" for name, value in wanted]
+            list(pool.map(lambda f: run([glslc, "-O", "-mfmt=c", *defines, f, "-o", f"{f}.inc"]),
+                          sorted(d.glob("*.comp"))))
         jobs = [(_VECTOR if own_tree else ("-O3",), s, d / f"{s.stem}.o") for s in sources]
         if not own_tree:
             # As in examples/Makefile: long straight-line code gains nothing from -O3, but the spherical
@@ -378,7 +384,8 @@ class FMM:
     kernel: a scalar, three-dimensional `fmmgen.Kernel`. Default: Laplace, 1/r.
     order: expansion order. Higher is more accurate and slower.
     source_order: 0 for charges, 1 for dipoles, 2 for quadrupoles, ...
-    potential, field: what to compute; the field is minus the gradient of the potential.
+    potential, field: what to compute; the field is minus the gradient of the potential. Leaving one out saves time,
+        most of all the field.
     dim: 3, or 2 for points in the plane z = 0 (the kernel, and dipole moments, stay three-dimensional).
     target: "cpu", or "vulkan" to run the expensive stages on a GPU in single precision.
     accurate: with target="vulkan", reduce the single precision error, at some cost in speed. It matters most for the
@@ -436,8 +443,8 @@ class FMM:
         self.backend, self._complex = backend, kernel is not None and kernel.expr.has(sp.I)
         options = dict(order=order, source_order=source_order, potential=potential, field=field, dim=dim,
                        compress=self._compress, backend=backend)
-        if backend != "cartesian":   # the others always compute both, and `Tree` picks
-            options.update(potential=True, field=True)
+        if backend == "spherical" and field:   # the same operators either way: `Tree` picks
+            options["potential"] = True
         self._library = _library(kernel, options, target == "vulkan")
 
     @property
@@ -537,8 +544,8 @@ class Tree:
         if s.shape != (self.size, size) and not (size == 1 and s.shape == (self.size,)):
             raise ValueError(f"sources must have shape ({self.size}, {size}), not {s.shape}")
         columns = int(self.fmm.potential) + 3 * int(self.fmm.field)
-        if self.fmm.backend != "cartesian":
-            columns = 4   # always both
+        if self.fmm.field and self.fmm.backend != "cartesian" or self.fmm.backend in _OWN_TREE:
+            columns = 4   # with zeros for what was not asked for
         s = s.reshape(self.size, -1)
         out = np.zeros((self.targets, columns), dtype=number)
         near = s if self._lattice is None else np.tile(s, (len(self._lattice.near_shifts), 1))

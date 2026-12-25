@@ -13,6 +13,15 @@
 #include <utility>
 #include <vector>
 
+// What the solvers compute at the targets. The other elements of the results are 0.
+#ifndef FMMGEN_POTENTIAL
+#define FMMGEN_POTENTIAL 1
+#endif
+#ifndef FMMGEN_FIELD
+#define FMMGEN_FIELD 1
+#endif
+constexpr bool WANT_POTENTIAL = FMMGEN_POTENTIAL, WANT_FIELD = FMMGEN_FIELD;
+
 namespace kifmm {
 
 constexpr uint32_t NONE = 0xffffffffu;
