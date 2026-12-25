@@ -9,6 +9,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 namespace kifmm {
@@ -213,10 +214,39 @@ protected:
   //! Is there anything beyond the reach of P2P?
   bool far() const { return !lists.families.empty() || !lists.cells.empty() || !lists.far.values.empty(); }
 
-  //! The tree and its lists, and buffers for what goes in and out. points: per cell; sets: of descriptors.
-  void begin(const double *x, size_t n, size_t ncrit, const double *y, size_t m, uint32_t points) {
-    tree = build_octree(x, n, ncrit, y, m);
-    lists = build_lists(tree, points);
+  /*! About how long a solve takes, in ns on an M2 Pro. Only the ratios matter, and not much: if one is wrong by
+      a factor of 2, as it may be on another GPU, the solve is some 10% slower. leaf: conversion between the
+      particles and the points of a leaf. */
+  double cost(const Octree &t, const Lists &l, uint32_t order, uint32_t points, double leaf) const {
+    double pairs = 0.0, through = 0.0;   // through: from particles to points, or back
+    for (uint32_t row = 0; row < l.leaves.size(); row++) {
+      double bodies = 0.0;
+      for (uint32_t i = l.near.offsets[row]; i < l.near.offsets[row + 1]; i++)
+        bodies += t.cells[l.near.values[i]].bodies.size();
+      pairs += bodies * t.cells[l.leaves[row]].targets.size();
+      through += (double)(l.far.offsets[row + 1] - l.far.offsets[row]) * t.cells[l.leaves[row]].targets.size();
+    }
+    for (uint32_t c : l.local.values) through += t.cells[c].bodies.size();
+    const bool complex = shape.components == 2;
+    const double pair = 0.0083 * (0.55 + 0.45 * shape.source_size) * (complex ? 3.5 : 1.0) * (accurate ? 1.35 : 1.0);
+    const double far = (3.6 * std::pow(order, 4) * l.families.size() + leaf * l.leaves.size()) * shape.components;
+    return pair * (pairs + 1.7 * points * through) + far;
+  }
+
+  /*! The tree and its lists, and buffers for what goes in and out. ncrit: 0 picks the fastest. points: per cell;
+      leaf: see cost(). */
+  void begin(const double *x, size_t n, size_t ncrit, const double *y, size_t m, uint32_t order, uint32_t points,
+             double leaf) {
+    // Rounded positions cost large leaves more accuracy than they gain by summing more directly.
+    const size_t most = accurate ? 1024 : 512;
+    if (ncrit) {
+      tree = build_octree(x, n, ncrit, y, m);
+      lists = build_lists(tree, points);
+    } else {
+      std::tie(tree, lists) = cheapest_octree(x, n, most, points, [&](const Octree &t, const Lists &l) {
+        return cost(t, l, order, points, leaf);
+      }, y, m);
+    }
     const uint32_t sets = 32 + 8 * tree.depth();
     pool = vk->make_pool(sets, 6 * sets + 1);
     fence = vk->make_fence();

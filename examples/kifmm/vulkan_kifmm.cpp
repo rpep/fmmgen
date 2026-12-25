@@ -32,7 +32,8 @@ struct VulkanKIFMM::Impl : VulkanSolver {
       : VulkanSolver(SHAPE, accurate) {
     for (const FmmgenKifmmOrder &o : fmmgen_kifmm_orders) if (o.order == (int)order) shaders = &o;
     if (!shaders) throw std::runtime_error("no kernel-independent shaders were generated for this order");
-    begin(x, n, ncrit, y, m, 6 * ((uint32_t)order - 1) * ((uint32_t)order - 1) + 2);
+    const uint32_t points = 6 * ((uint32_t)order - 1) * ((uint32_t)order - 1) + 2;
+    begin(x, n, ncrit, y, m, (uint32_t)order, points, 0.055 * points * points);
     unit = (float)tree.H;
     if (far()) {
       std::vector<double> scales{1.0};

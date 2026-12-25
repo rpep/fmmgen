@@ -381,7 +381,8 @@ class FMM:
     potential, field: what to compute; the field is minus the gradient of the potential.
     dim: 3, or 2 for points in the plane z = 0 (the kernel, and dipole moments, stay three-dimensional).
     target: "cpu", or "vulkan" to run the expensive stages on a GPU in single precision.
-    accurate: with target="vulkan", reduce the single precision error, at some cost in speed.
+    accurate: with target="vulkan", reduce the single precision error, at some cost in speed. It matters most for the
+        field of particles that are much closer to each other than a leaf is wide, as on a surface.
     backend: how a cell is represented.
         "cartesian": Taylor expansions, for any kernel and source order.
         "spherical": spherical harmonics, for Laplace with charges on the CPU. Better at high accuracy.
@@ -458,7 +459,8 @@ class FMM:
 
         theta: opening angle, 0.4 by default; smaller is more accurate and slower. The kernel-independent
         and interpolation backends have none. ncrit: most particles in a leaf, by default 64. Those backends
-        use 128 or 256, depending on the order and the target.
+        use 128 or 256 on the CPU, depending on the order, and on the GPU whatever should be fastest for these
+        positions.
         """
         if self.backend in _OWN_TREE and theta is not None:
             raise ValueError(f"the {self.backend} backend has no opening angle: change the order instead")
@@ -469,7 +471,7 @@ class FMM:
         if self.backend not in _OWN_TREE:
             return 64
         if self.target == "vulkan":
-            return 128 if self.backend == "interpolation" and self.order <= 6 else 256
+            return 0   # the solver picks one
         return 128 if self.order <= 8 else 256
 
     def __call__(self, positions, sources, **options):
@@ -492,7 +494,7 @@ class Tree:
             return x
         x = points(positions, "positions")
         y = None if targets is None else points(targets, "targets")
-        if not theta > 0 or ncrit < 1:
+        if not theta > 0 or ncrit < 0:
             raise ValueError("theta must be positive and ncrit at least 1")
         if copies is not None and period is None:
             raise ValueError("copies needs a period")

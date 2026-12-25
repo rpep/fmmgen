@@ -13,7 +13,7 @@
     precision and records the work of a solve. The GPU works in single precision. */
 class VulkanKIFMM {
 public:
-  //! x: three coordinates per particle; ncrit: most particles in a leaf; order: 2 or more.
+  //! x: three coordinates per particle; ncrit: most particles in a leaf, or 0 for the fastest; order: 2 or more.
   //! y: m points at which to evaluate, instead of at the particles. accurate: direct sums with positions as pairs
   //! of floats.
   VulkanKIFMM(const double *x, size_t n, size_t ncrit, size_t order, const double *y = nullptr, size_t m = 0,

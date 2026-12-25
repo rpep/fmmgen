@@ -173,7 +173,11 @@ For 100000 random dipoles or quadrupoles (`source_order=1` or `2`), with the lar
 | Cartesian, GPU, `accurate=True` | 6 | 25 ms, 3e-6 | 37 ms, 4e-7 | 50 ms, 2e-6 |
 | kernel-independent, GPU | 6 | 9 ms, 8e-6 | 11 ms, 5e-6 | 10 ms, 6e-6 |
 
-The order means something different for each, so compare errors. `accurate` belongs to the Cartesian backend.
+The order means something different for each, so compare errors. On the GPU, single precision
+limits them: the field suffers most, where particles are much closer to each other than a leaf is wide, as on a surface.
+`accurate=True` carries positions as pairs of floats in the direct sums. It makes a solve some 10 to 40% slower, and
+the error of the field for 60000 charges on a sphere goes from 6e-5 to 3e-7 at order 8. These timings are without it for
+the last two backends, which also pick the size of their leaves on the GPU, unless `ncrit` is given.
 
 ### Interpolation FMM
 

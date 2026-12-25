@@ -29,7 +29,7 @@ struct VulkanInterpolationFMM::Impl : VulkanSolver {
       : VulkanSolver(SHAPE, accurate), p((uint32_t)order), points(p * p * p) {
     for (const FmmgenInterpolationOrder &o : fmmgen_interpolation_orders) if (o.order == (int)order) shaders = &o;
     if (!shaders) throw std::runtime_error("no interpolation shaders were generated for this order");
-    begin(x, n, ncrit, y, m, points);
+    begin(x, n, ncrit, y, m, p, points, 1.4 * points);
     factor = kernel_factor(tree.H, fmmgen_interpolation_size);
     std::vector<double> values(FMMGEN_INTERPOLATION_CONSTANTS + 1);
     fmmgen_interpolation_constants(tree.H, factor, values.data());

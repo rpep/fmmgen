@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <utility>
 #include <vector>
 
 namespace kifmm {
@@ -79,6 +81,12 @@ struct Lists {
 
 //! Up to `direct` bodies are summed directly rather than through an expansion of that many numbers.
 Lists build_lists(const Octree &tree, uint32_t direct);
+
+/*! The octree for which a solve is fastest, with its lists, among those that hold at most `most` in a leaf, or
+    fewer. The trees that `cost` sees have cells but no bodies yet. */
+std::pair<Octree, Lists> cheapest_octree(const double *x, size_t n, size_t most, uint32_t direct,
+                                         const std::function<double(const Octree &, const Lists &)> &cost,
+                                         const double *y = nullptr, size_t m = 0);
 
 //! M2L of the families [target, target + targets), whose neighbours are `sources` families.
 struct Batch { uint32_t source = 0, sources = 0, target = 0, targets = 0, level = 0; };
