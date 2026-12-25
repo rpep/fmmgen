@@ -146,23 +146,32 @@ for 100,000 dipoles at order 6 takes, in ms on an M2 Pro:
 | `"kernel-independent"` | Laplace, Yukawa, Helmholtz | charges, dipoles, ... | CPU, GPU |
 | `"interpolation"` | any real one | charges, dipoles, ... | CPU, GPU |
 
-Times for one solve and relative errors of the field, for 100000 random charges in a cube on an M2 Pro (8+4 CPU
-cores, 19 GPU cores), with the best of the `ncrit` values tried:
+Times for one solve with the default `theta` and `ncrit`, for 100000 random charges in a cube on an M2 Pro (8+4 CPU
+cores, 19 GPU cores). The errors are those of the field with the Laplace kernel, against direct summation: for the field
+as a whole (root mean square, relative to that of the field), then relative to the field at each particle. Those with
+Yukawa are much the same.
 
-| Backend | Order | Laplace | Yukawa |
-|---|---|---|---|
-| Cartesian, CPU | 6 | 153 ms, 3e-6 | 582 ms, 2e-6 |
-| Cartesian, GPU, `accurate=True` | 6 | 22 ms, 3e-6 | 36 ms, 2e-6 |
-| spherical, CPU | 6 | 348 ms, 3e-7 | |
-| spherical, CPU | 10 | 485 ms, 2e-10 | |
-| kernel-independent, CPU | 6 | 85 ms, 4e-6 | 140 ms, 4e-6 |
-| kernel-independent, CPU | 10 | 212 ms, 4e-9 | 504 ms, 2e-9 |
-| kernel-independent, GPU | 6 | 6 ms, 5e-6 | 9 ms, 5e-6 |
-| interpolation, CPU | 6 | 46 ms, 1e-5 | 77 ms, 1e-5 |
-| interpolation, CPU | 8 | 88 ms, 4e-7 | 125 ms, 6e-7 |
-| interpolation, CPU | 12 | 121 ms, 2e-9 | 335 ms, 2e-9 |
-| interpolation, GPU | 6 | 6 ms, 1e-5 | 6 ms, 1e-5 |
-| interpolation, GPU | 8 | 9 ms, 5e-6 | 10 ms, 6e-6 |
+| Backend | Order | Laplace | Yukawa | Whole field | Least | Mean | Most |
+|---|---|---|---|---|---|---|---|
+| Cartesian, CPU | 6 | 137 ms | 508 ms | 3e-6 | 3e-8 | 2e-5 | 1e-3 |
+| Cartesian, GPU | 6 | 16 ms | 32 ms | 5e-6 | 9e-8 | 2e-5 | 1e-3 |
+| Cartesian, GPU, `accurate=True` | 6 | 20 ms | 36 ms | 3e-6 | 3e-8 | 2e-5 | 1e-3 |
+| spherical, CPU | 6 | 307 ms | | 2e-7 | 5e-10 | 2e-6 | 2e-4 |
+| spherical, CPU | 10 | 1295 ms | | 5e-10 | 3e-12 | 4e-9 | 2e-7 |
+| kernel-independent, CPU | 6 | 76 ms | 122 ms | 3e-6 | 1e-8 | 2e-5 | 3e-3 |
+| kernel-independent, CPU | 10 | 184 ms | 454 ms | 4e-9 | 5e-13 | 1e-8 | 4e-6 |
+| kernel-independent, GPU | 6 | 5.4 ms | 6.1 ms | 5e-6 | 4e-8 | 1e-5 | 2e-3 |
+| kernel-independent, GPU | 8 | 7.9 ms | 8.7 ms | 5e-6 | 2e-8 | 2e-6 | 2e-4 |
+| kernel-independent, GPU, `accurate=True` | 8 | 9.1 ms | 9.9 ms | 4e-7 | 9e-9 | 2e-6 | 2e-4 |
+| interpolation, CPU | 6 | 47 ms | 74 ms | 1e-5 | 6e-8 | 7e-5 | 7e-3 |
+| interpolation, CPU | 8 | 86 ms | 119 ms | 6e-7 | 2e-9 | 3e-6 | 4e-4 |
+| interpolation, CPU | 12 | 114 ms | 328 ms | 2e-9 | 4e-13 | 8e-9 | 2e-6 |
+| interpolation, GPU | 6 | 5.2 ms | 6.0 ms | 8e-6 | 9e-8 | 4e-5 | 4e-3 |
+| interpolation, GPU | 8 | 6.5 ms | 7.3 ms | 5e-6 | 3e-8 | 8e-6 | 2e-3 |
+| interpolation, GPU, `accurate=True` | 8 | 7.7 ms | 8.6 ms | 1e-6 | 3e-8 | 8e-6 | 2e-3 |
+
+The largest errors relative to the field at a particle are where the contributions of the others nearly cancel. The
+error of the whole field is mostly that of the few particles with a very close neighbour, where the field is strongest.
 
 For 100000 random dipoles or quadrupoles (`source_order=1` or `2`), with the larger error of the potential and the field:
 
@@ -174,10 +183,11 @@ For 100000 random dipoles or quadrupoles (`source_order=1` or `2`), with the lar
 | kernel-independent, GPU | 6 | 9 ms, 8e-6 | 11 ms, 5e-6 | 10 ms, 6e-6 |
 
 The order means something different for each, so compare errors. On the GPU, single precision
-limits them: the field suffers most, where particles are much closer to each other than a leaf is wide, as on a surface.
-`accurate=True` carries positions as pairs of floats in the direct sums. It makes a solve some 10 to 40% slower, and
-the error of the field for 60000 charges on a sphere goes from 6e-5 to 3e-7 at order 8. These timings are without it for
-the last two backends, which also pick the size of their leaves on the GPU, unless `ncrit` is given.
+limits them, most of all where particles are much closer to each other than a leaf is wide, as on a surface.
+`accurate=True` carries positions as pairs of floats in the direct sums, which makes a solve some 10 to 40% slower. It
+helps the particles with close neighbours, and hardly changes the mean error: for 60000 charges on a sphere, the error of
+the whole field goes from 6e-5 to 3e-7 at order 8. The last two backends pick the size of their leaves on the GPU,
+unless `ncrit` is given.
 
 ### Interpolation FMM
 
