@@ -57,6 +57,9 @@ int fmmgen_solve(void *handle, const double *sources, double *out, int method, c
   });
 }
 
+//! No particles closer than this act on each other through expansions.
+double fmmgen_shortest_far(void *handle) { return static_cast<Solver *>(handle)->fmm.shortest_far(); }
+
 void fmmgen_destroy(void *handle) { delete static_cast<Solver *>(handle); }
 
 }  // extern "C"

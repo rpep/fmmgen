@@ -440,7 +440,11 @@ class FunctionPrinter:
             rmatrix = sp.Matrix(rmatrix)
             for i, (var, sub_expr) in enumerate(sub_expressions):
                 opscount += count_ops(sub_expr)
-                code += f"{self.precision} " + self.printer.doprint(sub_expr, assign_to=var) + "\n"
+                if isinstance(sub_expr, sp.Piecewise):   # an if statement, so it cannot follow the type
+                    code += f"{self.precision} {var};\n"
+                else:
+                    code += f"{self.precision} "
+                code += self.printer.doprint(sub_expr, assign_to=var) + "\n"
 
             opscount += count_ops(rmatrix)
             tmp = self.printer.doprint(rmatrix, assign_to=name).replace("=", operator)

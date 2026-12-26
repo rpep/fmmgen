@@ -35,6 +35,16 @@ struct VulkanKIFMM::Impl : VulkanSolver {
     const uint32_t points = 6 * ((uint32_t)order - 1) * ((uint32_t)order - 1) + 2;
     begin(x, n, ncrit, y, m, (uint32_t)order, points, 0.055 * points * points);
     unit = (float)tree.H;
+#ifdef FMMGEN_KIFMM_NEAR
+    std::vector<double> values(FMMGEN_KIFMM_NEAR_CONSTANTS + 1);
+    fmmgen_kifmm_near_constants(tree.H, 1.0, values.data());
+    for (size_t i = 0; i < FMMGEN_KIFMM_NEAR_CONSTANTS; i++) {
+      const float v = (float)values[i];
+      uint32_t bits;
+      std::memcpy(&bits, &v, 4);
+      constants.push_back(bits);
+    }
+#endif
     if (far()) {
       std::vector<double> scales{1.0};
       if (!shape.one_set) {
@@ -221,4 +231,5 @@ VulkanKIFMM::VulkanKIFMM(const double *x, size_t n, size_t ncrit, size_t order, 
     : impl(new Impl(x, n, ncrit, order, y, m, accurate)) {}
 VulkanKIFMM::~VulkanKIFMM() = default;
 void VulkanKIFMM::solve(const double *q, double *F) { impl->solve(q, F); }
+double VulkanKIFMM::shortest_far() const { return impl->shortest; }
 std::string VulkanKIFMM::device_name() const { return impl->vk->properties.deviceName; }

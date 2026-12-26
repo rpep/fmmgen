@@ -45,6 +45,8 @@ of it also contain the headers of Eigen, under the MPL 2.0 and compatible licenc
   call the generated operators directly from Python while prototyping. Fortran output is a
   single free-form F90 module with `implicit none`, and supports everything except
   `cython`, `atomic` and single precision.
+- **A simpler kernel far away.** `far_kernel=` takes another kernel for the expansions than for particles that are
+  close, for [kernels that become simpler with distance](#a-simpler-kernel-far-away).
 - **Runs from Python.** `fmmgen.FMM` compiles the generated operators and the tree code with your C++
   compiler and runs them on NumPy arrays, on the CPU or, through Vulkan, a GPU.
 - **A ready-to-use tree code.** The `examples` folder contains a complete,
@@ -515,6 +517,34 @@ the derivative scheme entirely. `fmmgen.kernel` also ships power laws, Lennard-J
 Buckingham, `erfc(a r)/r`, `erf(a r)/r`, Yukawa and softened gravity.
 
 Kernel parameters are baked in at generation time.
+
+### A simpler kernel far away
+
+Many kernels become a simpler one with distance: softened gravity and `erf(a r)/r` become 1/r, and the r^-12 part of
+Lennard-Jones soon vanishes next to r^-6. `far_kernel` is the kernel for everything that goes through expansions, while
+particles that are close are still added up with `kernel`:
+
+```python
+from fmmgen.kernel import lennard_jones, power_law, softened_power
+
+# The far kernel is 1/r, so the spherical and the kernel-independent backends work too, as does trace-free storage.
+fmm = fmmgen.FMM(order=8, kernel=softened_power(0.001), far_kernel=power_law(1), backend="spherical")
+
+# 4 eps ((s/r)^12 - (s/r)^6) without its first term
+s, eps = 0.01, 1.0
+fmm = fmmgen.FMM(order=6, kernel=lennard_jones(eps, s), far_kernel=power_law(6, coeff=-4 * eps * s**6))
+```
+
+By default it is `None`, and `kernel` is used throughout. With it, only `far_kernel` has to be one that the backend
+supports. It works for all backends, on the CPU and the GPU, and `fmmgen.generate(..., far_kernel=...)` writes the same
+for C, C++, Fortran and Vulkan.
+
+This is not a cutoff, nor an Ewald split: where the far kernel starts depends on the tree, and nothing corrects for the
+difference, so the two have to agree closely from there on. `build` compares them at the shortest distance at which the
+FMM uses expansions, and warns if they differ by more than 0.1%. More particles per leaf (`ncrit`), or a smaller `theta`
+where there is one, take that distance further out. `method="barnes-hut"` uses expansions closer than that, which the
+warning does not cover. `method="direct"` uses `kernel` for all pairs, so comparing with it includes the error of
+the replacement. Copies of a periodic system that are not part of the tree use `far_kernel`.
 
 ### Backends and the manifest
 

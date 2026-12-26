@@ -74,9 +74,39 @@ inline void evaluate(const Bodies &from, size_t begin, size_t end, double x, dou
   }
 }
 
+/*! Direct sum over bodies [begin, end) for a target at (x, y, z), all in units of s. The target is body `self`, or
+    another point if that is NONE, on which a source exactly there does not act. */
+inline void direct_sum(const Bodies &from, size_t begin, size_t end, size_t self, double x, double y, double z, double s,
+                       double *sum) {
+#ifdef FMMGEN_KIFMM_NEAR
+  const bool separate = self == (size_t)-1;
+  double pot = 0, fx = 0, fy = 0, fz = 0;
+  #pragma omp simd reduction(+:pot, fx, fy, fz)
+  for (size_t j = begin; j < end; j++) {
+    const double dx = x - from.x[j], dy = y - from.y[j], dz = z - from.z[j];
+    const bool skip = separate ? dx == 0.0 && dy == 0.0 && dz == 0.0 : j == self;
+    double S[NQ], out[4];
+    for (int k = 0; k < NQ; k++) S[k] = from.q[k][j];
+    fmmgen_kifmm_near(s * (skip ? 1.0 : dx), s * dy, s * dz, S, out);
+    pot += skip ? 0.0 : out[0];
+    fx += skip ? 0.0 : out[1]; fy += skip ? 0.0 : out[2]; fz += skip ? 0.0 : out[3];
+  }
+  // The caller expects the units of the kernel s G(s r).
+  double unit = s;
+  for (int k = 0; k < SOURCE_ORDER; k++) unit *= s;
+  sum[0] += unit * pot;
+  unit *= s;
+  sum[1] += unit * fx; sum[2] += unit * fy; sum[3] += unit * fz;
+#else
+  (void)self;
+  evaluate<WANT_POTENTIAL, WANT_FIELD>(from, begin, end, x, y, z, s, sum);
+#endif
+}
+
 }  // namespace
 
 void KIFMM::direct(const double *x, size_t n, const double *q, double *F, const double *y, size_t m) {
+  const bool separate = y != nullptr;
   if (!y) y = x, m = n;
   Bodies all(n);
   for (size_t i = 0; i < n; i++) {
@@ -86,7 +116,7 @@ void KIFMM::direct(const double *x, size_t n, const double *q, double *F, const 
   #pragma omp parallel for
   for (size_t i = 0; i < m; i++) {
     double sum[4 * NC] = {};
-    evaluate<WANT_POTENTIAL, WANT_FIELD>(all, 0, n, y[3*i], y[3*i + 1], y[3*i + 2], 1.0, sum);
+    direct_sum(all, 0, n, separate ? (size_t)-1 : i, y[3*i], y[3*i + 1], y[3*i + 2], 1.0, sum);
     std::copy(sum, sum + 4 * NC, F + 4 * NC * i);
   }
 }
@@ -271,8 +301,8 @@ struct KIFMM::Impl {
           const Span span = tree.cells[from].bodies;
           const double s[3] = {shift(leaf, from, 0), shift(leaf, from, 1), shift(leaf, from, 2)};
           for (uint32_t m = to.begin; m < to.end; m++)
-            evaluate<WANT_POTENTIAL, WANT_FIELD>(bodies, span.begin, span.end, tree.target[m][0] + s[0], tree.target[m][1] + s[1],
-                           tree.target[m][2] + s[2], tree.H, &out[(size_t)4 * NC * (m - to.begin)]);
+            direct_sum(bodies, span.begin, span.end, tree.separate ? (size_t)-1 : m, tree.target[m][0] + s[0],
+                       tree.target[m][1] + s[1], tree.target[m][2] + s[2], tree.H, &out[(size_t)4 * NC * (m - to.begin)]);
         }
         for (uint32_t j = lists.far.offsets[i]; far && j < lists.far.offsets[i + 1]; j++)
           to_points(lists.far.values[j], leaf, 0, row(up, lists.far.values[j]), parts, out);
@@ -295,5 +325,6 @@ KIFMM::KIFMM(const double *x, size_t n, size_t ncrit, size_t order, const double
     : impl(new Impl(x, n, ncrit, order, y, m)) {}
 KIFMM::~KIFMM() = default;
 void KIFMM::solve(const double *q, double *F) { impl->solve(q, F); }
+double KIFMM::shortest_far() const { return kifmm::shortest_far(impl->tree, impl->lists); }
 
 #endif

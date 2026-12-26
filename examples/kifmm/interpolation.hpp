@@ -19,6 +19,9 @@ public:
   //! q: FMMGEN_INTERPOLATION_SOURCES numbers per particle; F: potential, then the three components of the field.
   void solve(const double *q, double *F);
 
+  //! No particles closer than this act on each other through expansions.
+  double shortest_far() const;
+
   //! The exact sum, for comparison.
   static void direct(const double *x, size_t n, const double *q, double *F, const double *y = nullptr, size_t m = 0);
 

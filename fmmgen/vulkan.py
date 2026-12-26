@@ -383,6 +383,10 @@ def shader_specs(specs, cfg):
         if kind == "gen" and m:
             variant = _VARIANTS[m[2] or ""]
             args = dict(variant=variant, source_size=Nterms(cfg["source_order"]) - Nterms(cfg["source_order"] - 1))
+            if m[1] == "P2P":
+                first = cfg["source_order"] + 1 + (not cfg["potential"])
+                scales = [first + (k > 0 and cfg["potential"]) for k in range(len(RHS))]
+                args["scales"] = scales if cfg["near"] else None
             if m[1] == "M2L":
                 args.update(order=int(m[3]), derivs=kw["internal"][0][1], degrees=_degrees(int(m[3]), variant, cfg))
             out.append(("vulkan", m[0], LHS, RHS, list(inputs), args))
@@ -392,14 +396,21 @@ def shader_specs(specs, cfg):
 
 
 def print_shader(spec, debug):
-    """GLSL for one job from shader_specs; debug as in FunctionPrinter (no CSE)."""
+    """(GLSL, C function for its constants, their number) for one job from shader_specs; debug as in FunctionPrinter
+    (no CSE)."""
     _, name, _, RHS, inputs, kw = spec
     printer = _printer(debug)
     coords = [s for s in inputs if type(s) is not sp.MatrixSymbol]
     if name.startswith("P2P"):
-        return _p2p_shader(printer, kw["variant"], coords, RHS, kw["source_size"], name.endswith("_accurate"))
+        constants, ops = _Constants(), RHS
+        if kw["scales"]:   # not 1/r, so the unit of length matters
+            ops = [constants.extract(_scaled(e, w, coords)) for e, w in zip(RHS, kw["scales"])]
+        n = len(constants.found)
+        text = _p2p_shader(printer, kw["variant"], coords, ops, kw["source_size"], name.endswith("_accurate"),
+                           constants=n)
+        return text, constants.c_function("@STEM@_constants") if n else "", n
     return _m2l_shader(printer, kw["order"], kw["variant"], coords, [("D", sp.Matrix(kw["derivs"]))], RHS,
-                       *kw["degrees"])
+                       *kw["degrees"]), "", 0
 
 
 def _printer(debug=False):
@@ -410,8 +421,9 @@ def _printer(debug=False):
 class KernelShaders:
     """The shaders of `kernel.generate_kernel_code`, for a kernel of any form. `write` needs all of them."""
 
-    def __init__(self, kernel, source_order, source_size, debug):
-        self.kernel, coords = kernel, list(kernel.variables)
+    def __init__(self, kernel, variables, source_order, source_size, debug):
+        """kernel: that of the direct sums. variables: those that all expressions are in."""
+        self.kernel, coords = kernel, list(variables)
         self.coords, self.source_order, self.source_size = coords, source_order, source_size
         self.printer = _printer(debug)
         self.m2l, self.p2p, self.texts, self.functions = [], [], [], []
@@ -447,7 +459,7 @@ class KernelShaders:
                 fh.write(text)
         functions = [f(f"{name}_{op}_constants") for (op, _), f in zip(self.texts, self.functions) if f]
         r = sp.Symbol("r", positive=True)
-        value = self.kernel.expr.subs({v: r / sp.sqrt(3) for v in self.coords})
+        value = self.kernel.expr.subs({v: r / sp.sqrt(3) for v in self.kernel.variables})
         text = FunctionPrinter(language="c", debug=False, minpow=64).printer.doprint(value)
         functions.append(f"static double {name}_size(double r) {{ return fabs({text}); }}")
         _write_header(os.path.join(out_dir, f"{name}_vulkan.h"), name, prefix,
@@ -509,20 +521,23 @@ def _remove_stale(name, out_dir):
 
 
 def write_shaders(name, out_dir, shaders, cfg):
-    """Write [(operator, GLSL)] and the header that ties them together. Returns the file names."""
+    """Write [(operator, GLSL, C function for its constants, their number)] and the header that ties them
+    together. Returns the file names."""
     _remove_stale(name, out_dir)
-    m2l, p2p = [], []
-    for operator, text in shaders:
+    m2l, p2p, functions = [], [], []
+    for operator, text, function, n in shaders:
         m, stem = _OPERATOR.fullmatch(operator), f"{name}_{operator}"
         variant = _VARIANTS[m[2] or ""]
         if m[1] == "M2L":
             m2l.append((int(m[3]), variant, stem, *_degrees(int(m[3]), variant, cfg), 0))
         else:
-            p2p.append((variant, stem, int(m[3] == "accurate"), 0))
+            p2p.append((variant, stem, int(m[3] == "accurate"), n))
+        if function:
+            functions.append(function.replace("@STEM@", stem))
         with open(os.path.join(out_dir, f"{stem}.comp"), "w") as fh:
             fh.write(text)
-    _write_header(os.path.join(out_dir, f"{name}_vulkan.h"), name, cfg["prefix"], m2l, p2p)
-    return shader_files(name, [op for op, _ in shaders])
+    _write_header(os.path.join(out_dir, f"{name}_vulkan.h"), name, cfg["prefix"], m2l, p2p, functions)
+    return shader_files(name, [op for op, *_ in shaders])
 
 
 def shader_files(name, operators):

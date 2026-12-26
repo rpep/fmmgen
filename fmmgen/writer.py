@@ -408,7 +408,7 @@ def _order_specs(i, cfg):
 
     if i == start:
         P2P = sp.Matrix(
-            generate_P2P_operators(
+            cfg["near"] or generate_P2P_operators(
                 symbols,
                 M_dict,
                 potential=potential,
@@ -479,7 +479,8 @@ def _run_spec(p, spec):
     """CSE and print one operator job built by _order_specs."""
     kind, name, LHS, RHS, inputs, kw = spec
     if kind == "vulkan":
-        return kind, name, "", vulkan.print_shader(spec, p.debug), 0
+        text, constants, n = vulkan.print_shader(spec, p.debug)
+        return kind, name, constants, text, n
     if kind == "batch":
         head, code, n = p.generate_batch(name, LHS, RHS, inputs, *kw["args"])
     else:
@@ -708,6 +709,7 @@ def generate_code(
     orders=None,
     prefix="",
     targets=("cpu",),
+    near_kernel=None,
 ):
     """
     Inputs:
@@ -891,6 +893,10 @@ def generate_code(
         is unchanged by it. C and C++ only. See fmmgen.vulkan, and
         examples/vulkan for a driver.
 
+    near_kernel, fmmgen.kernel.Kernel:
+        Use this kernel in P2P and P2P_batch, while the other operators keep 1/r (or ``kernel``). The two have to be
+        close to each other at the distances where a tree code uses expansions.
+
     kernel, fmmgen.kernel.Kernel:
         Generate operators for a general translation-invariant kernel instead
         of Laplace 1/r (monopole sources, any p, 1-3 dimensions; minpow 0 means automatic). Delegates to
@@ -907,7 +913,8 @@ def generate_code(
         from fmmgen.kernel import generate_kernel_code
 
         generate_kernel_code(kernel, order - 1, name, language=language, CSE=CSE, potential=potential, field=field,
-                             minpow=minpow or None, include_dir=include_dir, src_dir=src_dir, targets=targets)
+                             minpow=minpow or None, include_dir=include_dir, src_dir=src_dir, targets=targets,
+                             near_kernel=near_kernel)
         return
     if save_opscounts:
         f = open(save_opscounts, "w")
@@ -981,7 +988,16 @@ def generate_code(
         # leave it as a simple symbolic derivative.
         start += 1
 
+    near = None
+    if near_kernel is not None:
+        from fmmgen.kernel import _ops_P2P
+
+        if near_kernel.dim != 3 or near_kernel.expr.has(sp.I):
+            raise ValueError("near_kernel must be real and three-dimensional")
+        near = _ops_P2P(near_kernel, potential, field, source_order, variables=symbols)
+
     cfg = dict(
+        near=near,
         symbols=symbols,
         source_order=source_order,
         start=start,
@@ -1028,7 +1044,7 @@ def generate_code(
         counts = {}
         for kind, opname, head, code, n in results[i]:
             if kind == "vulkan":
-                shaders.append((opname, code))
+                shaders.append((opname, code, head, n))
                 continue
             header += head
             chunks.append((opname, code + "\n"))
