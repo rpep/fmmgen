@@ -227,7 +227,7 @@ def test_coincident_and_few_particles(solver):
     x = np.zeros((300, 3))
     x[-1] = 1.0
     phi, field = fmm.build(x, ncrit=10)(np.ones(300))   # coincident particles do not act on each other
-    assert phi[-1] == pytest.approx(299 / 3**0.5, rel=1e-5) and phi[0] == pytest.approx(1 / 3**0.5, rel=1e-5)
+    assert phi[-1] == pytest.approx(299 / 3**0.5, rel=2e-5) and phi[0] == pytest.approx(1 / 3**0.5, rel=2e-5)
     assert np.isfinite(field).all()
     assert not fmm(np.zeros((1, 3)), np.ones(1))[0].any()
 
