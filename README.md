@@ -60,7 +60,7 @@ fmmgen.generate_code(6, "operators", language="c++")      # operators.h and oper
 - [Getting started](https://rpep.dev/fmmgen/getting-started.html)
 - [Choosing a backend](https://rpep.dev/fmmgen/guides/backends.html), with times and errors of each
 - [Running on a GPU](https://rpep.dev/fmmgen/guides/gpu.html)
-- [Other kernels](https://rpep.dev/fmmgen/guides/kernels.html)
+- [Kernels](https://rpep.dev/fmmgen/guides/kernels.html): Yukawa, Helmholtz, Lennard-Jones and others are built in, or write your own
 - [Generating code](https://rpep.dev/fmmgen/guides/generating-code.html)
 - [How it works](https://rpep.dev/fmmgen/how-it-works.html), a map of the project
 - [Methods](https://rpep.dev/fmmgen/methods/): the maths of each, and the papers it comes from

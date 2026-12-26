@@ -71,7 +71,7 @@ phi, field = fmmgen.FMM(order=6, source_order=1)(x, p)
 A dipole's potential here is `p · ∇G`, with the gradient taken at the point where the potential is wanted. For G = 1/r that is
 minus the usual potential of a dipole, so pass `-p` for that.
 
-Any other kernel goes in as `kernel=`:
+Any other kernel goes in as `kernel=`. [Many are built in](guides/kernels.md):
 
 ```python
 from fmmgen.kernel import yukawa
@@ -84,5 +84,5 @@ phi, field = fmmgen.FMM(order=6, kernel=yukawa(2.0))(x, q)      # exp(-2 r) / r
 - [Choosing a backend](guides/backends.md): other methods, which can be several times faster.
 - [Running on a GPU](guides/gpu.md)
 - [Other points and periodic systems](guides/periodic.md)
-- [Other kernels](guides/kernels.md): writing your own.
+- [Kernels](guides/kernels.md): those that are built in, and writing your own.
 - [Generating code](guides/generating-code.md): using the operators from C, C++ or Fortran.

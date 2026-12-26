@@ -5,8 +5,8 @@ directly takes a time that grows as the square of the number of particles, and a
 
 It is three things:
 
-- **A solver for Python.** `fmmgen.FMM` runs on NumPy arrays, on the CPU or a GPU, for the kernel you choose: 1/r, Yukawa,
-  Lennard-Jones, or one that you write down as a formula.
+- **A solver for Python.** `fmmgen.FMM` runs on NumPy arrays, on the CPU or a GPU, for the kernel you choose: 1/r,
+  Yukawa, Helmholtz, Lennard-Jones and [others that are built in](guides/kernels.md), or one that you write down as a formula.
 - **A code generator.** It derives the operators of an FMM symbolically, to the order you ask for, and writes them in
   C, C++, Fortran 90 or as GPU shaders, to use in a program of your own.
 - **A place to try methods.** Four kinds of FMM solve the same problem through the same interface, with direct sums to check

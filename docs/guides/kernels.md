@@ -1,6 +1,46 @@
-# Other kernels
+# Kernels
 
-fmmgen is not limited to the Laplace kernel. Describe any translation-invariant kernel with
+The kernel is the function that is summed: what a unit source does at a distance. The default is 1/r, and these come with
+fmmgen, in `fmmgen.kernel`:
+
+| Kernel | Formula | For example |
+|---|---|---|
+| none given, or `power_law(1)` | $1/r$ | gravity, electrostatics, magnetostatics |
+| `power_law(a, coeff=1)` | $\text{coeff}\; r^{-a}$ | dispersion, with a = 6 |
+| `yukawa(k)` | $e^{-kr}/r$ | screened charges |
+| `helmholtz(k)` | $e^{ikr}/r$ | waves, with complex sources |
+| `helmholtz_cos(k)`, `helmholtz_sin(k)` | $\cos(kr)/r$, $\sin(kr)/r$ | its real and imaginary parts |
+| `lennard_jones(epsilon, sigma)` | $4\epsilon\left[(\sigma/r)^{12} - (\sigma/r)^6\right]$ | atoms without a charge |
+| `morse(D, alpha, r0)` | $D\left[e^{-2\alpha(r - r_0)} - 2e^{-\alpha(r - r_0)}\right]$ | bonds |
+| `buckingham(A, rho, C)` | $A e^{-r/\rho} - C/r^6$ | ionic solids |
+| `ewald_real(alpha)` | $\text{erfc}(\alpha r)/r$ | the short-range part of an Ewald sum |
+| `gaussian_screened_coulomb(alpha)` | $\text{erf}(\alpha r)/r$ | charges that are spread out |
+| `softened_power(eps, a)` | $(r^2 + \epsilon^2)^{-a/2}$ | softened gravity, with a = 1 |
+
+```python
+from fmmgen.kernel import lennard_jones
+
+phi, field = fmmgen.FMM(order=6, kernel=lennard_jones(epsilon=1.0, sigma=0.05))(x, q)
+```
+
+Which backends take them:
+
+| Kernel | Cartesian | spherical | kernel-independent | interpolation |
+|---|---|---|---|---|
+| $1/r$ | yes | yes | yes | yes |
+| `yukawa`, `helmholtz_cos` | yes | no | yes | yes |
+| `helmholtz` | no | no | yes | no |
+| all others | yes | no | no | yes |
+
+Apart from the spherical backend, which has no GPU version, that holds for the CPU and the GPU alike.
+
+Forces between particles that have parameters of their own, such as Lennard-Jones with a size for each atom, and kernels that are
+matrices, such as `stokeslet()` for viscous flow and `kelvin(nu)` for elastic solids, can be generated as code but not yet run
+from `fmmgen.FMM`. They are [further down](#per-particle-parameters-and-mixing-rules).
+
+## Writing your own
+
+Describe any other translation-invariant kernel with
 `fmmgen.Kernel` and pass it to `generate_code` (or call `fmmgen.kernel.generate_kernel_code`
 directly to choose individual orders):
 
@@ -30,8 +70,7 @@ are kernel-independent Taylor shifts. The kernel enters only through the derivat
 evaluated by a recurrence in r^2 for radial kernels (no symbolic differentiation of the full kernel),
 or by `sp.diff` for non-radial ones. A `pde=` dictionary lets Laplace-, Helmholtz-, Yukawa- and
 biharmonic-type kernels get the higher derivatives from lower ones, and a `derivs=` callable replaces
-the derivative scheme entirely. `fmmgen.kernel` also ships power laws, Lennard-Jones, Morse,
-Buckingham, `erfc(a r)/r`, `erf(a r)/r`, Yukawa and softened gravity.
+the derivative scheme entirely.
 
 Kernel parameters are baked in at generation time.
 
