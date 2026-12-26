@@ -56,7 +56,7 @@ def test_charges_against_numpy():
 ], ids=["yukawa", "dipole-field", "planar-dipoles", "quadrupole-potential"])
 def test_other_problems_against_direct_sum(options):
     fmm = fmmgen.FMM(order=4, **options)
-    tree = fmm.build(points(fmm.dim))
+    tree = fmm.build(points(fmm.domain.dim))
     s = sources(fmm.source_size)
     got, exact = tree(s), tree(s, method="direct")
     if not isinstance(got, tuple):
