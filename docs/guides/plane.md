@@ -1,7 +1,7 @@
 # Points in a plane
 
 `domain=fmmgen.Plane()` is for particles in the plane z = 0. It is faster than treating them as particles in space, which
-`fmmgen.Space()`, the default, would do:
+`fmmgen.Space()`, the default for the kernels of three dimensions that this page is about, would do:
 
 ```python
 flat = fmmgen.Plane()

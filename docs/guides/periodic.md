@@ -25,6 +25,9 @@ the sample far away, so `period` with three distances is an error unless `copies
 faster, like Yukawa or Lennard-Jones, can repeat in all three. Potentials of charges with 1/r are relative to a
 constant, which is 0 if they add up to 0. Fields have no such freedom.
 
+Of the [two-dimensional kernels](kernels.md#kernels-of-two-dimensions), $K_0$ can repeat along both axes. $-\log r$ can along one,
+with potentials relative to a constant like those of 1/r, and along both only with `copies`.
+
 Give each particle once: not on both of two opposite faces that touch when repeated. Copies that are closer than about
 the size of the sample are added to the tree, at most 8 for a film that is as long as it is wide, but more if it is
 much longer in one direction than its period in another. All others, however many, go through one small grid

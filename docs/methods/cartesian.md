@@ -29,6 +29,11 @@ cell's. Only M2L depends on the kernel, through its derivatives.
 A dipole $S$ has the potential $S \cdot \nabla G$, and a source of higher order $s$ has $\sum_{|m| = s} S_m\, \partial^m G$. In
 S2M such sources enter at $|m| = s$, so the lower multipoles are 0 and are not stored.
 
+[Kernels of two dimensions](../guides/kernels.md#kernels-of-two-dimensions) use the same formulas with $n = (n_x, n_y)$, so an
+expansion of charges has only $(p+1)(p+2)/2$ coefficients. For $K_0(kr)$ the derivatives of any order come down to $K_0$ and $K_1$, through
+$K_0' = -K_1$ and $K_1'(z) = -K_0(z) - K_1(z)/z$. All of their terms have the same sign, so they do not cancel. The two functions
+themselves come from their series near 0 (NIST, sections 10.25 and 10.31) and, beyond 2, from a fitted polynomial.
+
 ## The derivatives
 
 - **For 1/r** they are derived symbolically. As 1/r is harmonic, only $2p + 1$ of the derivatives of order $p$ are independent,
