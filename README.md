@@ -59,12 +59,15 @@ fmmgen.generate_code(6, "operators", language="c++")      # operators.h and oper
 
 - [Getting started](https://rpep.dev/fmmgen/getting-started.html)
 - [Choosing a backend](https://rpep.dev/fmmgen/guides/backends.html), with times and errors of each
+- [Accuracy and speed](https://rpep.dev/fmmgen/guides/accuracy.html): how to choose the settings, and measure errors
 - [Running on a GPU](https://rpep.dev/fmmgen/guides/gpu.html)
-- [Kernels](https://rpep.dev/fmmgen/guides/kernels.html): Yukawa, Helmholtz, Lennard-Jones and others are built in, or write your own
+- [Kernels](https://rpep.dev/fmmgen/guides/kernels.html): Yukawa, Helmholtz, Lennard-Jones and others are built in, or write your own.
+  Particles that are far apart can use a simpler one
 - [Generating code](https://rpep.dev/fmmgen/guides/generating-code.html)
+- [Options](https://rpep.dev/fmmgen/options.html): all of them
 - [How it works](https://rpep.dev/fmmgen/how-it-works.html), a map of the project
 - [Methods](https://rpep.dev/fmmgen/methods/): the maths of each, and the papers it comes from
-- [Adding a method](https://rpep.dev/fmmgen/adding-a-method.html)
+- [Adding a method](https://rpep.dev/fmmgen/adding-a-method.html) of your own, and running it from `fmmgen.FMM`
 - [Development](https://rpep.dev/fmmgen/development.html)
 
 ## About

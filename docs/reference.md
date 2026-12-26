@@ -7,10 +7,18 @@
    :members: build, source_size
 
 .. autoclass:: fmmgen.runtime.Tree
-   :members: __call__
+   :members: __call__, errors
 
 .. autofunction:: fmmgen.available_targets
 .. autofunction:: fmmgen.runtime.cache_directory
+```
+
+## Measuring errors
+
+```{eval-rst}
+.. autofunction:: fmmgen.compare
+.. autoclass:: fmmgen.accuracy.Errors
+.. autoclass:: fmmgen.accuracy.Result
 ```
 
 ## Kernels
@@ -48,7 +56,7 @@
 .. autoclass:: Problem
 .. autoclass:: Layout
 .. autoclass:: Backend
-   :members: supports, cost, layout, generate
+   :members: supports, cost, layout, generate, compressed, outputs, leaf_size, compile_flags
 .. autofunction:: fmmgen.register_backend
 .. autofunction:: fmmgen.backends
 .. autoclass:: CartesianBackend

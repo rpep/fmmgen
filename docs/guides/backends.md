@@ -5,7 +5,7 @@
 | Backend | Kernels | Sources | Runs on |
 |---|---|---|---|
 | `"cartesian"` (default) | any | charges, dipoles, ... | CPU, GPU |
-| `"spherical"` | Laplace | charges | CPU |
+| `"spherical"` | Laplace | charges, dipoles | CPU |
 | `"kernel-independent"` | Laplace, Yukawa, Helmholtz | charges, dipoles, ... | CPU, GPU |
 | `"interpolation"` | any real one | charges, dipoles, ... | CPU, GPU |
 
@@ -52,6 +52,8 @@ helps the particles with close neighbours, and hardly changes the mean error: fo
 the whole field goes from 6e-5 to 3e-7 at order 8. The last two backends pick the size of their leaves on the GPU,
 unless `ncrit` is given.
 
+To measure your own problem, give `fmmgen.compare` a list of backends: see [accuracy and speed](accuracy.md).
+
 ## In short
 
 - **Start with the default.** The Cartesian backend takes any kernel and any source.
@@ -59,6 +61,6 @@ unless `ncrit` is given.
 - **For many digits**, use `"kernel-independent"` on the CPU, up to order 16, or `"spherical"` for 1/r.
 - **For waves**, exp(ikr)/r, only `"kernel-independent"` takes the complex kernel.
 
-Each has a page on how it works and what its limits are: [Cartesian](../methods/cartesian.md),
+You can also add [a method of your own](../adding-a-method.md). Each of these has a page on how it works and what its limits are: [Cartesian](../methods/cartesian.md),
 [spherical](../methods/spherical.md), [kernel-independent](../methods/kernel-independent.md) and
 [interpolation](../methods/interpolation.md).

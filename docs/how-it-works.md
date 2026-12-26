@@ -60,13 +60,16 @@ Both can have leaves at different depths, so particles do not need to be spread 
 
 `fmmgen.FMM(...)`, in `fmmgen/runtime.py`:
 
-1. checks that the backend can do what was asked;
+1. asks the backend whether it can do this, and stops with its reason if not;
 2. writes the operators for that kernel, order and source order;
 3. compiles them together with the driver, for this machine;
 4. keeps the library in the user's cache directory, under a name that depends on all of the above;
 5. loads it, and calls it with your NumPy arrays.
 
 So nothing is interpreted while solving. On a GPU the operators are Vulkan compute shaders, printed from the same expressions.
+
+With `far_kernel`, P2P uses one kernel and all the other stages another: see
+[a simpler kernel far away](guides/kernels.md#a-simpler-kernel-far-away).
 
 Periodic copies are added outside the driver, in `fmmgen/periodic.py`, so they work with every backend.
 
@@ -78,6 +81,7 @@ Periodic copies are added outside the driver, in `fmmgen/periodic.py`, so they w
 | `fmmgen/backend.py` | the backends, and `generate`, which writes the code of one to files |
 | `fmmgen/runtime.py` | `FMM` and `Tree`: compiling and running |
 | `fmmgen/printers.py` | SymPy expressions to C, C++, Fortran and shaders |
+| `fmmgen/accuracy.py` | errors against direct sums, and `compare` |
 | `fmmgen/periodic.py` | periodic copies |
 | `examples/` | the drivers in C++, and the free one in Fortran as well |
 | `tests/` | each method against direct sums, and the languages against each other |

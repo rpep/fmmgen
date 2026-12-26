@@ -1,6 +1,6 @@
 # Spherical harmonics
 
-*`backend="spherical"`. The kernel 1/r, on the CPU. `fmmgen.FMM` takes charges, and `fmmgen.generate` dipoles as well.*
+*`backend="spherical"`. The kernel 1/r, on the CPU. For charges and dipoles; with `dim=2`, charges only.*
 
 ## The idea
 

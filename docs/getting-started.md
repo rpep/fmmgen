@@ -44,10 +44,14 @@ phi, field = tree(2 * q)
 `method="direct"` adds up every pair, which is exact up to rounding, but slow for many particles:
 
 ```python
-_, field = tree(q)
-_, exact = tree(q, method="direct")
-error = np.linalg.norm(field - exact, axis=1) / np.linalg.norm(exact, axis=1)
-print(error.mean(), error.max())
+phi, field = tree(q, method="direct")
+```
+
+`errors` compares with it at 1000 of the points, picked at random:
+
+```python
+errors = tree.errors(q)["field"]
+print(errors.mean, errors.max)
 ```
 
 The largest error is often far above the mean. It is at a particle where the field nearly cancels, so that a small
@@ -58,6 +62,8 @@ To make the errors smaller, raise `order`, or lower the opening angle, `theta`, 
 ```python
 phi, field = fmm.build(x, theta=0.3)(q)
 ```
+
+[Accuracy and speed](guides/accuracy.md) says which of the two to change, and how to compare settings.
 
 ## Other sources and kernels
 
@@ -82,7 +88,9 @@ phi, field = fmmgen.FMM(order=6, kernel=yukawa(2.0))(x, q)      # exp(-2 r) / r
 ## Where next
 
 - [Choosing a backend](guides/backends.md): other methods, which can be several times faster.
+- [Accuracy and speed](guides/accuracy.md): what decides them, and how to measure them.
 - [Running on a GPU](guides/gpu.md)
 - [Other points and periodic systems](guides/periodic.md)
-- [Kernels](guides/kernels.md): those that are built in, and writing your own.
+- [Kernels](guides/kernels.md): those that are built in, a simpler one far away, and writing your own.
+- [Options](options.md): all of them.
 - [Generating code](guides/generating-code.md): using the operators from C, C++ or Fortran.

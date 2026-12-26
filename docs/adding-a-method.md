@@ -1,51 +1,67 @@
 # Adding a method
 
 A new way to describe a cell is a new *backend*: a class that says which problems it can solve, how long its expansions are,
-and writes the code of its operators.
+and writes the code of its operators. Once it is registered, `fmmgen.FMM` runs it like the built-in ones, with the same tree,
+other points, periodic copies, direct sums and [error tools](guides/accuracy.md).
 
-:::{note}
-A backend that you register works with `fmmgen.generate` and `fmmgen.recommend`. `fmmgen.FMM` so far runs only the four that
-come with fmmgen. To run one of your own, call its operators from the C++ driver in `examples`, or from your own tree code.
-:::
+## A complete one
 
-## The class
+This keeps nothing but the total charge of a cell. It is `tests/test_own_backend.py`, so it is run with every change to
+fmmgen. The class:
 
-This one keeps nothing but the total charge of a cell, and only writes S2M:
+```{literalinclude} ../tests/test_own_backend.py
+:language: python
+:start-at: class TotalCharge
+:end-before: "@pytest.fixture"
+```
+
+and the code that it writes, a header and a source file:
+
+```{literalinclude} ../tests/test_own_backend.py
+:language: python
+:start-at: HEADER =
+:end-before: class TotalCharge
+```
+
+To run it, and to see how it compares:
 
 ```python
-import fmmgen
-from fmmgen.backend import Layout, Manifest
-
-
-class TotalCharge(fmmgen.Backend):
-    name = "total-charge"
-
-    def supports(self, problem):
-        if problem.source_order:
-            return False, "charges only"
-        return True, ""
-
-    def layout(self, problem, p, variant="full"):
-        return Layout(multipole=1, local=4, source=1, output=4)
-
-    def generate(self, problem, order, name, orders=None, language="c", **options):
-        orders = orders or [order]
-        with open(f"{name}.h", "w") as f:
-            for p in orders:
-                f.write(f"static inline void S2M_{p}(double x, double y, double z, double *S, double *M) "
-                        "{ M[0] += S[0]; }\n")
-        return Manifest(self.name, problem.kernel.name, language, orders, problem.source_order, 1, ["operator"],
-                        [f"{name}.h"], [f"S2M_{p}" for p in orders],
-                        {p: self.layout(problem, p).__dict__ for p in orders})
-
-
 fmmgen.register_backend(TotalCharge())
-fmmgen.generate(fmmgen.kernel.yukawa(1.0), 2, "total", backend="total-charge")
+phi, field = fmmgen.FMM(order=2, backend="total-charge")(x, q)
+
+print(fmmgen.compare(x, q, order=2, theta=[0.5, 0.3], backend=["total-charge", "cartesian"]))
 ```
 
 - `supports` says whether it can solve a problem and, if not, why. The reason is what the user sees.
 - `layout` gives the length of each array at an order, so that a driver never has to assume anything about them.
 - `generate` writes the files, and returns a manifest that lists them. The languages it cannot write should be an error.
+
+`fmmgen.FMM` compiles the C++ of a registered backend each time, as it cannot tell whether your class has changed.
+
+## Which driver
+
+| `driver` | Which cells interact | What you write |
+|---|---|---|
+| `"free"`, the default | any two far enough apart, by the opening angle | the functions `S2M`, `M2M`, `M2L`, `L2L`, `L2P`, `M2P` and `P2P_batch`, for one pair of cells |
+| `"grid"` | cells of the same size at a few fixed offsets | a solver, in C++ files that `sources` lists, with the functions of `fmmgen/cpp/kifmm_capi.cpp` |
+
+[Trees and traversal](methods/trees.md) describes both. The grid is for methods that prepare something for each offset or each
+level, such as matrices or Fourier transforms.
+
+## What else a class can set
+
+| | Default | |
+|---|---|---|
+| `driver` | `"free"` | as above |
+| `sources`, `gpu_sources` | none | C++ files of a `"grid"` solver, and more of them for the GPU |
+| `compile_flags()` | none | flags for the C++ compiler; raise `RuntimeError` if something it needs is missing |
+| `outputs(potential, field)` | the same | what the code computes when these are wanted, if it needs one for the other |
+| `leaf_size(order, target)` | 64 | most particles in a leaf, or 0 if the solver decides |
+| `compressed(problem)` | `False` | whether there are operators with shorter expansions, `S2Mc`, `M2Mc` and so on, that `FMM` should use |
+| `loops` | `False` | whether the code is loops, which gain from more compiler optimisation |
+| `cost(problem, order)` | unknown | an estimate, for `fmmgen.recommend` |
+| `supports_near_kernel` | `False` | whether `generate` takes `near_kernel=`, another kernel for its direct sums. This is what `far_kernel` needs. A `"grid"` solver then also has the function `fmmgen_shortest_far` |
+| `supports_prefix` | `False` | whether `generate` takes `prefix=` for the names of its functions, to be mixed with other backends in one program |
 
 ## What to start from
 
@@ -64,6 +80,6 @@ The signs, scales and order of the terms in the Cartesian expansions are at the 
   with every order, at about the rate that the method promises. An error that stops shrinking is usually a wrong
   coefficient in one term.
 - **Then M2M and L2L,** by moving an expansion to another centre and evaluating it at the same point.
-- **Then whole solves** of uniform and clustered particles, against direct sums. Look at the largest error as well as the
+- **Then whole solves** of uniform and clustered particles, with `errors` or `fmmgen.compare`. Look at `max` as well as the
   mean.
 - **The field on its own.** It should equal minus the gradient of the potential, by finite differences.

@@ -10,7 +10,7 @@ It is three things:
 - **A code generator.** It derives the operators of an FMM symbolically, to the order you ask for, and writes them in
   C, C++, Fortran 90 or as GPU shaders, to use in a program of your own.
 - **A place to try methods.** Four kinds of FMM solve the same problem through the same interface, with direct sums to check
-  them against.
+  them against, and [one of your own](adding-a-method.md) can join them.
 
 ```python
 import numpy as np
@@ -22,7 +22,7 @@ q = np.random.uniform(-1, 1, 100_000)
 phi, field = fmmgen.FMM(order=6)(x, q)
 ```
 
-Start with [getting started](getting-started.md), [how it works](how-it-works.md) for a map of the project,
+Start with [getting started](getting-started.md), [options](options.md) for everything that can be set, [how it works](how-it-works.md) for a map of the project,
 or [methods](methods/index.md) for the maths of each and the papers it comes from.
 
 ```{toctree}
@@ -36,6 +36,7 @@ getting-started
 :hidden:
 
 guides/backends
+guides/accuracy
 guides/periodic
 guides/gpu
 guides/kernels
@@ -69,6 +70,7 @@ design/backends-and-passes
 :caption: Reference
 :hidden:
 
+options
 reference
 references
 ```

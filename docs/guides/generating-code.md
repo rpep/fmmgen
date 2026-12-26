@@ -22,7 +22,9 @@ fmmgen.generate_code(order=10, module_name="operators", source_order=0,
                      potential=True, field=False, cython=True)
 ```
 
-## Every option, and calling the operators from Python
+## Settings, and calling the operators from Python
+
+The most used ones. [Options](../options.md#generating-code) has them all.
 
 ```python
 import fmmgen
@@ -173,8 +175,7 @@ high optimisation levels.
 ## Backends and the manifest
 
 `fmmgen.generate(kernel, order, name, backend="cartesian", language="c")` is the front door for
-any kernel, scalar or tensor-valued. A *backend* decides how the kernel becomes operators; the
-Cartesian Taylor backend is the one that ships. `generate` writes `<name>.json` next to the
+any kernel, scalar or tensor-valued. A *backend* decides how the kernel becomes operators. `generate` writes `<name>.json` next to the
 sources, a manifest listing the files, the functions, the array sizes per order, the channels and
 the dependencies, so a driver can check what was generated:
 
@@ -198,6 +199,16 @@ for, and listed with their layouts under `variants` in the manifest:
   (n_z <= source order for the multipole array, n_z <= 1 for the local array, or 0 without the field). It is
   also an option of `generate_code` and `generate_kernel_code`, and so of vector and separable kernels.
 - `compress=True` (the Laplace kernel only): trace-free operators `S2Mc_p`, ... with (p+1)^2 coefficients.
+
+With `far_kernel`, the direct sums, `P2P` and `P2P_batch`, use `kernel` and everything else uses `far_kernel`:
+
+```python
+from fmmgen.kernel import power_law, softened_power
+
+fmmgen.generate(softened_power(0.01), 8, "gravity", far_kernel=power_law(1), language="fortran")
+```
+
+[Kernels](kernels.md#a-simpler-kernel-far-away) says when that is a good idea.
 
 ### CPU and GPU from one call
 
