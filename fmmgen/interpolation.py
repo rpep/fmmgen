@@ -322,7 +322,7 @@ void main() {
     sum += vec4(pz[z].x * plane, pz[z].y * plane.x);
   }
   sum.yzw *= -leaf.inverse;
-  results[t] += sum;
+  results[t] += wanted(sum);
 }
 """
 

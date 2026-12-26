@@ -301,7 +301,8 @@ class KernelIndependentBackend(Backend):
         if problem.nchannels != 1:
             return False, "one channel only"
         if not (problem.potential and problem.field):
-            return False, "always computes the potential and the field"
+            return False, ("generates both the potential and the field: leave one out when compiling, "
+                           "with -DFMMGEN_POTENTIAL=0 or -DFMMGEN_FIELD=0, and -DWANT_... for the shaders")
         try:
             helmholtz_constant(problem.kernel)
         except ValueError as e:
@@ -360,7 +361,8 @@ class InterpolationBackend(Backend):
         if problem.nchannels != 1:
             return False, "one channel only"
         if not (problem.potential and problem.field):
-            return False, "always computes the potential and the field"
+            return False, ("generates both the potential and the field: leave one out when compiling, "
+                           "with -DFMMGEN_POTENTIAL=0 or -DFMMGEN_FIELD=0, and -DWANT_... for the shaders")
         return True, ""
 
     def layout(self, problem, p, variant="full"):

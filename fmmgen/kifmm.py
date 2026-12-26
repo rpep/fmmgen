@@ -375,6 +375,16 @@ vec2 complexMul(vec2 a, vec2 b) {
 #define ZERO 0.0
 #endif
 
+// What to compute, a choice made by whoever compiles this. The compiler drops what leads to the zeros.
+#ifndef WANT_POTENTIAL
+#define WANT_POTENTIAL 1
+#endif
+#ifndef WANT_FIELD
+#define WANT_FIELD 1
+#endif
+vec4 wanted(vec4 v) { return vec4(WANT_POTENTIAL != 0 ? v.x : 0.0, WANT_FIELD != 0 ? v.yzw : vec3(0.0)); }
+mat2x4 wanted(mat2x4 v) { return mat2x4(wanted(v[0]), wanted(v[1])); }
+
 """
 
 _KERNEL = """\
@@ -547,7 +557,7 @@ void main() {
     }
     sum += part;
   }
-  results[t] += sum;
+  results[t] += wanted(sum);
 }
 """
 
@@ -613,7 +623,7 @@ void main() {
       sum += field(local - scale * surface[k].xyz, density[base + k]);
     }
   }
-  results[t] += sum;
+  results[t] += wanted(sum);
 }
 """
 

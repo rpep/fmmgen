@@ -242,10 +242,10 @@ def test_coincident_and_few_particles(solver):
 def test_options_of_fmm(solver):
     x, q = points("cube", 500), charges("laplace", 500)
     fmm = solver("laplace")
-    only = solver("laplace", field=False)(x, q)
-    assert np.array_equal(only, fmm(x, q)[0])
-    only = solver("laplace", potential=False)(x, q)
-    assert np.array_equal(only, fmm(x, q)[1])
+    rounding = 1e-13 if fmm.target == "cpu" else 1e-5   # other code, which rounds differently
+    for k, options in enumerate((dict(field=False), dict(potential=False))):
+        only = solver("laplace", **options)(x, q)
+        np.testing.assert_allclose(only, fmm(x, q)[k], rtol=0, atol=rounding * np.abs(only).max())
     with pytest.raises(ValueError, match="opening angle"):
         fmm.build(x, theta=0.5)
     with pytest.raises(ValueError, match="Barnes-Hut"):

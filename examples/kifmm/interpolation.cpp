@@ -35,7 +35,8 @@ struct Bodies {
       const double dx = px - x[j], dy = py - y[j], dz = pz - z[j];
       fmmgen_interpolation_sources(dx, dy, dz, S, f);
       const bool acts = !SKIP || dx != 0.0 || dy != 0.0 || dz != 0.0;
-      a += acts ? f[0] : 0.0; b += acts ? f[1] : 0.0; c += acts ? f[2] : 0.0; d += acts ? f[3] : 0.0;
+      if (WANT_POTENTIAL) a += acts ? f[0] : 0.0;
+      if (WANT_FIELD) b += acts ? f[1] : 0.0, c += acts ? f[2] : 0.0, d += acts ? f[3] : 0.0;
     }
     sum[0] += a; sum[1] += b; sum[2] += c; sum[3] += d;
   }
@@ -222,13 +223,14 @@ struct InterpolationFMM::Impl {
           const double *line = L + (z * p + y) * p;
           double a = 0.0, b = 0.0;
           #pragma omp simd reduction(+:a, b)
-          for (size_t i = 0; i < p; i++) { a += lx[i] * line[i]; b += lx[p + i] * line[i]; }
-          value += ly[y] * a; dx += ly[y] * b; dy += ly[p + y] * a;
+          for (size_t i = 0; i < p; i++) { a += lx[i] * line[i]; if (WANT_FIELD) b += lx[p + i] * line[i]; }
+          value += ly[y] * a;
+          if (WANT_FIELD) dx += ly[y] * b, dy += ly[p + y] * a;
         }
         sum[0] += lz[z] * value; sum[1] += lz[z] * dx; sum[2] += lz[z] * dy; sum[3] += lz[p + z] * value;
       }
-      out[0] += sum[0];
-      for (int d = 1; d < 4; d++) out[d] -= inverse * sum[d];
+      if (WANT_POTENTIAL) out[0] += sum[0];
+      for (int d = 1; WANT_FIELD && d < 4; d++) out[d] -= inverse * sum[d];
     }
   }
 
@@ -253,7 +255,8 @@ struct InterpolationFMM::Impl {
       for (size_t i = 0; i < p; i++) {
         double f[4];
         fmmgen_interpolation_charge(x - h * nodes.node[i], dy, dz, &M[k * p + i], f);
-        a += f[0]; b += f[1]; c += f[2]; d += f[3];
+        if (WANT_POTENTIAL) a += f[0];
+        if (WANT_FIELD) b += f[1], c += f[2], d += f[3];
       }
     }
     out[0] += a; out[1] += b; out[2] += c; out[3] += d;

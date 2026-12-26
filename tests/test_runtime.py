@@ -115,6 +115,27 @@ def test_accurate_backends_with_their_own_tree(backend):
     assert errors[False, "own"] > 5 * errors[True, "own"]
 
 
+@pytest.mark.parametrize("target", ["cpu", "vulkan"])
+@pytest.mark.parametrize("backend", ["cartesian", "spherical", "kernel-independent", "interpolation"])
+def test_potential_or_field_alone(backend, target):
+    if backend == "spherical" and target == "vulkan":
+        pytest.skip("spherical runs on the CPU only")
+    status = fmmgen.available_targets()[target]
+    if not status:
+        pytest.skip(status.detail)
+    x, q, others = points(), sources(), points(n=200) + 0.01
+    options = dict(order=4, backend=backend, target=target)
+    alone = [fmmgen.FMM(field=False, **options), fmmgen.FMM(potential=False, **options)]
+    both = fmmgen.FMM(**options)
+    for targets in (None, others):
+        for method in ("fmm", "direct"):
+            expected = both.build(x, targets=targets, ncrit=128)(q, method=method)
+            for fmm, want in zip(alone, expected):
+                got = fmm.build(x, targets=targets, ncrit=128)(q, method=method)
+                assert got.shape == want.shape
+                assert error(got, want) < (1e-12 if target == "cpu" else 1e-5)
+
+
 def test_bad_input_is_rejected():
     fmm = fmmgen.FMM(order=4)
     for bad in (points(2), np.full((3, 3), np.nan), np.empty((0, 3)), np.zeros((100, 3))):

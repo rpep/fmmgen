@@ -82,6 +82,8 @@ phi, field = fmm(x, q)        # potential, and field = -grad(potential)
 tree = fmm.build(x)           # for many sources at fixed positions
 phi, field = tree(q)
 exact, _ = tree(q, method="direct")
+
+phi = fmmgen.FMM(order=6, field=False)(x, q)   # only one of the two, which is faster
 ```
 
 `fmmgen.available_targets()` says what this machine can run, and what is missing if it cannot:

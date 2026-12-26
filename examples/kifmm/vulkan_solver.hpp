@@ -237,8 +237,8 @@ protected:
       leaf: see cost(). */
   void begin(const double *x, size_t n, size_t ncrit, const double *y, size_t m, uint32_t order, uint32_t points,
              double leaf) {
-    // Rounded positions cost large leaves more accuracy than they gain by summing more directly.
-    const size_t most = accurate ? 1024 : 512;
+    // Rounded positions cost the field in large leaves more accuracy than it gains by summing more directly.
+    const size_t most = accurate || !WANT_FIELD ? 1024 : 512;
     if (ncrit) {
       tree = build_octree(x, n, ncrit, y, m);
       lists = build_lists(tree, points);
