@@ -536,6 +536,32 @@ functions prefixed `<backend>_`, so everything links into one program. Backends 
 checks it against direct summation, and `docs/design/backends-and-passes.md` is the draft design for
 tree-level passes and FFT-based backends.
 
+#### Adding a method
+
+To try another way of representing a cell, subclass `fmmgen.Backend`:
+
+```python
+class MyMethod(fmmgen.Backend):
+    name = "mine"
+
+    def supports(self, problem, order=None, target=None):   # optional: (True, "") or (False, why not)
+        return target != "vulkan", "no shaders"
+
+    def layout(self, problem, p, variant="full"):           # how many numbers a cell keeps
+        return Layout(multipole=1, local=4, source=1, output=4)
+
+    def generate(self, problem, order, name, **options):    # writes name.h and name.cpp, returns a Manifest
+        ...
+
+fmmgen.register_backend(MyMethod())
+phi, field = fmmgen.FMM(order=4, backend="mine")(x, q)
+```
+
+The generated code has to define `S2M`, `M2M`, `M2L`, `L2L`, `L2P`, `M2P` and `P2P_batch`. The tree, the choice of which
+cells interact, direct sums and periodic copies are the same as for the Cartesian and spherical backends. Methods that need
+cells on a regular grid set `driver = "grid"` and bring their own solver, as the other two do. `tests/test_own_backend.py`
+has a complete method in about 80 lines: a cell is its total charge. `fmmgen.Backend` lists what else can be set.
+
 ### Per-particle parameters and mixing rules
 
 Per-particle parameters with a separable mixing rule (Lennard-Jones with geometric or
