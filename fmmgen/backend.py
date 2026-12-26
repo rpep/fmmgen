@@ -282,8 +282,9 @@ class KernelIndependentBackend(Backend):
     """The kernel-independent FMM (see `fmmgen.kifmm`), with FFT-based M2L.
 
     For the fundamental solution of laplacian(G) + c G = 0: Laplace, Yukawa and Helmholtz, whose kernel
-    exp(i k r) / r is complex and takes complex charges. The order is the number of points along the edge of
-    a cell's surface, so it is not comparable with the order of the other backends: 6 gives about 1e-6.
+    exp(i k r) / r is complex and takes complex sources. Sources are charges, dipoles or higher multipoles.
+    The order is the number of points along the edge of a cell's surface, so it is not comparable with the
+    order of the other backends: 6 gives about 1e-6.
     Targets: "cpu" (the default), in double precision, and "vulkan", in single precision.
 
     It has no operators to call one at a time. examples/kifmm/ has its drivers, which
@@ -297,10 +298,11 @@ class KernelIndependentBackend(Backend):
     def supports(self, problem):
         from .kifmm import helmholtz_constant
 
-        if problem.source_order != 0 or problem.nchannels != 1:
-            return False, "charges only (source_order 0, one channel)"
+        if problem.nchannels != 1:
+            return False, "one channel only"
         if not (problem.potential and problem.field):
-            return False, "always computes the potential and the field"
+            return False, ("generates both the potential and the field: leave one out when compiling, "
+                           "with -DFMMGEN_POTENTIAL=0 or -DFMMGEN_FIELD=0, and -DWANT_... for the shaders")
         try:
             helmholtz_constant(problem.kernel)
         except ValueError as e:
@@ -308,12 +310,14 @@ class KernelIndependentBackend(Backend):
         return True, ""
 
     def layout(self, problem, p, variant="full"):
+        from .kernel import shell_indices
         from .kifmm import surface_points
 
         if variant != "full":
             raise ValueError(f"the kernel-independent backend has no {variant!r} variant")
         parts = 2 if problem.kernel.expr.has(sp.I) else 1
-        return Layout(surface_points(p) * parts, surface_points(p) * parts, parts, 4 * parts)
+        source = len(shell_indices(3, problem.source_order)) * parts
+        return Layout(surface_points(p) * parts, surface_points(p) * parts, source, 4 * parts)
 
     def generate(self, problem, order, name, orders=None, language="c++", prefix="", src_dir=None, include_dir=None,
                  targets=("cpu",), compress=False, planar=False, **options):
@@ -330,9 +334,10 @@ class KernelIndependentBackend(Backend):
         if not targets or set(targets) - {"cpu", "vulkan"}:
             raise ValueError("targets must be 'cpu', 'vulkan' or both")
         orders = sorted(orders) if orders is not None else [order]
-        files = write_kifmm(problem.kernel, name, orders, src_dir or include_dir or ".", targets)
-        return Manifest(self.name, problem.kernel.name, language, orders, 0, 1, list(self.tiers), files, [],
-                        {p: self.layout(problem, p).__dict__ for p in orders},
+        files = write_kifmm(problem.kernel, name, orders, src_dir or include_dir or ".", targets,
+                            problem.source_order)
+        return Manifest(self.name, problem.kernel.name, language, orders, problem.source_order, 1, list(self.tiers),
+                        files, [], {p: self.layout(problem, p).__dict__ for p in orders},
                         [*self.dependencies, *(["vulkan"] if "vulkan" in targets else [])],
                         options={"targets": targets})
 
@@ -342,9 +347,9 @@ class InterpolationBackend(Backend):
 
     For any real three-dimensional kernel that is smooth away from r = 0, with charges or higher multipoles as
     sources. The order is the number of grid points along the edge of a cell, so it is not comparable with
-    that of the other backends. CPU only, in double precision.
+    that of the other backends. `targets` has "vulkan" for compute shaders for the GPU, up to order 8.
 
-    It has no operators to call one at a time. examples/kifmm/interpolation.cpp is its driver.
+    It has no operators to call one at a time. examples/kifmm holds the drivers.
     """
 
     name = "interpolation"
@@ -356,7 +361,8 @@ class InterpolationBackend(Backend):
         if problem.nchannels != 1:
             return False, "one channel only"
         if not (problem.potential and problem.field):
-            return False, "always computes the potential and the field"
+            return False, ("generates both the potential and the field: leave one out when compiling, "
+                           "with -DFMMGEN_POTENTIAL=0 or -DFMMGEN_FIELD=0, and -DWANT_... for the shaders")
         return True, ""
 
     def layout(self, problem, p, variant="full"):
@@ -377,13 +383,16 @@ class InterpolationBackend(Backend):
             raise ValueError("the interpolation backend has no compressed or planar variants")
         if prefix or language not in ("c", "c++"):
             raise NotImplementedError("the interpolation backend has no prefixes, and no Fortran output")
-        if targets not in ("cpu", ["cpu"], ("cpu",)):
-            raise ValueError("the interpolation backend runs on the CPU only")
+        targets = [targets] if isinstance(targets, str) else list(targets)
+        if not targets or set(targets) - {"cpu", "vulkan"}:
+            raise ValueError("the interpolation backend runs on 'cpu' and 'vulkan'")
         orders = sorted(orders) if orders is not None else [order]
-        files = write_interpolation(problem.kernel, name, orders, problem.source_order, src_dir or include_dir or ".")
+        files = write_interpolation(problem.kernel, name, orders, problem.source_order, src_dir or include_dir or ".",
+                                    targets)
         return Manifest(self.name, problem.kernel.name, language, orders, problem.source_order, 1, list(self.tiers),
-                        files, [], {p: self.layout(problem, p).__dict__ for p in orders}, list(self.dependencies),
-                        options={"targets": ["cpu"]})
+                        files, [], {p: self.layout(problem, p).__dict__ for p in orders},
+                        [*self.dependencies, *(["vulkan"] if "vulkan" in targets else [])],
+                        options={"targets": targets})
 
 
 _REGISTRY = {}

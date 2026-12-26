@@ -8,6 +8,9 @@
     tree = fmm.build(positions)                  # or build the tree once ...
     phi, field = tree(charges)                   # ... and solve many times
 
+    fmm.build(positions, targets=points)         # evaluate elsewhere than at the particles
+    fmm.build(positions, period=(1.0, 1.0))      # repeat the particles forever along x and y
+
     fmmgen.available_targets()                   # what this machine can run
 
 The operators and the C++ tree code of examples/ are compiled with the C++
@@ -34,6 +37,8 @@ from pathlib import Path
 import numpy as np
 import sympy as sp
 
+from .periodic import Lattice, check_lattice
+
 __all__ = ["FMM", "Tree", "Target", "available_targets", "cache_directory"]
 
 _PACKAGE = Path(__file__).resolve().parent
@@ -42,8 +47,10 @@ _HEADERS = ("tree.hpp", "calculate.hpp", "utils.hpp", "variant.hpp")
 _VULKAN = ("vulkan/vulkan_fmm.cpp", "vulkan/vulkan_fmm.hpp", "vulkan/vulkan_context.hpp")
 _KIFMM = ("kifmm/kifmm.cpp", "kifmm/kifmm_tree.cpp", "kifmm/kifmm_operators.cpp")
 _KIFMM_HEADERS = ("kifmm/kifmm.hpp", "kifmm/kifmm_tree.hpp", "kifmm/kifmm_operators.hpp", "kifmm/vulkan_kifmm.hpp",
-                  "kifmm/fft_factors.hpp", "kifmm/fft_m2l.hpp", "kifmm/interpolation.hpp")
+                  "kifmm/fft_factors.hpp", "kifmm/fft_m2l.hpp", "kifmm/interpolation.hpp",
+                  "kifmm/vulkan_solver.hpp", "kifmm/vulkan_interpolation.hpp")
 _KIFMM_VULKAN = "kifmm/vulkan_kifmm.cpp"
+_INTERPOLATION_VULKAN = "kifmm/vulkan_interpolation.cpp"
 _INTERPOLATION = ("kifmm/interpolation.cpp", "kifmm/kifmm_tree.cpp")
 # Let the compiler vectorise loops over particles; unlike -ffast-math these change no results.
 _VECTOR = ("-O3", "-fopenmp-simd", "-fno-math-errno", "-fno-trapping-math")
@@ -244,7 +251,8 @@ def _cache_key(kernel, options, cc, extra):
     for f in sorted(_PACKAGE.glob("*.py")):
         h.update(f.read_bytes())
     for name in dict.fromkeys((*_SOURCES, *_HEADERS, *_VULKAN, *_KIFMM, *_KIFMM_HEADERS, _KIFMM_VULKAN,
-                               *_INTERPOLATION, "capi.cpp", "kifmm_capi.cpp", "guarded.hpp", "serial/omp.h")):
+                               *_INTERPOLATION, _INTERPOLATION_VULKAN, "capi.cpp", "kifmm_capi.cpp", "guarded.hpp",
+                               "lattice.hpp", "serial/omp.h")):
         h.update(_cpp(name).read_bytes())
     described = None
     if kernel is not None:
@@ -266,9 +274,10 @@ def _compile(d, kernel, options, cc, vulkan):
     own_tree = kifmm or options["backend"] == "interpolation"
     kw = dict(compress=options["compress"]) if options["compress"] else {}
     if vulkan:
-        kw["targets"] = ("vulkan",) if kifmm else ("cpu", "vulkan")
+        kw["targets"] = ("vulkan",) if own_tree else ("cpu", "vulkan")
     if not own_tree:
-        kw.update(potential=options["potential"], field=options["field"])
+        # The spherical operators compute the potential on the way to the field.
+        kw.update(potential=options["potential"] or options["backend"] == "spherical", field=options["field"])
     with open(os.devnull, "w") as quiet, redirect_stdout(quiet):
         generate(kernel, options["order"], "operators", backend=options["backend"], orders=[options["order"]],
                  language="c++", source_order=options["source_order"], planar=options["dim"] == 2, src_dir=str(d),
@@ -286,8 +295,11 @@ def _compile(d, kernel, options, cc, vulkan):
         flags += _find_eigen()
     elif own_tree:
         flags.append("-DFMMGEN_INTERPOLATION")
+    wanted = [(name.upper(), int(options[name])) for name in ("potential", "field")]
+    if own_tree:
+        flags += [f"-DFMMGEN_{name}={value}" for name, value in wanted]
     if vulkan:
-        sources.append(_cpp(_KIFMM_VULKAN if kifmm else "vulkan/vulkan_fmm.cpp"))
+        sources.append(_cpp(_KIFMM_VULKAN if kifmm else _INTERPOLATION_VULKAN if own_tree else "vulkan/vulkan_fmm.cpp"))
 
     def run(command):
         r = subprocess.run([str(c) for c in command], cwd=d, capture_output=True, text=True)
@@ -297,7 +309,9 @@ def _compile(d, kernel, options, cc, vulkan):
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
         if vulkan:
             glslc = os.environ.get("GLSLC", "glslc")
-            list(pool.map(lambda f: run([glslc, "-O", "-mfmt=c", f, "-o", f"{f}.inc"]), sorted(d.glob("*.comp"))))
+            defines = [f"-DWANT_{name}={value}" for name, value in wanted]
+            list(pool.map(lambda f: run([glslc, "-O", "-mfmt=c", *defines, f, "-o", f"{f}.inc"]),
+                          sorted(d.glob("*.comp"))))
         jobs = [(_VECTOR if own_tree else ("-O3",), s, d / f"{s.stem}.o") for s in sources]
         if not own_tree:
             # As in examples/Makefile: long straight-line code gains nothing from -O3, but the spherical
@@ -316,8 +330,12 @@ class _Library:
         error = [ctypes.c_char_p, ctypes.c_size_t]
         self.lib.fmmgen_create.argtypes = [
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, array, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
-            ctypes.c_double, ctypes.c_int, ctypes.c_int, *error]
+            ctypes.c_double, ctypes.c_int, ctypes.c_int, array, ctypes.c_size_t, *error]
         self.lib.fmmgen_solve.argtypes = [ctypes.c_void_p, array, array, ctypes.c_int, *error]
+        size, powers = ctypes.c_size_t, np.ctypeslib.ndpointer(np.int32, flags="C_CONTIGUOUS")
+        self.lib.fmmgen_gather.argtypes = [size, *[array] * 5, size, array, size, powers, size, array]
+        self.lib.fmmgen_spread.argtypes = [size, *[array] * 5, size, array, size, size, array]
+        self.lib.fmmgen_gather.restype = self.lib.fmmgen_spread.restype = None
         self.lib.fmmgen_destroy.argtypes = [ctypes.c_void_p]
         self.lib.fmmgen_destroy.restype = None
 
@@ -366,18 +384,20 @@ class FMM:
     kernel: a scalar, three-dimensional `fmmgen.Kernel`. Default: Laplace, 1/r.
     order: expansion order. Higher is more accurate and slower.
     source_order: 0 for charges, 1 for dipoles, 2 for quadrupoles, ...
-    potential, field: what to compute; the field is minus the gradient of the potential.
+    potential, field: what to compute; the field is minus the gradient of the potential. Leaving one out saves time,
+        most of all the field.
     dim: 3, or 2 for points in the plane z = 0 (the kernel, and dipole moments, stay three-dimensional).
     target: "cpu", or "vulkan" to run the expensive stages on a GPU in single precision.
-    accurate: with target="vulkan", reduce the single precision error, at some cost in speed.
+    accurate: with target="vulkan", reduce the single precision error, at some cost in speed. It matters most for the
+        field of particles that are much closer to each other than a leaf is wide, as on a surface.
     backend: how a cell is represented.
         "cartesian": Taylor expansions, for any kernel and source order.
         "spherical": spherical harmonics, for Laplace with charges on the CPU. Better at high accuracy.
         "kernel-independent": densities on a surface, for Laplace, `fmmgen.kernel.yukawa` and
-        `fmmgen.kernel.helmholtz` with charges. Its order means something else: it runs from 2 to 16, or to 10 with
-        target="vulkan", and 6 gives about 1e-6. With `helmholtz`, which is complex, so are the results.
-        "interpolation": values on a grid, for any real kernel and source order on the CPU. Its order, from 2 to 12,
-        is the number of grid points along an edge: 8 gives about 1e-6 and 12 about 1e-8.
+        `fmmgen.kernel.helmholtz`, with any source order. Its order means something else: it runs from 2 to 16,
+        or to 10 with target="vulkan", and 6 gives about 1e-6. With `helmholtz`, which is complex, so are the results.
+        "interpolation": values on a grid, for any real kernel and source order. Its order, from 2 to 12, or to 8 with
+        target="vulkan", is the number of grid points along an edge: 8 gives about 1e-6 and 12 about 1e-8.
 
     The first use of a combination generates and compiles the operators, which takes from seconds to
     minutes, growing quickly with the order; after that they are loaded from `cache_directory()`.
@@ -405,12 +425,8 @@ class FMM:
         if kernel is not None and _is_laplace(kernel):
             kernel = None
         kifmm = backend == "kernel-independent"
-        if kifmm:
-            if source_order or dim != 3 or accurate:
-                raise ValueError("backend='kernel-independent' needs source_order=0 and dim=3, and has no accurate "
-                                 "option")
-        if backend == "interpolation" and (dim != 3 or target != "cpu"):
-            raise ValueError("backend='interpolation' needs dim=3 and target='cpu'")
+        if backend in _OWN_TREE and dim != 3:
+            raise ValueError(f"backend='{backend}' needs dim=3")
         if backend == "spherical" and (kernel is not None or source_order or target != "cpu"):
             raise ValueError("backend='spherical' needs the Laplace kernel, source_order=0 and target='cpu'")
         if target == "vulkan":
@@ -427,8 +443,8 @@ class FMM:
         self.backend, self._complex = backend, kernel is not None and kernel.expr.has(sp.I)
         options = dict(order=order, source_order=source_order, potential=potential, field=field, dim=dim,
                        compress=self._compress, backend=backend)
-        if backend != "cartesian":   # the others always compute both, and `Tree` picks
-            options.update(potential=True, field=True)
+        if backend == "spherical" and field:   # the same operators either way: `Tree` picks
+            options["potential"] = True
         self._library = _library(kernel, options, target == "vulkan")
 
     @property
@@ -436,25 +452,38 @@ class FMM:
         """Numbers per source: 1 for charges, 3 for dipoles, 6 for quadrupoles, ..."""
         return (self.source_order + 1) * (self.source_order + 2) // 2
 
-    def build(self, positions, *, theta=None, ncrit=None):
+    def build(self, positions, *, targets=None, period=None, copies=None, theta=None, ncrit=None):
         """Build a tree over `positions`, (n, dim), to solve for many sets of sources.
+
+        targets: (m, dim), points at which to evaluate instead of at the positions. A source exactly at one
+        does not act on it.
+        period: repeat the sources at these distances along x, y and z, with None for axes without copies:
+        (1.0, 1.0) is a film, (None, None, 1.0) a wire. Results are for the original, or the targets.
+        copies: how many there are along each axis, odd as the original is in the middle; by default infinitely
+        many. That needs a kernel with a definite sum, which 1/r has in one or two dimensions but not in three,
+        where it depends on the shape of the whole. If the sum of the kernel itself diverges, as it does for
+        charges with 1/r, potentials are relative to a constant, which is 0 if the charges add up to 0.
 
         theta: opening angle, 0.4 by default; smaller is more accurate and slower. The kernel-independent
         and interpolation backends have none. ncrit: most particles in a leaf, by default 64. Those backends
-        use 256, or 128 on the CPU up to order 8.
+        use 128 or 256 on the CPU, depending on the order, and on the GPU whatever should be fastest for these
+        positions.
         """
         if self.backend in _OWN_TREE and theta is not None:
             raise ValueError(f"the {self.backend} backend has no opening angle: change the order instead")
-        return Tree(self, positions, 0.4 if theta is None else theta, ncrit or self._default_ncrit())
+        return Tree(self, positions, 0.4 if theta is None else theta, ncrit or self._default_ncrit(), targets, period,
+                    copies)
 
     def _default_ncrit(self):
         if self.backend not in _OWN_TREE:
             return 64
-        return 128 if self.target == "cpu" and self.order <= 8 else 256
+        if self.target == "vulkan":
+            return 0   # the solver picks one
+        return 128 if self.order <= 8 else 256
 
-    def __call__(self, positions, sources, *, theta=None, ncrit=None):
+    def __call__(self, positions, sources, **options):
         """Build a tree and solve once. See `build` and `Tree`."""
-        return self.build(positions, theta=theta, ncrit=ncrit)(sources)
+        return self.build(positions, **options)(sources)
 
 
 class Tree:
@@ -462,29 +491,47 @@ class Tree:
 
     _handle = None
 
-    def __init__(self, fmm, positions, theta, ncrit):
-        x = np.ascontiguousarray(positions, dtype=np.float64)
-        if x.ndim != 2 or x.shape[1] != fmm.dim:
-            raise ValueError(f"positions must have shape (n, {fmm.dim}), not {x.shape}")
-        if len(x) == 0 or not np.isfinite(x).all():
-            raise ValueError("positions must be finite, and there must be at least one")
-        if not theta > 0 or ncrit < 1:
+    def __init__(self, fmm, positions, theta, ncrit, targets=None, period=None, copies=None):
+        def points(values, name):
+            x = np.ascontiguousarray(values, dtype=np.float64)
+            if x.ndim != 2 or x.shape[1] != fmm.dim:
+                raise ValueError(f"{name} must have shape (n, {fmm.dim}), not {x.shape}")
+            if len(x) == 0 or not np.isfinite(x).all():
+                raise ValueError(f"{name} must be finite, and there must be at least one")
+            return x
+        x = points(positions, "positions")
+        y = None if targets is None else points(targets, "targets")
+        if not theta > 0 or ncrit < 0:
             raise ValueError("theta must be positive and ncrit at least 1")
+        if copies is not None and period is None:
+            raise ValueError("copies needs a period")
+        self.fmm, self.size, self.targets = fmm, len(x), len(x if y is None else y)
+        self._lattice = None
+        if period is not None:
+            period, copies = check_lattice(period, copies, fmm.dim)
+            self._ends = [np.pad(p.copy(), ((0, 0), (0, 3 - fmm.dim))) for p in (x, x if y is None else y)]
+            self._lattice = Lattice(fmm.kernel, fmm.source_order, *self._ends, period, copies,
+                                    min(max(fmm.order + 4, 8), 14))
+            y = x if y is None else y
+            x = self._lattice.tile(x)
         # The tree splits a cell until it holds fewer than ncrit particles, which never happens if that
         # many coincide.
-        if fmm.backend not in _OWN_TREE and np.unique(x, axis=0, return_counts=True)[1].max() >= ncrit:
+        if fmm.backend not in _OWN_TREE and np.unique(
+                x if y is None else np.concatenate([x, y]), axis=0, return_counts=True)[1].max() >= ncrit:
             raise ValueError("ncrit must exceed the number of particles at any one position")
-        self.fmm, self.size = fmm, len(x)
+        y = np.empty((0, fmm.dim)) if y is None else y
         handle = ctypes.c_void_p()
         gpu = 0 if fmm.target == "cpu" else 2 if fmm.accurate else 1
         fmm._library.call("fmmgen_create", ctypes.byref(handle), fmm.dim, x, len(x), ncrit, fmm.order, theta,
-                          int(fmm._compress), gpu)
+                          int(fmm._compress), gpu, y, len(y))
         self._handle = handle
 
     def __call__(self, sources, method="fmm"):
-        """Sum over the sources, (n,) or (n, source_size), at every position, leaving out self-interaction.
+        """Sum over the sources, (n,) or (n, source_size), at every position, leaving out self-interaction,
+        or at every target.
 
         method: "fmm", "barnes-hut", or "direct" for the exact sum. The last two always run on the CPU.
+        Of periodic copies, it adds up the closest exactly.
         Returns the potential (n,), the field (n, 3), or both as a tuple, as chosen in `FMM`.
         """
         if method not in _METHODS:
@@ -497,11 +544,15 @@ class Tree:
         if s.shape != (self.size, size) and not (size == 1 and s.shape == (self.size,)):
             raise ValueError(f"sources must have shape ({self.size}, {size}), not {s.shape}")
         columns = int(self.fmm.potential) + 3 * int(self.fmm.field)
-        if self.fmm.backend != "cartesian":
-            columns = 4   # always both
-        out = np.zeros((self.size, columns), dtype=number)
-        self.fmm._library.call("fmmgen_solve", self._handle, s.reshape(self.size, -1).view(np.float64),
+        if self.fmm.field and self.fmm.backend != "cartesian" or self.fmm.backend in _OWN_TREE:
+            columns = 4   # with zeros for what was not asked for
+        s = s.reshape(self.size, -1)
+        out = np.zeros((self.targets, columns), dtype=number)
+        near = s if self._lattice is None else np.tile(s, (len(self._lattice.near_shifts), 1))
+        self.fmm._library.call("fmmgen_solve", self._handle, near.view(np.float64),
                                out.view(np.float64), _METHODS[method])
+        if self._lattice is not None:
+            self._lattice.add(self.fmm._library.lib, *self._ends, s, out)
         if not self.fmm.field:
             return out[:, 0]
         if not self.fmm.potential:

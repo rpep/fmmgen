@@ -6,6 +6,7 @@
 #include "vulkan_context.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -54,6 +55,7 @@ template <int D>
 struct VulkanFMM<D>::Impl {
   Tree<D> &tree;
   std::shared_ptr<Context> vk = shared_context();
+  Timers timers{*vk};
   const FmmgenVulkanM2L *op = nullptr;
   double H;                      // half-width of the root cell
   std::vector<double> h;         // of each cell, relative to H
@@ -82,8 +84,8 @@ struct VulkanFMM<D>::Impl {
   }
 
   void create(bool accurate) {
-    const size_t nc = tree.cells.size(), np = tree.particles.size();
-    narrow(np * FMMGEN_OUTPUTSIZE);
+    const size_t nc = tree.cells.size(), np = tree.particles.size(), nt = tree.ntargets();
+    narrow(std::max(np * FMMGEN_SOURCESIZE, nt * FMMGEN_OUTPUTSIZE));
     const int variant = D == 2 ? FMMGEN_VK_PLANAR
                         : std::strcmp(fmm->name, "harmonic-compressed") == 0 ? FMMGEN_VK_COMPRESSED : FMMGEN_VK_FULL;
     for (const auto &e : fmmgen_vulkan_m2l) if (e.variant == variant && e.order == (int)tree.order) op = &e;
@@ -99,14 +101,16 @@ struct VulkanFMM<D>::Impl {
     if (!(H > 0)) H = 1.0;
     for (size_t k = 0; k <= tree.order + FMMGEN_SOURCEORDER + 2; k++) H_pow.push_back(std::pow(H, (double)k));
     h.resize(nc);
-    if (near->size) factor = kernel_factor(near->size);
+    if (near->size) factor = kernel_factor(H, near->size);
 
-    Buffer cell = buffer(16 * nc), body = buffer(16 * np), range = buffer(8 * nc), leaf = buffer(4 * np);
+    Buffer cell = buffer(16 * nc), body = buffer(16 * np), range = buffer(8 * nc), leaf = buffer(4 * nt);
     Buffer low = accurate ? buffer(16 * np) : Buffer();
+    Buffer target = tree.separate ? buffer(16 * nt) : body;
+    Buffer target_low = tree.separate && accurate ? buffer(16 * nt) : low;
     M = buffer(4 * nc * op->msize);
     L = buffer(4 * nc * op->lsize, Memory::ReadBack);
     S = buffer(4 * np * FMMGEN_SOURCESIZE);
-    F = buffer(4 * np * FMMGEN_OUTPUTSIZE, Memory::ReadBack);
+    F = buffer(4 * nt * FMMGEN_OUTPUTSIZE, Memory::ReadBack);
     std::vector<double> targets(nc, 0.0);   // P2P sources seen by each particle of a leaf
     for (size_t c = 0; c < nc; c++) {
       const Cell<D> &k = tree.cells[c];
@@ -118,21 +122,25 @@ struct VulkanFMM<D>::Impl {
       q[3] = (float)h[c];
       const bool is_leaf = k.nchild == 0;
       range.as<uint32_t>()[2*c] = is_leaf ? narrow(k.body_offset) : 0;
-      range.as<uint32_t>()[2*c + 1] = is_leaf ? narrow(k.nleaf) : 0;
+      range.as<uint32_t>()[2*c + 1] = is_leaf ? narrow(k.nsource) : 0;
       if (!is_leaf) continue;
-      for (size_t m = k.body_offset; m < k.body_offset + k.nleaf; m++) {
-        float *b = body.as<float>() + 4 * m;
+      const auto place = [&](const std::array<std::vector<double>, D> &from, size_t m, Buffer &high, Buffer &rest) {
+        float *b = high.template as<float>() + 4 * m;
         b[2] = b[3] = 0.0f;
         for (int d = 0; d < D; d++) {
-          const double offset = (tree.body[d][m] - tree.cells[0].centre[d]) / H - (double)q[d];
+          const double offset = (from[d][m] - tree.cells[0].centre[d]) / H - (double)q[d];
           b[d] = (float)offset;
-          if (accurate) low.as<float>()[4*m + d] = (float)(offset - (double)b[d]);
+          if (accurate) rest.template as<float>()[4*m + d] = (float)(offset - (double)b[d]);
         }
-        if (accurate) for (int d = D; d < 4; d++) low.as<float>()[4*m + d] = 0.0f;
+        if (accurate) for (int d = D; d < 4; d++) rest.template as<float>()[4*m + d] = 0.0f;
+      };
+      for (size_t m = k.body_offset; m < k.body_offset + k.nsource; m++) place(tree.body, m, body, low);
+      for (size_t m = k.target_offset; m < k.target_offset + k.ntarget; m++) {
+        if (tree.separate) place(tree.target(), m, target, target_low);
         leaf.as<uint32_t>()[m] = (uint32_t)c;
       }
     }
-    for (const Interaction &i : tree.P2P_list) targets[i.target] += (double)tree.cells[i.source].nleaf;
+    for (const Interaction &i : tree.P2P_list) targets[i.target] += (double)tree.cells[i.source].nsource;
 
     auto groups = [&](const std::vector<size_t> &offsets) {
       Buffer b = buffer(4 * offsets.size());
@@ -173,28 +181,20 @@ struct VulkanFMM<D>::Impl {
     std::vector<Buffer> m2l_buffers{cell, M, L, m2l_group, m2l_source, m2l_target};
     constants(op->constants, tree.levels.size(), m2l_buffers);
     vk->make_pipeline(m2l, op->spirv, op->spirv_bytes, m2l_buffers);
-    std::vector<Buffer> p2p_buffers{cell, body, S, F, p2p_group, p2p_source, range, leaf};
-    if (accurate) p2p_buffers.push_back(low);
+    std::vector<Buffer> p2p_buffers{cell, body, S, F, p2p_group, p2p_source, range, leaf, target};
+    if (accurate) p2p_buffers.insert(p2p_buffers.end(), {low, target_low});
     constants(near->constants, 1, p2p_buffers);
-    vk->make_pipeline(p2p, near->spirv, near->spirv_bytes, p2p_buffers);
+    vk->make_pipeline(p2p, near->spirv, near->spirv_bytes, p2p_buffers, {tree.separate});
 
     // Cells and particles without any work are never dispatched, so their output must start out as zero.
     std::memset(L.data, 0, 4 * nc * op->lsize);
-    std::memset(F.data, 0, 4 * np * FMMGEN_OUTPUTSIZE);
+    std::memset(F.data, 0, 4 * nt * FMMGEN_OUTPUTSIZE);
     const uint32_t most = vk->properties.limits.maxComputeWorkGroupCount[0];
     const double product = (double)(op->msize * op->lsize);
-    vk->record(m2l, split(order.size(), M2L_PER_SUBMIT, most, [&](size_t i) { return product * (double)count(order[i]); }));
+    vk->record(m2l, split(order.size(), M2L_PER_SUBMIT, most, [&](size_t i) { return product * (double)count(order[i]); }),
+               timers, "M2L");
     const uint32_t *leaf_of = leaf.as<uint32_t>();
-    vk->record(p2p, split(np, P2P_PER_SUBMIT, most, [&](size_t m) { return targets[leaf_of[m]]; }));
-  }
-
-  //! What brings a kernel with extreme values, such as one in SI units, within the range of a float.
-  double kernel_factor(double (*size)(double)) const {
-    // At a typical distance between neighbours, at a short one, and at one where any decay is over.
-    const double typical = H * size(std::ldexp(H, -5)), close = H * size(std::ldexp(H, -10));
-    for (double v : {typical, H * size(std::ldexp(H, -20))}) if (v > 1e-12 && v < 1e12) return 1.0;
-    const double v = typical > 1e-36 * close ? typical : close;   // a kernel that decays quickly has only close pairs
-    return v > 0.0 && std::isfinite(v) && std::isfinite(1.0 / v) ? 1.0 / v : 1.0;
+    vk->record(p2p, split(nt, P2P_PER_SUBMIT, most, [&](size_t m) { return targets[leaf_of[m]]; }), timers, "P2P");
   }
 
   void solve(double *out) {
@@ -202,6 +202,7 @@ struct VulkanFMM<D>::Impl {
     const size_t nc = t.cells.size(), np = t.particles.size();
     const size_t ms = op->msize, ls = op->lsize;
     const int s = FMMGEN_SOURCEORDER;
+    timers.start();
     t.refresh_sources();
 
     double Smax = 0.0;
@@ -213,9 +214,11 @@ struct VulkanFMM<D>::Impl {
     #pragma omp parallel for
     for (size_t i = 0; i < np * FMMGEN_SOURCESIZE; i++) gpu_S[i] = (float)(src[i] / Smax);
     vk->submit(p2p);
+    timers.cpu("upload sources");
 
     const double *bx = t.body[0].data(), *by = t.body[1].data();
-    const double *bz = coordinate_z(t);
+    const double *bz = coordinate_z(t, t.body);
+    const double *tx = t.target()[0].data(), *ty = t.target()[1].data(), *tz = coordinate_z(t, t.target());
     #pragma omp parallel
     {
       #pragma omp for
@@ -230,9 +233,11 @@ struct VulkanFMM<D>::Impl {
         for (size_t k = 0; k < ms; k++) M.as<float>()[c*ms + k] = (float)(t.cells[c].M[k] * scale[op->mdegree[k]]);
       }
     }
+    timers.cpu("P2M, M2M, upload M");
     vk->submit(m2l);
     vk->wait(p2p);
     vk->wait(m2l);
+    timers.cpu("wait for the GPU");
 
     // Without a field the output is the potential alone, and without a potential it is the field alone.
     const double unscaled = Smax / factor, potential = unscaled / H_pow[s + 1], field = unscaled / H_pow[s + 2];
@@ -247,17 +252,19 @@ struct VulkanFMM<D>::Impl {
       }
       evaluate_L2L<D>(t.cells, t.levels, t.order);
       #pragma omp for
-      for (size_t m = 0; m < np; m++)
+      for (size_t m = 0; m < t.ntargets(); m++)
         for (int k = 0; k < FMMGEN_OUTPUTSIZE; k++)
           t.Fm[FMMGEN_OUTPUTSIZE*m + k] = F.as<float>()[FMMGEN_OUTPUTSIZE*m + k]
                                           * (FMMGEN_OUTPUTSIZE != 3 && k == 0 ? potential : field);
-      evaluate_L2P<D>(t.cells, bx, by, bz, t.Fm.data(), t.ncrit, t.order);
+      evaluate_L2P<D>(t.cells, tx, ty, tz, t.Fm.data(), t.ncrit, t.order);
     }
     t.scatter_output(t.Fm.data(), out);
+    timers.cpu("download, L2L, L2P");
+    timers.report();
   }
 
-  static const double *coordinate_z(const Tree<3> &t) { return t.body[2].data(); }
-  static const double *coordinate_z(const Tree<2> &t) { return t.body_z_zero.data(); }
+  static const double *coordinate_z(const Tree<3> &, const std::array<std::vector<double>, 3> &x) { return x[2].data(); }
+  static const double *coordinate_z(const Tree<2> &t, const std::array<std::vector<double>, 2> &) { return t.body_z_zero.data(); }
 };
 
 template <int D> VulkanFMM<D>::VulkanFMM(Tree<D> &tree, bool accurate) : impl(new Impl(tree, accurate)) {}

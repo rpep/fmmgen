@@ -9,7 +9,18 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <utility>
 #include <vector>
+
+// What the solvers compute at the targets. The other elements of the results are 0.
+#ifndef FMMGEN_POTENTIAL
+#define FMMGEN_POTENTIAL 1
+#endif
+#ifndef FMMGEN_FIELD
+#define FMMGEN_FIELD 1
+#endif
+constexpr bool WANT_POTENTIAL = FMMGEN_POTENTIAL, WANT_FIELD = FMMGEN_FIELD;
 
 namespace kifmm {
 
@@ -25,7 +36,8 @@ struct OctreeCell {
   std::array<uint32_t, 3> ijk{};   // position on the grid of its level
   uint32_t level = 0, parent = NONE;
   uint32_t child = NONE;           // first of eight consecutive children
-  Span bodies;
+  Span bodies;                     // sources
+  Span targets;                    // the same as `bodies`, unless the tree has targets of its own
 
   bool leaf() const { return child == NONE; }
   double h() const { return std::ldexp(1.0, -(int)level); }
@@ -40,12 +52,16 @@ struct Octree {
   std::vector<uint32_t> levels;          // first cell of each level, then the number of cells
   std::vector<uint32_t> original;        // index of each sorted body in the input
   std::vector<std::array<double, 3>> body;   // offset from its leaf's centre, in units of H
+  bool separate = false;                 // are the targets other points than the bodies?
+  std::vector<uint32_t> target_original;
+  std::vector<std::array<double, 3>> target;
 
   uint32_t depth() const { return (uint32_t)levels.size() - 2; }
 };
 
-//! Split cells that hold more than ncrit of the n bodies at x (three coordinates each).
-Octree build_octree(const double *x, size_t n, size_t ncrit);
+/*! Split cells that hold more than ncrit of the n bodies at x (three coordinates each) and the m targets
+    at y. Without y, the bodies are the targets. */
+Octree build_octree(const double *x, size_t n, size_t ncrit, const double *y = nullptr, size_t m = 0);
 
 //! Row i holds values[offsets[i]] up to values[offsets[i + 1]].
 template <typename T>
@@ -63,7 +79,8 @@ struct Family {
 };
 
 struct Lists {
-  std::vector<uint32_t> leaves;   // non-empty, in the order of their bodies
+  std::vector<uint32_t> sources;  // leaves with bodies
+  std::vector<uint32_t> leaves;   // leaves with targets, in the order of those
   Rows<uint32_t> near;            // per leaf: leaves for P2P (U list)
   Rows<uint32_t> far;             // per leaf: cells for M2P (W list)
   std::vector<uint32_t> cells;    // cells with a row in `local`
@@ -73,6 +90,12 @@ struct Lists {
 
 //! Up to `direct` bodies are summed directly rather than through an expansion of that many numbers.
 Lists build_lists(const Octree &tree, uint32_t direct);
+
+/*! The octree for which a solve is fastest, with its lists, among those that hold at most `most` in a leaf, or
+    fewer. The trees that `cost` sees have cells but no bodies yet. */
+std::pair<Octree, Lists> cheapest_octree(const double *x, size_t n, size_t most, uint32_t direct,
+                                         const std::function<double(const Octree &, const Lists &)> &cost,
+                                         const double *y = nullptr, size_t m = 0);
 
 //! M2L of the families [target, target + targets), whose neighbours are `sources` families.
 struct Batch { uint32_t source = 0, sources = 0, target = 0, targets = 0, level = 0; };

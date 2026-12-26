@@ -33,11 +33,14 @@ void evaluate_L2L(std::vector<Cell<D>> &cells, const std::vector<std::vector<siz
 
 template <int D>
 void evaluate_L2P(std::vector<Cell<D>> &cells,
-                  const double *bx, const double *by, const double *bz,
+                  const double *tx, const double *ty, const double *tz,
                   double *F, size_t ncrit, size_t exporder);
 
+//! Targets are at (tx, ty, tz). If they are `separate` points, sources exactly at one do not act on it;
+//! if not they are the sources themselves, and each leaves out itself.
 template <int D>
-void evaluate_direct(const double *bx, const double *by, const double *bz,
+void evaluate_direct(const double *tx, const double *ty, const double *tz, size_t nt, bool separate,
+                     const double *bx, const double *by, const double *bz,
                      const double *bS, double *F, size_t n);
 
 
@@ -58,13 +61,15 @@ void evaluate_M2L_lazy(std::vector<Cell<D>> &cells,
 
 template <int D>
 void evaluate_P2P_lazy(std::vector<Cell<D>> &cells,
+                    const double *tx, const double *ty, const double *tz, bool separate,
                     const double *bx, const double *by, const double *bz,
                     const double *body_S,
                     std::vector<Interaction> &P2P_list,
                     std::vector<size_t> &P2P_group, double *F);
 
 template <int D>
-void evaluate_M2P_and_P2P(const double *bx, const double *by, const double *bz,
+void evaluate_M2P_and_P2P(const double *tx, const double *ty, const double *tz, bool separate,
+  const double *bx, const double *by, const double *bz,
   const double *bS, unsigned int p, size_t m,
   std::vector<Cell<D>> &cells, double *F, unsigned int n_crit, double theta,
   unsigned int exporder);

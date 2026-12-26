@@ -1,4 +1,6 @@
 """The interpolation backend: what is generated, and results against direct sums."""
+import os
+
 import numpy as np
 import pytest
 import sympy as sp
@@ -58,7 +60,8 @@ def test_files(tmp_path):
 
 @pytest.mark.parametrize("kernel, options, error", [
     (yukawa(1.0), dict(orders=[1]), ValueError), (yukawa(1.0), dict(orders=[13]), ValueError),
-    (yukawa(1.0), dict(targets="vulkan"), ValueError), (yukawa(1.0), dict(planar=True), ValueError),
+    (yukawa(1.0), dict(targets="vulkan", orders=[9]), ValueError), (yukawa(1.0), dict(targets="cuda"), ValueError),
+    (yukawa(1.0), dict(planar=True), ValueError),
     (yukawa(1.0), dict(language="fortran"), NotImplementedError), (helmholtz(1.0), dict(orders=[4]), ValueError),
     (yukawa(1.0, dim=2, pde=None), dict(orders=[4]), ValueError),
 ])
@@ -67,24 +70,51 @@ def test_restrictions(tmp_path, kernel, options, error):
         fmmgen.generate(kernel, 4, "ops", backend=NAME, src_dir=str(tmp_path), **options)
 
 
+def test_shaders(tmp_path):
+    def shaders():
+        return {f.name for f in tmp_path.glob("*.comp")}
+
+    def run(**kw):
+        return fmmgen.generate(power_law(1), 4, "ops", backend=NAME, src_dir=str(tmp_path), **kw)
+
+    man = run(orders=[4, 6], targets=("cpu", "vulkan"))
+    assert "vulkan" in man.dependencies and set(man.files) == shaders() | {"ops_interpolation.h"}
+    assert len(shaders()) == 17
+    run(orders=[4], targets="vulkan")
+    assert len(shaders()) == 9          # those of order 6 are gone
+    run(orders=[4])
+    assert not shaders()
+
+
 # ---- end to end ----
 
-@pytest.fixture(scope="module")
-def solver(tmp_path_factory):
-    status = fmmgen.available_targets()["cpu"]
+@pytest.fixture(scope="module", params=["cpu", "vulkan"])
+def target(request):
+    status = fmmgen.available_targets()[request.param]
     if not status:
+        if request.param == "vulkan" and os.environ.get("FMMGEN_REQUIRE_VULKAN"):
+            pytest.fail(status.detail)
         pytest.skip(status.detail)
+    return request.param
+
+
+@pytest.fixture(scope="module")
+def solver(tmp_path_factory, target):
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("FMMGEN_CACHE_DIR", str(tmp_path_factory.mktemp("cache")))
-        yield lambda kernel=None, order=6, **kw: fmmgen.FMM(order=order, kernel=kernel, backend=NAME, **kw)
+        yield lambda kernel=None, order=6, **kw: fmmgen.FMM(order=order, kernel=kernel, backend=NAME,
+                                                                  target=target, **kw)
 
 
 @pytest.mark.parametrize("name", KERNELS)
-def test_accuracy(solver, name):
+def test_accuracy(solver, target, name):
     kernel, source_order = KERNELS[name]
     # The potential, then the field, which differentiates the interpolant and so loses some accuracy. At order 12
     # rounding is what limits the field of a kernel that is smooth at r = 0, in the small cells of a cluster.
-    for order, tolerances in ((4, (5e-3, 3e-2)), (8, (3e-6, 3e-5)), (12, (3e-8, 1e-5))):
+    # The GPU stops at single precision, which the field in small cells feels most.
+    cases = ((4, (5e-3, 3e-2)), (8, (3e-6, 3e-5)), (12, (3e-8, 1e-5))) if target == "cpu" else (
+        (4, (5e-3, 3e-2)), (8, (3e-5, 3e-3)))
+    for order, tolerances in cases:
         fmm = solver(kernel, order, source_order=source_order)
         for shape in ("cube", "cluster"):
             x = points(shape, 6000)
@@ -136,12 +166,12 @@ def test_few_particles(solver, n):
 
 def test_options(solver):
     x, q = points("cube", 1000), np.ones(1000)
-    phi, field = solver()(x, q)
-    np.testing.assert_array_equal(solver(field=False)(x, q), phi)
-    np.testing.assert_array_equal(solver(potential=False)(x, q), field)
-    for kw in (dict(dim=2), dict(target="vulkan")):
-        with pytest.raises(ValueError, match="interpolation"):
-            solver(**kw)
+    fmm = solver()
+    rounding = 1e-13 if fmm.target == "cpu" else 1e-5   # other code, which rounds differently
+    for options, both in zip((dict(field=False), dict(potential=False)), fmm(x, q)):
+        np.testing.assert_allclose(solver(**options)(x, q), both, rtol=0, atol=rounding * np.abs(both).max())
+    with pytest.raises(ValueError, match="interpolation"):
+        solver(dim=2)
     with pytest.raises(ValueError, match="opening angle"):
         solver().build(x, theta=0.5)
     with pytest.raises(ValueError, match="Barnes-Hut"):

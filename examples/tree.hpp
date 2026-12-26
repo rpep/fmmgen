@@ -62,9 +62,12 @@ public:
   double *L;
   std::vector<size_t> leaf; /*!< \brief Indices of particles in the cell. */
   /*! \brief Start of this cell's particles in the tree's Morton-ordered
-      arrays. A leaf's particles occupy [body_offset, body_offset + nleaf).
+      arrays. A leaf's sources occupy [body_offset, body_offset + nsource).
       Meaningful for leaf cells only. */
-  size_t body_offset;
+  size_t body_offset = 0;
+  size_t nsource = 0;        /*!< \brief Sources below this cell: in a leaf, [body_offset, body_offset + nsource). */
+  size_t target_offset = 0;  /*!< \brief The same range of the points at which to evaluate. */
+  size_t ntarget = 0;
   std::array<double, D> centre; /*!< \brief Coordinates of cell centre. */
   double r; /*!< \brief Radius of cell
                 Must be sufficiently large for the root cell to bound the
@@ -91,6 +94,10 @@ public:
     this->L = other.L;
 
     this->leaf = other.leaf;
+    this->body_offset = other.body_offset;
+    this->nsource = other.nsource;
+    this->target_offset = other.target_offset;
+    this->ntarget = other.ntarget;
     this->centre = other.centre;
     this->r = other.r;
     this->parent = other.parent;
@@ -148,6 +155,16 @@ public:
   std::vector<double> body_S;    // FMMGEN_SOURCESIZE * nparticles
   std::vector<size_t> body_perm; // body_perm[sorted] = original index
 
+  /*! \brief Whether to evaluate at other points than the particles. If so these hold them, in tree
+      order, like body and body_perm; if not they are empty, and target() and target_perm() give the
+      particles' own. */
+  bool separate = false;
+  std::array<std::vector<double>, D> target_body;
+  std::vector<size_t> target_body_perm;
+  const std::array<std::vector<double>, D> &target() const { return separate ? target_body : body; }
+  const std::vector<size_t> &target_perm() const { return separate ? target_body_perm : body_perm; }
+  size_t ntargets() const { return target_perm().size(); }
+
   /*! \brief Morton-ordered output accumulator, persistent across solves.
 
       Was a local `std::vector<double>` inside compute_field_fmm, so every call
@@ -191,5 +208,8 @@ void split_cell(std::vector<Cell<D>> &cells, std::vector<Particle<D>> &particles
 
 //! Build a tree over `nparticles` particles with D-wide positions `pos`
 //! (row-major, stride D) and FMMGEN_SOURCESIZE-wide source strengths `mu`.
+//! With `targets`, ntargets positions, the result is evaluated there instead of at the particles;
+//! a particle that is exactly at a target does not act on it.
 template <int D>
-Tree<D> build_tree(double *pos, double *mu, size_t nparticles, size_t ncrit, size_t order, double theta);
+Tree<D> build_tree(double *pos, double *mu, size_t nparticles, size_t ncrit, size_t order, double theta,
+                   double *targets = nullptr, size_t ntargets = 0);

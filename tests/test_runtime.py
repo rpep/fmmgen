@@ -17,6 +17,7 @@ N = 3000
 def cache(tmp_path_factory):
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("FMMGEN_CACHE_DIR", str(tmp_path_factory.mktemp("cache")))
+        mp.setattr(runtime, "_LIBRARIES", {})   # other tests may have loaded some from another directory
         yield
 
 
@@ -93,6 +94,46 @@ def test_vulkan():
     for accurate, tolerance in ((False, 1e-4), (True, 2e-6)):
         gpu = fmmgen.FMM(order=4, target="vulkan", accurate=accurate)(x, q)
         assert error(gpu[1], cpu[1]) < tolerance
+
+
+@pytest.mark.parametrize("backend", ["kernel-independent", "interpolation"])
+def test_accurate_backends_with_their_own_tree(backend):
+    status = fmmgen.available_targets()["vulkan"]
+    if not status:
+        pytest.skip(status.detail)
+    rng = np.random.default_rng(5)
+    x, q = rng.standard_normal((20000, 3)), rng.uniform(-1, 1, 20000)
+    x /= np.linalg.norm(x, axis=1)[:, None]   # close pairs dominate the field on a surface
+    others = np.concatenate([x[:500], x[:500] + 1e-3])
+    errors = {}
+    for accurate in (False, True):
+        fmm = fmmgen.FMM(order=8, backend=backend, target="vulkan", accurate=accurate)
+        for name, targets in (("own", None), ("others", others)):
+            tree = fmm.build(x, targets=targets)   # which also picks the size of the leaves
+            errors[accurate, name] = error(tree(q)[1], tree(q, method="direct")[1])
+    assert errors[True, "own"] < 1e-6 and errors[True, "others"] < 2e-6
+    assert errors[False, "own"] > 5 * errors[True, "own"]
+
+
+@pytest.mark.parametrize("target", ["cpu", "vulkan"])
+@pytest.mark.parametrize("backend", ["cartesian", "spherical", "kernel-independent", "interpolation"])
+def test_potential_or_field_alone(backend, target):
+    if backend == "spherical" and target == "vulkan":
+        pytest.skip("spherical runs on the CPU only")
+    status = fmmgen.available_targets()[target]
+    if not status:
+        pytest.skip(status.detail)
+    x, q, others = points(), sources(), points(n=200) + 0.01
+    options = dict(order=4, backend=backend, target=target)
+    alone = [fmmgen.FMM(field=False, **options), fmmgen.FMM(potential=False, **options)]
+    both = fmmgen.FMM(**options)
+    for targets in (None, others):
+        for method in ("fmm", "direct"):
+            expected = both.build(x, targets=targets, ncrit=128)(q, method=method)
+            for fmm, want in zip(alone, expected):
+                got = fmm.build(x, targets=targets, ncrit=128)(q, method=method)
+                assert got.shape == want.shape
+                assert error(got, want) < (1e-12 if target == "cpu" else 1e-5)
 
 
 def test_bad_input_is_rejected():
