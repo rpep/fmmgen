@@ -3,8 +3,11 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -21,7 +24,7 @@ inline void check(VkResult r, const char *what) {
 constexpr uint32_t LOCAL_SIZE = 64;   // local_size_x of the generated shaders
 
 // Push constants. zero is there for the P2P shaders: see `opaque` in them.
-struct Range { uint32_t first, last, zero, separate; };   // separate: P2P has targets of its own
+struct Range { uint32_t first, last, zero; };
 
 enum class Memory {
   Upload,    // written by the CPU, read by the GPU
@@ -51,6 +54,16 @@ inline bool has_extension(const std::vector<VkExtensionProperties> &list, const 
   return false;
 }
 
+//! What brings a kernel with extreme values, such as one in SI units, within the range of a float. H: of the
+//! tree's root; size: of the kernel at a distance.
+inline double kernel_factor(double H, double (*size)(double)) {
+  // At a typical distance between neighbours, at a short one, and at one where any decay is over.
+  const double typical = H * size(std::ldexp(H, -5)), close = H * size(std::ldexp(H, -10));
+  for (double v : {typical, H * size(std::ldexp(H, -20))}) if (v > 1e-12 && v < 1e12) return 1.0;
+  const double v = typical > 1e-36 * close ? typical : close;   // a kernel that decays quickly has only close pairs
+  return v > 0.0 && std::isfinite(v) && std::isfinite(1.0 / v) ? 1.0 / v : 1.0;
+}
+
 //! Instance, device and queue. Everything a solver allocates comes from here.
 class Context {
 public:
@@ -60,6 +73,7 @@ public:
   VkDevice device = VK_NULL_HANDLE;
   VkQueue queue = VK_NULL_HANDLE;
   VkCommandPool commands = VK_NULL_HANDLE;
+  uint32_t timestamp_bits = 0;   // of the queue; 0 if it has no timestamps
 
   Context() {
     try { create(); } catch (...) { destroy(); throw; }
@@ -174,16 +188,18 @@ public:
   }
 
   //! A pipeline that only ever runs on these buffers, ready for record() and submit().
-  void make_pipeline(Pipeline &p, const uint32_t *spirv, size_t bytes, const std::vector<Buffer> &buffers) {
+  void make_pipeline(Pipeline &p, const uint32_t *spirv, size_t bytes, const std::vector<Buffer> &buffers,
+                     const std::vector<uint32_t> &constants = {}) {
     const uint32_t n = (uint32_t)buffers.size();
-    compile(p, spirv, bytes, n, sizeof(Range));
+    compile(p, spirv, bytes, n, sizeof(Range), constants);
     p.pool = make_pool(1, n);
     p.set = make_set(p.pool, p, buffers);
     p.fence = make_fence();
   }
 
   //! Record one command buffer per range. They are resubmitted on every solve.
-  void record(Pipeline &p, const std::vector<Range> &ranges) {
+  template <typename Timers>
+  void record(Pipeline &p, const std::vector<Range> &ranges, Timers &timers, const char *stage) {
     if (ranges.empty()) return;
     std::vector<VkCommandBuffer> made(ranges.size());
     VkCommandBufferAllocateInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -196,6 +212,7 @@ public:
       VkCommandBuffer c = made[i];
       VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
       check(vkBeginCommandBuffer(c, &begin), "vkBeginCommandBuffer");
+      const uint32_t timer = timers.begin(c, stage);
       vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
       vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &p.set, 0, nullptr);
       vkCmdPushConstants(c, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Range), &ranges[i]);
@@ -205,6 +222,7 @@ public:
                               VK_ACCESS_HOST_READ_BIT};
       vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier,
                            0, nullptr, 0, nullptr);
+      timers.end(c, timer);
       check(vkEndCommandBuffer(c), "vkEndCommandBuffer");
     }
   }
@@ -282,6 +300,7 @@ private:
           physical = devices[i];
           properties = props;
           family = f;
+          timestamp_bits = families[f].timestampValidBits;
         }
       }
     }
@@ -332,6 +351,84 @@ private:
       for (uint32_t i = 0; i < mem.memoryTypeCount; i++)
         if ((allowed & (1u << i)) && (mem.memoryTypes[i].propertyFlags & want) == want) return i;
     throw std::runtime_error("Vulkan: no suitable memory");
+  }
+};
+
+/*! Time spent in each stage of a solve, printed to stderr if FMMGEN_VK_PROFILE is set; otherwise this does nothing.
+
+    There is one timer per command buffer. The GPU may overlap those that do not wait for each other, so
+    the stages can add up to more than the whole. */
+class Timers {
+public:
+  explicit Timers(Context &context) : vk(context), on(std::getenv("FMMGEN_VK_PROFILE") != nullptr) {
+    if (!on || !vk.timestamp_bits) return;
+    VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    info.queryCount = 2 * MOST;
+    check(vkCreateQueryPool(vk.device, &info, nullptr, &pool), "vkCreateQueryPool");
+  }
+  ~Timers() { if (pool) vkDestroyQueryPool(vk.device, pool, nullptr); }
+  Timers(const Timers &) = delete;
+  Timers &operator=(const Timers &) = delete;
+
+  uint32_t begin(VkCommandBuffer c, const char *stage) {
+    if (!pool) return MOST;
+    if (stages.size() == MOST) { untimed++; return MOST; }
+    const uint32_t i = (uint32_t)stages.size();
+    stages.push_back(stage);
+    vkCmdResetQueryPool(c, pool, 2 * i, 2);
+    vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool, 2 * i);
+    return i;
+  }
+  void end(VkCommandBuffer c, uint32_t i) {
+    if (i < MOST) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 2 * i + 1);
+  }
+
+  //! A stage on the CPU, which lasted since the last call of start() or cpu().
+  void start() { if (on) last = Clock::now(); }
+  void cpu(const char *stage) {
+    if (!on) return;
+    const Clock::time_point now = Clock::now();
+    print(stage, "CPU", std::chrono::duration<double, std::milli>(now - last).count(), 1);
+    last = now;
+  }
+
+  //! Once everything that was recorded has finished.
+  void report() {
+    if (!on) return;
+    if (!pool) std::fprintf(stderr, "fmmgen: this GPU queue has no timestamps\n");
+    if (stages.empty()) return;
+    std::vector<uint64_t> t(2 * stages.size());
+    check(vkGetQueryPoolResults(vk.device, pool, 0, (uint32_t)t.size(), 8 * t.size(), t.data(), 8,
+                                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults");
+    const uint64_t mask = vk.timestamp_bits < 64 ? (uint64_t(1) << vk.timestamp_bits) - 1 : ~uint64_t(0);
+    std::vector<const char *> seen;
+    for (const char *stage : stages) {
+      if (std::find(seen.begin(), seen.end(), stage) != seen.end()) continue;
+      seen.push_back(stage);
+      double ticks = 0.0;
+      size_t parts = 0;
+      for (size_t i = 0; i < stages.size(); i++) if (stages[i] == stage) {
+        ticks += (double)((t[2 * i + 1] - t[2 * i]) & mask);   // the counter may wrap around
+        parts++;
+      }
+      print(stage, "GPU", 1e-6 * ticks * vk.properties.limits.timestampPeriod, parts);
+    }
+    if (untimed) std::fprintf(stderr, "fmmgen: %zu command buffers were not timed\n", untimed);
+  }
+
+private:
+  typedef std::chrono::steady_clock Clock;
+  static constexpr uint32_t MOST = 1024;
+  Context &vk;
+  bool on;
+  VkQueryPool pool = VK_NULL_HANDLE;
+  std::vector<const char *> stages;
+  size_t untimed = 0;
+  Clock::time_point last;
+
+  static void print(const char *stage, const char *where, double ms, size_t parts) {
+    std::fprintf(stderr, "fmmgen: %-24s %s %9.3f ms  (%zu)\n", stage, where, ms, parts);
   }
 };
 

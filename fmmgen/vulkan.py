@@ -116,7 +116,8 @@ layout(std430, binding = 5) readonly buffer Sources {{ uint source[]; }};
 layout(std430, binding = 6) readonly buffer Ranges {{ uvec2 range[]; }};    // first body, count
 layout(std430, binding = 7) readonly buffer Leaves {{ uint leaf[]; }};      // leaf of each target
 layout(std430, binding = 8) readonly buffer Targets {{ vec4 target[]; }};  // like `body`, which it is by default
-{low}{constants}layout(push_constant) uniform Range {{ uint first; uint last; uint zero; uint separate; }};
+{low}{constants}layout(push_constant) uniform Range {{ uint first; uint last; uint zero; }};
+layout(constant_id = 0) const uint SEPARATE = 0u;  // are the targets other points? a test at run time is slow here
 
 // Fast-math compilers (Metal's) reorder sums, which would undo the error compensation below. An
 // exclusive or with a zero they cannot see through stops that, at a fraction of the cost of `precise`.
@@ -125,7 +126,7 @@ vec3 opaque(vec3 v) {{ return uintBitsToFloat(floatBitsToUint(v) ^ zero); }}
 
 float F[{osize}];
 {functions}
-void P2P(float x, float y, float z, uint u) {{
+void P2P(float x, float y, float z, uint u, float keep) {{
 {body}
 }}
 
@@ -141,8 +142,9 @@ void main() {{
     uint end = range[b].x + range[b].y;
     for (uint u = range[b].x; u < end; u++) {{
       vec3 d = {displacement};
-      if (separate == 0u ? u == t : d == vec3(0.0)) continue;
-      P2P(d.x, d.y, d.z, u);
+      // Nothing times something finite is faster than a branch.
+      bool skip = SEPARATE == 0u ? u == t : d == vec3(0.0);
+      P2P(skip ? 1.0 : d.x, d.y, d.z, u, float(!skip));
     }}
     // Compensated (Kahan) summation over leaves.
 {accumulate}
@@ -340,6 +342,8 @@ def _m2l_shader(printer, order, variant, symbols, arrays, L_ops, mdeg, ldeg, con
 def _p2p_shader(printer, variant, coords, ops, source_size, accurate, constants=0):
     body = _glsl_body(printer, "F", sp.Matrix(ops), coords)
     body = re.sub(r"\bS\[(\d+)\]", lambda m: f"S[{source_size}*u + {m.group(1)}]", body)
+    body, n = re.subn(r"(F\[\d+\] \+= )([^;]*);", r"\1keep*(\2);", body)
+    assert n == body.count("F["), body
     # One scalar per output: arrays indexed in a loop can end up in slow memory.
     start, accumulate, finish = [], [], []
     for k in range(len(ops)):

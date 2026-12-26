@@ -5,4 +5,3 @@
 - `backend="auto"` with a tolerance, which needs measured errors and timings of each backend, as orders are not
   comparable between them.
 - `backend="spherical"` with `target="vulkan"`.
-- `backend="interpolation"` with `target="vulkan"`. M2L can use the shaders of the kernel-independent backend.

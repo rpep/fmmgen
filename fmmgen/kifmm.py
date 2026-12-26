@@ -39,7 +39,8 @@ from .printers import CCodePrinter, GLSLCodePrinter
 
 MIN_ORDER = 2
 MAX_ORDER = {"cpu": 16, "vulkan": 10}
-SHADERS = ("P2S", "S2P", "translate", "forward", "product", "inverse")
+SHADERS = {"to_surface": "P2S", "to_points": "S2P", "translate": "translate", "forward": "forward",
+           "product": "product", "inverse": "inverse"}   # as the driver calls them
 _r, _s, _u = sp.symbols("r s u", positive=True)
 
 
@@ -232,7 +233,7 @@ def _shaders(kernel, p, source_order):
 
 
 def output_files(name, orders, targets):
-    shaders = [f"{name}_KI_{s}_{p}.comp" for p in orders for s in SHADERS] + [f"{name}_KI_P2P.comp"]
+    shaders = [f"{name}_KI_{s}_{p}.comp" for p in orders for s in SHADERS.values()] + [f"{name}_KI_P2P.comp"]
     return shaders * ("vulkan" in targets) + [f"{name}_kifmm.h"]
 
 
@@ -243,11 +244,7 @@ def write_kifmm(kernel, name, orders, out_dir, targets=("cpu",), source_order=0)
     if any(not MIN_ORDER <= p <= most for p in orders):
         raise ValueError(f"kernel-independent orders run from {MIN_ORDER} to {most} for {', '.join(targets)}: "
                          "pass orders=[...]")
-    # Shaders left by an earlier run would otherwise still be picked up by a *.comp glob.
-    stale = re.compile(re.escape(name) + r"_KI_\w+\.comp(?:\.inc)?")
-    for old in os.listdir(out_dir):
-        if stale.fullmatch(old):
-            os.remove(os.path.join(out_dir, old))
+    remove_shaders(name, "KI", out_dir)
     texts = {}
     if "vulkan" in targets:
         texts[f"{name}_KI_P2P"] = _shaders(kernel, None, source_order)["P2P"]
@@ -267,29 +264,38 @@ def write_kifmm(kernel, name, orders, out_dir, targets=("cpu",), source_order=0)
            f"#define FMMGEN_KIFMM_DECAY {decay_rate(c)!r}  /* a, where the kernel falls off as exp(-a r) */", "",
            _c_kernel(kernel, source_order)]
     if texts:
-        out += _embedded(name, orders, texts)
+        out += embedded_shaders("kifmm", f"{name}_KI", orders, SHADERS)
     out += ["#endif", ""]
     with open(os.path.join(out_dir, f"{name}_kifmm.h"), "w") as fh:
         fh.write("\n".join(out))
     return output_files(name, orders, targets)
 
 
-def _embedded(name, orders, texts):
-    """The compiled shaders, as tables."""
-    def ref(stem):
-        return f"{{{stem}_spirv, sizeof({stem}_spirv)}}"
+def remove_shaders(name, label, out_dir):
+    """Delete shaders left by an earlier run, which would otherwise still be picked up by a *.comp glob."""
+    stale = re.compile(re.escape(f"{name}_{label}_") + r"\w+\.comp(?:\.inc)?")
+    for old in os.listdir(out_dir):
+        if stale.fullmatch(old):
+            os.remove(os.path.join(out_dir, old))
 
+
+def embedded_shaders(backend, stem, orders, members):
+    """C tables of the compiled shaders {stem}_P2P and, for each order p, {stem}_{shader}_{p}.
+
+    backend: for the names in C. members: {member of the struct for an order: shader}"""
+    def ref(shader):
+        return f"{{{stem}_{shader}_spirv, sizeof({stem}_{shader}_spirv)}}"
+
+    kind = f"Fmmgen{backend.capitalize()}"
     out = ["#ifdef FMMGEN_VULKAN",
-           f"/* Compile every {name}_KI_*.comp first, with glslc -O -mfmt=c x.comp -o x.comp.inc */",
-           "typedef struct {", "  const uint32_t *spirv;", "  size_t bytes;", "} FmmgenKifmmShader;", "",
-           "typedef struct {", "  int order;",
-           "  FmmgenKifmmShader to_surface, to_points, translate, forward, product, inverse;",
-           "} FmmgenKifmmOrder;", ""]
-    for stem in texts:
-        out += [f"static const uint32_t {stem}_spirv[] =", f'#include "{stem}.comp.inc"', ";"]
-    out += ["", f"static const FmmgenKifmmShader fmmgen_kifmm_p2p = {ref(f'{name}_KI_P2P')};",
-            "static const FmmgenKifmmOrder fmmgen_kifmm_orders[] = {"]
-    out += [f"  {{{p}, " + ",\n   ".join(ref(f"{name}_KI_{s}_{p}") for s in SHADERS) + "}," for p in orders]
+           f"/* Compile every {stem}_*.comp first, with glslc -O -mfmt=c x.comp -o x.comp.inc */",
+           "typedef struct {", "  const uint32_t *spirv;", "  size_t bytes;", f"}} {kind}Shader;", "",
+           "typedef struct {", "  int order;", f"  {kind}Shader {', '.join(members)};", f"}} {kind}Order;", ""]
+    for shader in ["P2P", *(f"{s}_{p}" for p in orders for s in members.values())]:
+        out += [f"static const uint32_t {stem}_{shader}_spirv[] =", f'#include "{stem}_{shader}.comp.inc"', ";"]
+    out += ["", f"static const {kind}Shader fmmgen_{backend}_p2p = {ref('P2P')};",
+            f"static const {kind}Order fmmgen_{backend}_orders[] = {{"]
+    out += [f"  {{{p}, " + ",\n   ".join(ref(f"{s}_{p}") for s in members.values()) + "}," for p in orders]
     return out + ["};", "#endif", ""]
 
 
@@ -425,8 +431,7 @@ VALUE potential(vec3 d, VALUE q) {
 // Potential, and minus its gradient with respect to the target.
 FIELD field(vec3 d, VALUE q) {
   float r2 = dot(d, d);
-  if (r2 == 0.0) return FIELD(0.0);
-  float u = inversesqrt(r2);
+  float u = r2 == 0.0 ? 0.0 : inversesqrt(r2);  // a branch would make P2P 15% slower
   VALUE value, slope;
   kernelBoth(r2 * u, u, value, slope);
   value = times(value, q);
@@ -481,8 +486,7 @@ VALUE sourcePotential(vec3 d, Source q) {
 
 FIELD sourceField(vec3 d, Source q) {
   float r2 = dot(d, d);
-  if (r2 == 0.0) return FIELD(0.0);
-  float u = inversesqrt(r2), r = r2 * u, ex = d.x * u, ey = d.y * u, ez = d.z * u;
+  float u = r2 == 0.0 ? 0.0 : inversesqrt(r2), r = r2 * u, ex = d.x * u, ey = d.y * u, ez = d.z * u;
   float S[NUMBERS] = q.moments;
 #if COMPLEX
   float total[8];
@@ -501,13 +505,22 @@ FIELD sourceField(vec3 d, Source q) {
 
 _P2P = """\
 // Near field: one invocation per target, looping over its leaf's source blocks.
-layout(push_constant) uniform Push { uint first; uint last; } pc;
+// Constants, as a test at run time inside the loop would take longer than some kernels.
+layout(constant_id = 1) const uint MODE = 0u;
+const bool ACCURATE = (MODE & 1u) != 0u;  // positions have a second float, with what the first rounds off
+const bool SEPARATE = (MODE & 2u) != 0u;  // the targets are other points than the sources
+layout(push_constant) uniform Push { uint first; uint last; uint zero; } pc;
 
 layout(std430, binding = 0) readonly buffer Targets { uvec4 targets[]; };  // xyz bits, leaf
 layout(std430, binding = 1) readonly buffer Sources { Source sources[]; };
 layout(std430, binding = 2) readonly buffer Offsets { uint offsets[]; };
 layout(std430, binding = 3) readonly buffer Blocks { Block blocks[]; };
 layout(std430, binding = 4) buffer Results { FIELD results[]; };
+layout(std430, binding = 5) readonly buffer SourceLow { vec4 sourceLow[]; };
+layout(std430, binding = 6) readonly buffer TargetLow { vec4 targetLow[]; };
+
+// Fast-math compilers (Metal's) reorder sums. They cannot see through an exclusive or with this zero.
+vec3 opaque(vec3 v) { return uintBitsToFloat(floatBitsToUint(v) ^ pc.zero); }
 
 void main() {
   uint t = pc.first + gl_GlobalInvocationID.x;
@@ -518,11 +531,21 @@ void main() {
   FIELD sum = FIELD(0.0);
   for (uint b = offsets[leaf]; b < last; ++b) {
     Block block = blocks[b];
-    vec3 local = x + vec3(block.shiftX, block.shiftY, block.shiftZ);
+    vec3 shift = vec3(block.shiftX, block.shiftY, block.shiftZ);
+    vec3 local = x + shift, error = vec3(0.0);
+    if (ACCURATE) {
+      local = opaque(local);
+      vec3 e = opaque(local - shift);
+      error = opaque(opaque(shift - opaque(local - e)) + opaque(x - e) + targetLow[t].xyz);
+    }
+    FIELD part = FIELD(0.0);  // adding up each leaf first loses fewer digits
     for (uint s = block.begin; s < block.end; ++s) {
       Source source = sources[s];
-      sum += sourceField(local - position(source), source);
+      vec3 d = local - position(source);
+      if (ACCURATE) d = opaque(d) + (error - sourceLow[s].xyz);
+      part += sourceField(d, source);
     }
+    sum += part;
   }
   results[t] += sum;
 }

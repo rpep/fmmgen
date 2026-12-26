@@ -28,7 +28,7 @@ constexpr double M2L_PER_SUBMIT = 2e10;
 
 //! Cut [0, n) into ranges of roughly `budget`, given the work of each item.
 template <typename Work>
-std::vector<Range> split(size_t n, double budget, uint32_t max_groups, Work work, bool separate = false) {
+std::vector<Range> split(size_t n, double budget, uint32_t max_groups, Work work) {
   std::vector<Range> out;
   const size_t most = (size_t)max_groups * LOCAL_SIZE;
   size_t first = 0;
@@ -36,7 +36,7 @@ std::vector<Range> split(size_t n, double budget, uint32_t max_groups, Work work
   for (size_t i = 0; i < n; i++) {
     sum += work(i);
     if (sum >= budget || i + 1 - first == most || i + 1 == n) {
-      if (sum > 0) out.push_back({(uint32_t)first, (uint32_t)(i + 1), 0, separate});
+      if (sum > 0) out.push_back({(uint32_t)first, (uint32_t)(i + 1), 0});
       first = i + 1;
       sum = 0;
     }
@@ -55,6 +55,7 @@ template <int D>
 struct VulkanFMM<D>::Impl {
   Tree<D> &tree;
   std::shared_ptr<Context> vk = shared_context();
+  Timers timers{*vk};
   const FmmgenVulkanM2L *op = nullptr;
   double H;                      // half-width of the root cell
   std::vector<double> h;         // of each cell, relative to H
@@ -100,7 +101,7 @@ struct VulkanFMM<D>::Impl {
     if (!(H > 0)) H = 1.0;
     for (size_t k = 0; k <= tree.order + FMMGEN_SOURCEORDER + 2; k++) H_pow.push_back(std::pow(H, (double)k));
     h.resize(nc);
-    if (near->size) factor = kernel_factor(near->size);
+    if (near->size) factor = kernel_factor(H, near->size);
 
     Buffer cell = buffer(16 * nc), body = buffer(16 * np), range = buffer(8 * nc), leaf = buffer(4 * nt);
     Buffer low = accurate ? buffer(16 * np) : Buffer();
@@ -183,25 +184,17 @@ struct VulkanFMM<D>::Impl {
     std::vector<Buffer> p2p_buffers{cell, body, S, F, p2p_group, p2p_source, range, leaf, target};
     if (accurate) p2p_buffers.insert(p2p_buffers.end(), {low, target_low});
     constants(near->constants, 1, p2p_buffers);
-    vk->make_pipeline(p2p, near->spirv, near->spirv_bytes, p2p_buffers);
+    vk->make_pipeline(p2p, near->spirv, near->spirv_bytes, p2p_buffers, {tree.separate});
 
     // Cells and particles without any work are never dispatched, so their output must start out as zero.
     std::memset(L.data, 0, 4 * nc * op->lsize);
     std::memset(F.data, 0, 4 * nt * FMMGEN_OUTPUTSIZE);
     const uint32_t most = vk->properties.limits.maxComputeWorkGroupCount[0];
     const double product = (double)(op->msize * op->lsize);
-    vk->record(m2l, split(order.size(), M2L_PER_SUBMIT, most, [&](size_t i) { return product * (double)count(order[i]); }));
+    vk->record(m2l, split(order.size(), M2L_PER_SUBMIT, most, [&](size_t i) { return product * (double)count(order[i]); }),
+               timers, "M2L");
     const uint32_t *leaf_of = leaf.as<uint32_t>();
-    vk->record(p2p, split(nt, P2P_PER_SUBMIT, most, [&](size_t m) { return targets[leaf_of[m]]; }, tree.separate));
-  }
-
-  //! What brings a kernel with extreme values, such as one in SI units, within the range of a float.
-  double kernel_factor(double (*size)(double)) const {
-    // At a typical distance between neighbours, at a short one, and at one where any decay is over.
-    const double typical = H * size(std::ldexp(H, -5)), close = H * size(std::ldexp(H, -10));
-    for (double v : {typical, H * size(std::ldexp(H, -20))}) if (v > 1e-12 && v < 1e12) return 1.0;
-    const double v = typical > 1e-36 * close ? typical : close;   // a kernel that decays quickly has only close pairs
-    return v > 0.0 && std::isfinite(v) && std::isfinite(1.0 / v) ? 1.0 / v : 1.0;
+    vk->record(p2p, split(nt, P2P_PER_SUBMIT, most, [&](size_t m) { return targets[leaf_of[m]]; }), timers, "P2P");
   }
 
   void solve(double *out) {
@@ -209,6 +202,7 @@ struct VulkanFMM<D>::Impl {
     const size_t nc = t.cells.size(), np = t.particles.size();
     const size_t ms = op->msize, ls = op->lsize;
     const int s = FMMGEN_SOURCEORDER;
+    timers.start();
     t.refresh_sources();
 
     double Smax = 0.0;
@@ -220,6 +214,7 @@ struct VulkanFMM<D>::Impl {
     #pragma omp parallel for
     for (size_t i = 0; i < np * FMMGEN_SOURCESIZE; i++) gpu_S[i] = (float)(src[i] / Smax);
     vk->submit(p2p);
+    timers.cpu("upload sources");
 
     const double *bx = t.body[0].data(), *by = t.body[1].data();
     const double *bz = coordinate_z(t, t.body);
@@ -238,9 +233,11 @@ struct VulkanFMM<D>::Impl {
         for (size_t k = 0; k < ms; k++) M.as<float>()[c*ms + k] = (float)(t.cells[c].M[k] * scale[op->mdegree[k]]);
       }
     }
+    timers.cpu("P2M, M2M, upload M");
     vk->submit(m2l);
     vk->wait(p2p);
     vk->wait(m2l);
+    timers.cpu("wait for the GPU");
 
     // Without a field the output is the potential alone, and without a potential it is the field alone.
     const double unscaled = Smax / factor, potential = unscaled / H_pow[s + 1], field = unscaled / H_pow[s + 2];
@@ -262,6 +259,8 @@ struct VulkanFMM<D>::Impl {
       evaluate_L2P<D>(t.cells, tx, ty, tz, t.Fm.data(), t.ncrit, t.order);
     }
     t.scatter_output(t.Fm.data(), out);
+    timers.cpu("download, L2L, L2P");
+    timers.report();
   }
 
   static const double *coordinate_z(const Tree<3> &, const std::array<std::vector<double>, 3> &x) { return x[2].data(); }
