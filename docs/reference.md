@@ -10,6 +10,19 @@
    :members: __call__, errors
 
 .. autofunction:: fmmgen.available_targets
+```
+
+## Where the particles are
+
+```{eval-rst}
+.. autoclass:: fmmgen.domain.Domain
+.. autoclass:: fmmgen.Space
+.. autoclass:: fmmgen.Plane
+```
+
+## The cache
+
+```{eval-rst}
 .. autofunction:: fmmgen.runtime.cache_directory
 ```
 

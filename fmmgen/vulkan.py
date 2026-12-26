@@ -49,7 +49,7 @@ from sympy.matrices.expressions.matexpr import MatrixElement
 
 from .generator import _keep_sets, _keep_sets_planar
 from .printers import FunctionPrinter
-from .utils import Nterms, generate_mappings
+from .utils import generate_mappings, source_size
 
 _unit = sp.Symbol("u", positive=True)   # the length that a shader works in units of
 _factor = sp.Symbol("f", positive=True)   # applied to the kernel
@@ -368,7 +368,8 @@ def _degrees(p, variant, cfg):
     if variant == "compressed":
         M_dict, L_dict = _keep_sets(p, symbols, M_dict, L_dict, source_order)[:2]
     elif variant == "planar":
-        M_dict, L_dict = _keep_sets_planar(p, symbols, source_order, field=cfg["field"])
+        M_dict, L_dict = _keep_sets_planar(p, symbols, source_order, field=cfg["field"],
+                                           in_plane=cfg["planar"] == "in-plane")
     return tuple([int(sum(n)) for n in sorted(d, key=d.get)] for d in (M_dict, L_dict))
 
 
@@ -382,7 +383,7 @@ def shader_specs(specs, cfg):
         m = _OPERATOR.fullmatch(name[len(cfg["prefix"]):])
         if kind == "gen" and m:
             variant = _VARIANTS[m[2] or ""]
-            args = dict(variant=variant, source_size=Nterms(cfg["source_order"]) - Nterms(cfg["source_order"] - 1))
+            args = dict(variant=variant, source_size=source_size(cfg["source_order"], cfg["planar"]))
             if m[1] == "P2P":
                 first = cfg["source_order"] + 1 + (not cfg["potential"])
                 scales = [first + (k > 0 and cfg["potential"]) for k in range(len(RHS))]

@@ -1,6 +1,6 @@
 # Spherical harmonics
 
-*`backend="spherical"`. The kernel 1/r, on the CPU. For charges and dipoles; with `dim=2`, charges only.*
+*`backend="spherical"`. The kernel 1/r, on the CPU. For charges and dipoles.*
 
 ## The idea
 

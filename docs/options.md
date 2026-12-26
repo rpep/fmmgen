@@ -14,12 +14,22 @@ What to compute, and how. Each combination is compiled once, and then kept.
 | `source_order` | 0 | 0 for charges, 1 for dipoles, 2 for quadrupoles, and so on |
 | `potential` | `True` | whether to compute the potential |
 | `field` | `True` | whether to compute the field. Without it a solve is faster |
-| `dim` | 3 | 2 for points in the plane z = 0. The kernel, and dipoles, stay three-dimensional. Cartesian, and spherical for charges |
+| `domain` | `Space()` | where the particles are: `fmmgen.Space()`, or `fmmgen.Plane()` for [points in a plane](guides/plane.md). Either can [repeat them](guides/periodic.md). See [below](#domains) |
 | `backend` | `"cartesian"` | or `"spherical"`, `"kernel-independent"`, `"interpolation"`, or one [of your own](adding-a-method.md). See [choosing a backend](guides/backends.md) |
 | `target` | `"cpu"` | or `"vulkan"`, for [a GPU](guides/gpu.md) |
 | `accurate` | `False` | on a GPU, a smaller error from single precision, for some time |
 
 Calling an `FMM` with positions and sources builds a tree and solves. It takes the options of `build` as well.
+
+(domains)=
+## `Space` and `Plane`
+
+`fmmgen.Space(...)` takes positions `(n, 3)`, and `fmmgen.Plane(...)` positions `(n, 2)`.
+
+| Option | Default | |
+|---|---|---|
+| `period` | none | distances at which to [repeat the sources](guides/periodic.md) along each axis, with `None` for an axis without copies |
+| `copies` | infinitely many | how many there are along each axis, an odd number |
 
 ## `FMM.build`
 
@@ -30,9 +40,6 @@ The tree, for one set of positions.
 | `theta` | 0.4 | the opening angle: smaller is more accurate and slower. Cartesian and spherical only |
 | `ncrit` | see below | most particles in a leaf. It changes the time much more than the error |
 | `targets` | the positions | [other points](guides/periodic.md) at which to evaluate |
-| `period` | none | distances at which to [repeat the sources](guides/periodic.md) along x, y and z, with `None` for an axis without copies |
-| `copies` | infinitely many | how many there are along each axis, an odd number |
-| `lattice_order` | from `order` | how accurately distant copies are added up, from 8 to 14 by default |
 
 By default `ncrit` is 64 for the Cartesian and spherical backends. The other two use 128 on the CPU, or 256 above order 8, and
 on the GPU pick what should be fastest for these positions.
@@ -77,7 +84,7 @@ These work with the Cartesian backend, and those marked * with the spherical one
 |---|---|---|
 | `potential`*, `field`* | `True` | what the operators compute. The spherical ones always include the potential |
 | `targets` | `("cpu",)` | with `"vulkan"` as well, also GPU shaders. This one the kernel-independent and interpolation backends have too. `"cuda"` on its own writes CUDA functions |
-| `planar`* | `False` | also write operators for points in the plane z = 0 |
+| `planar`* | `False` | also write operators for points in the plane z = 0. `"in-plane"`: the same for dipoles in it, which are then two numbers in every function |
 | `compress` | `False` | also write trace-free operators, with (p+1)² coefficients (1/r only, charges and dipoles) |
 | `include_dir`*, `src_dir`* | here | folders for the header and the sources. All backends |
 | `prefix`* | none | put before the name of every function, to use several sets in one program (C and C++) |

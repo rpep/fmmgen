@@ -250,8 +250,6 @@ def test_options_of_fmm(solver):
         fmm.build(x, theta=0.5)
     with pytest.raises(ValueError, match="Barnes-Hut"):
         fmm.build(x)(q, method="barnes-hut")
-    with pytest.raises(ValueError, match="dim=3"):
-        solver("laplace", dim=2)
 
 
 def test_double_precision_on_the_cpu(solver):

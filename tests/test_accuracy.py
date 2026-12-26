@@ -53,7 +53,8 @@ def test_errors_of_a_sample(system):
 
 def test_errors_with_targets_and_copies(system):
     x, q, _ = system
-    tree = fmmgen.FMM(6).build(x * (1, 1, 0.1), targets=x[:300] * (1, 1, 0.1) + (0, 0, 0.01), period=(2.2, 2.2))
+    tree = fmmgen.FMM(6, domain=fmmgen.Space(period=(2.2, 2.2))).build(
+        x * (1, 1, 0.1), targets=x[:300] * (1, 1, 0.1) + (0, 0, 0.01))
     e = tree.errors(q - q.mean())["field"]
     assert e.points == 300 and e.whole < 1e-3
 

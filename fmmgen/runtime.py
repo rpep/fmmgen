@@ -9,7 +9,7 @@
     phi, field = tree(charges)                   # ... and solve many times
 
     fmm.build(positions, targets=points)         # evaluate elsewhere than at the particles
-    fmm.build(positions, period=(1.0, 1.0))      # repeat the particles forever along x and y
+    fmmgen.FMM(order=6, domain=fmmgen.Plane())   # points in a plane, or repeated forever: see `fmmgen.domain`
 
     fmmgen.available_targets()                   # what this machine can run
 
@@ -18,6 +18,7 @@ compiler found on this machine, the first time a combination of kernel, order
 and options is used, so nothing is interpreted at run time. Libraries are
 cached per user (see `cache_directory`).
 """
+import copy
 import ctypes
 import functools
 import hashlib
@@ -39,6 +40,8 @@ import numpy as np
 import sympy as sp
 
 from .accuracy import at, errors_of, pick
+from .domain import Domain, Space
+from .kernel import shell_indices
 from .periodic import Lattice, _function, check_lattice
 
 __all__ = ["FMM", "Tree", "Target", "available_targets", "cache_directory"]
@@ -281,7 +284,7 @@ def _compile(d, kernel, near, options, cc, vulkan):
     with open(os.devnull, "w") as quiet, redirect_stdout(quiet):
         generate(kernel or _laplace(), options["order"], "operators", backend=options["backend"],
                  orders=[options["order"]], language="c++", source_order=options["source_order"],
-                 planar=options["dim"] == 2, src_dir=str(d), include_dir=str(d), manifest=False, **kw)
+                 planar=options["planar"], src_dir=str(d), include_dir=str(d), manifest=False, **kw)
 
     sources = [_cpp(n) for n in (backend.sources if grid else (*_SOURCES, "capi.cpp"))]
     flags = [*cc.flags, *backend.compile_flags(), f"-I{d}", f"-I{_cpp('tree.hpp').parent}",
@@ -392,7 +395,8 @@ class FMM:
     source_order: 0 for charges, 1 for dipoles, 2 for quadrupoles, ...
     potential, field: what to compute; the field is minus the gradient of the potential. Leaving one out saves time,
         most of all the field.
-    dim: 3, or 2 for points in the plane z = 0 (the kernel, and dipole moments, stay three-dimensional).
+    domain: `fmmgen.Space()`, or `fmmgen.Plane()` for points in the plane z = 0, which is faster. Either can repeat the
+        particles, `Plane(period=(Lx, Ly))`. See `fmmgen.domain`. The kernel is the same in both, three-dimensional.
     target: "cpu", or "vulkan" to run the expensive stages on a GPU in single precision.
     accurate: with target="vulkan", reduce the single precision error, at some cost in speed. It matters most for the
         field of particles that are much closer to each other than a leaf is wide, as on a surface.
@@ -410,8 +414,8 @@ class FMM:
     minutes, growing quickly with the order; after that they are loaded from `cache_directory()`.
     """
 
-    def __init__(self, order=6, kernel=None, *, source_order=0, potential=True, field=True, dim=3, target="cpu",
-                 accurate=False, backend="cartesian", far_kernel=None):
+    def __init__(self, order=6, kernel=None, *, source_order=0, potential=True, field=True, domain=Space(),
+                 target="cpu", accurate=False, backend="cartesian", far_kernel=None):
         from .backend import Problem, _is_laplace, backends
         from .kernel import Kernel
 
@@ -423,8 +427,8 @@ class FMM:
             near, kernel = kernel or _laplace(), far_kernel   # from here on, `kernel` is that of the expansions
             if near.expr.has(sp.I) or kernel.expr.has(sp.I):
                 raise ValueError("far_kernel is for real kernels")
-        if dim not in (2, 3):
-            raise ValueError("dim must be 2 or 3")
+        if not isinstance(domain, Domain):
+            raise TypeError("domain must be fmmgen.Space(...) or fmmgen.Plane(...)")
         if not (potential or field):
             raise ValueError("at least one of potential and field is needed")
         if order < source_order + 1:
@@ -439,8 +443,6 @@ class FMM:
             kernel = None
         self._method = backends()[backend]
         self._grid = self._method.driver == "grid"
-        if self._grid and dim != 3:
-            raise ValueError(f"backend='{backend}' needs dim=3")
         # What the generated code computes, which can be more than what is wanted
         computed = self._method.outputs(potential, field)
         problem = Problem(kernel or _laplace(), source_order, 1, *computed)
@@ -454,36 +456,51 @@ class FMM:
             if not status:
                 raise RuntimeError(f"target='vulkan' is not available: {status.detail}")
         self._method.compile_flags()   # raises if something is missing
-        self.order, self.kernel, self.source_order, self.dim = order, near or kernel, source_order, dim
+        self.order, self.kernel, self.source_order = order, near or kernel, source_order
+        self.domain = domain
         self._expanded = kernel
         self.potential, self.field, self.target, self.accurate = potential, field, target, accurate
         # The trace-free operators are the faster ones, where they exist.
-        self._compress = dim == 3 and self._method.compressed(problem)
+        self._compress = domain.dim == 3 and self._method.compressed(problem)
         self._columns = int(computed[0]) + 3 * int(computed[1])
         self.backend, self._complex = backend, kernel is not None and kernel.expr.has(sp.I)
         # A solver on a grid can leave out what is not wanted, and gives zeros for it.
         wanted = (potential, field) if self._grid else computed
-        options = dict(order=order, source_order=source_order, potential=wanted[0], field=wanted[1], dim=dim,
-                       compress=self._compress, backend=backend)
+        # The trees of the solvers on a grid are three-dimensional, and take points in the plane as they are.
+        # Charges have no part out of the plane, so they need no more than sources that lie in it.
+        self._in_plane = domain.dim == 2 and source_order == 0
+        planar = not self._grid and domain.dim == 2 and ("in-plane" if self._in_plane else True)
+        options = dict(order=order, source_order=source_order, potential=wanted[0], field=wanted[1],
+                       planar=planar, compress=self._compress, backend=backend)
         self._library = _library(kernel, near, options, target == "vulkan")
+        self._flat = None   # this solver for sources that lie in the plane, once there are any
+        self._flat_library = lambda: _library(kernel, near, {**options, "planar": "in-plane"}, target == "vulkan")
 
     @property
     def source_size(self):
         """Numbers per source: 1 for charges, 3 for dipoles, 6 for quadrupoles, ..."""
         return (self.source_order + 1) * (self.source_order + 2) // 2
 
-    def build(self, positions, *, targets=None, period=None, copies=None, theta=None, ncrit=None):
-        """Build a tree over `positions`, (n, dim), to solve for many sets of sources.
+    def _lie_flat(self, sources):
+        """Whether these are sources without components out of the plane."""
+        return (self.domain.dim == 2 and self.source_order > 0
+                and np.ndim(sources) == 2 and np.shape(sources)[1] == self.source_order + 1)
 
-        targets: (m, dim), points at which to evaluate instead of at the positions. A source exactly at one
+    def _for(self, sources):
+        """This solver, or the faster one for sources that lie in the plane, if they do and there is one."""
+        if self._grid or self._in_plane or not self._lie_flat(sources):
+            return self
+        if self._flat is None:
+            flat = copy.copy(self)
+            flat._library, flat._in_plane = self._flat_library(), True
+            self._flat = flat
+        return self._flat
+
+    def build(self, positions, *, targets=None, theta=None, ncrit=None):
+        """Build a tree over `positions`, (n, 3), or (n, 2) in a `Plane`, to solve for many sets of sources.
+
+        targets: points at which to evaluate instead of at the positions. A source exactly at one
         does not act on it.
-        period: repeat the sources at these distances along x, y and z, with None for axes without copies:
-        (1.0, 1.0) is a film, (None, None, 1.0) a wire. Results are for the original, or the targets.
-        copies: how many there are along each axis, odd as the original is in the middle; by default infinitely
-        many. That needs a kernel with a definite sum, which 1/r has in one or two dimensions but not in three,
-        where it depends on the shape of the whole. If the sum of the kernel itself diverges, as it does for
-        charges with 1/r, potentials are relative to a constant, which is 0 if the charges add up to 0.
-
         theta: opening angle, 0.4 by default; smaller is more accurate and slower. The kernel-independent
         and interpolation backends have none. ncrit: most particles in a leaf, by default 64. Those backends
         use 128 or 256 on the CPU, depending on the order, and on the GPU whatever should be fastest for these
@@ -492,11 +509,16 @@ class FMM:
         if self._grid and theta is not None:
             raise ValueError(f"the {self.backend} backend has no opening angle: change the order instead")
         return Tree(self, positions, 0.4 if theta is None else theta,
-                    ncrit or self._method.leaf_size(self.order, self.target), targets, period, copies)
+                    ncrit or self._method.leaf_size(self.order, self.target), targets)
 
     def __call__(self, positions, sources, **options):
         """Build a tree and solve once. See `build` and `Tree`."""
-        return self.build(positions, **options)(sources)
+        return self._for(sources).build(positions, **options)(sources)
+
+
+def _pad(x):
+    """A copy of points in the plane, or in space, with three coordinates."""
+    return np.pad(x, ((0, 0), (0, 3 - x.shape[1])))
 
 
 class Tree:
@@ -504,11 +526,12 @@ class Tree:
 
     _handle = None
 
-    def __init__(self, fmm, positions, theta, ncrit, targets=None, period=None, copies=None, lattice_order=None):
+    def __init__(self, fmm, positions, theta, ncrit, targets=None, lattice_order=None, warn=True):
         def points(values, name):
             x = np.ascontiguousarray(values, dtype=np.float64)
-            if x.ndim != 2 or x.shape[1] != fmm.dim:
-                raise ValueError(f"{name} must have shape (n, {fmm.dim}), not {x.shape}")
+            if x.ndim != 2 or x.shape[1] != fmm.domain.dim:
+                raise ValueError(f"{name} must have shape (n, {fmm.domain.dim}) in a {type(fmm.domain).__name__}, "
+                                 f"not {x.shape}")
             if len(x) == 0 or not np.isfinite(x).all():
                 raise ValueError(f"{name} must be finite, and there must be at least one")
             return x
@@ -516,14 +539,12 @@ class Tree:
         y = None if targets is None else points(targets, "targets")
         if not theta > 0 or ncrit < 0:
             raise ValueError("theta must be positive and ncrit at least 1")
-        if copies is not None and period is None:
-            raise ValueError("copies needs a period")
         self.fmm, self.size, self.targets = fmm, len(x), len(x if y is None else y)
-        self._built_from = x.copy(), None if y is None else y.copy(), theta, ncrit, period, copies   # for `errors`
-        self._lattice = None
-        if period is not None:
-            period, copies = check_lattice(period, copies, fmm.dim)
-            self._ends = [np.pad(p.copy(), ((0, 0), (0, 3 - fmm.dim))) for p in (x, x if y is None else y)]
+        self._built_from = x.copy(), None if y is None else y.copy(), theta, ncrit   # to build another one
+        self._lattice, self._lattice_order, self._flat = None, lattice_order, None
+        if fmm.domain.period is not None:
+            period, copies = check_lattice(fmm.domain.period, fmm.domain.copies, fmm.domain.dim)
+            self._ends = [_pad(p) for p in (x, x if y is None else y)]
             self._lattice = Lattice(fmm._expanded, fmm.source_order, *self._ends, period, copies,
                                     lattice_order or min(max(fmm.order + 4, 8), 14))
             y = x if y is None else y
@@ -533,13 +554,15 @@ class Tree:
         if not fmm._grid and np.unique(
                 x if y is None else np.concatenate([x, y]), axis=0, return_counts=True)[1].max() >= ncrit:
             raise ValueError("ncrit must exceed the number of particles at any one position")
-        y = np.empty((0, fmm.dim)) if y is None else y
+        if fmm._grid and fmm.domain.dim == 2:
+            x, y = _pad(x), None if y is None else _pad(y)
+        y = np.empty((0, x.shape[1])) if y is None else y
         handle = ctypes.c_void_p()
         gpu = 0 if fmm.target == "cpu" else 2 if fmm.accurate else 1
-        fmm._library.call("fmmgen_create", ctypes.byref(handle), fmm.dim, x, len(x), ncrit, fmm.order, theta,
+        fmm._library.call("fmmgen_create", ctypes.byref(handle), x.shape[1], x, len(x), ncrit, fmm.order, theta,
                           int(fmm._compress), gpu, y, len(y))
         self._handle = handle
-        if fmm.far_kernel is not None:
+        if fmm.far_kernel is not None and warn:
             self._check_far()
 
     def _check_far(self):
@@ -561,7 +584,7 @@ class Tree:
 
     def __call__(self, sources, method="fmm"):
         """Sum over the sources, (n,) or (n, source_size), at every position, leaving out self-interaction,
-        or at every target.
+        or at every target. In a `Plane`, dipoles that lie in it can be (n, 2), and quadrupoles (n, 3), which is faster.
 
         method: "fmm", "barnes-hut", or "direct" for the exact sum. The last two always run on the CPU.
         Of periodic copies, it adds up the closest exactly.
@@ -571,18 +594,32 @@ class Tree:
             raise ValueError(f"method must be one of {sorted(_METHODS)}")
         if method == "barnes-hut" and self.fmm._grid:
             raise ValueError(f"the {self.fmm.backend} backend has no Barnes-Hut method")
-        number = np.complex128 if self.fmm._complex else np.float64
+        fmm = self.fmm._for(sources)
+        if fmm is not self.fmm:
+            if self._flat is None:
+                x, y, theta, ncrit = self._built_from
+                self._flat = Tree(fmm, x, theta, ncrit, y, self._lattice_order, warn=False)
+            return self._flat(sources, method)
+        number = np.complex128 if fmm._complex else np.float64
         s = np.ascontiguousarray(sources, dtype=number)
-        size = self.fmm.source_size
-        if s.shape != (self.size, size) and not (size == 1 and s.shape == (self.size,)):
-            raise ValueError(f"sources must have shape ({self.size}, {size}), not {s.shape}")
-        s = s.reshape(self.size, -1)
+        flat, size = fmm._lie_flat(s), fmm.source_size
+        if s.shape != (self.size, size) and not (size == 1 and s.shape == (self.size,)) and not (
+                flat and len(s) == self.size):
+            also = f", or ({self.size}, {fmm.source_order + 1}) if they lie in the plane" * (
+                fmm.domain.dim == 2 and size > 1)
+            raise ValueError(f"sources must have shape ({self.size}, {size}){also}, not {s.shape}")
+        s = full = s.reshape(self.size, -1)
+        if flat:   # with the components out of the plane, which are 0
+            shell = shell_indices(3, fmm.source_order)
+            full = np.zeros((self.size, size), dtype=number)
+            full[:, [i for i, n in enumerate(shell) if n[2] == 0]] = s
+            s = s if fmm._in_plane else full
         out = np.zeros((self.targets, self.fmm._columns), dtype=number)
         near = s if self._lattice is None else np.tile(s, (len(self._lattice.near_shifts), 1))
         self.fmm._library.call("fmmgen_solve", self._handle, near.view(np.float64),
                                out.view(np.float64), _METHODS[method])
         if self._lattice is not None:
-            self._lattice.add(self.fmm._library.lib, *self._ends, s, out)
+            self._lattice.add(self.fmm._library.lib, *self._ends, full, out)
         if not self.fmm.field:
             return out[:, 0]
         if not self.fmm.potential:
@@ -600,9 +637,9 @@ class Tree:
 
     def _direct(self, sample, sources):
         """Direct sums at some of the points."""
-        x, y, theta, ncrit, period, copies = self._built_from
+        x, y, theta, ncrit = self._built_from
         points = (x if y is None else y)[sample]
-        return Tree(self.fmm, x, theta, ncrit, points, period, copies, 14)(sources, method="direct")
+        return Tree(self.fmm._for(sources), x, theta, ncrit, points, 14, warn=False)(sources, method="direct")
 
     def __del__(self):
         if self._handle:

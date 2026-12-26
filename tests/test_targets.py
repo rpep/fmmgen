@@ -14,6 +14,7 @@ from fmmgen.kernel import (Kernel, ewald_real, gaussian_screened_coulomb, helmho
 
 X, Y, Z = sp.symbols("x y z")
 ORDER = 4
+DOMAINS = {2: fmmgen.Plane(), 3: fmmgen.Space()}
 IDS = ["plain", "variants", "float", "yukawa", "jobs"]
 
 
@@ -96,7 +97,7 @@ KERNELS = {
 def test_gpu_matches_cpu(name):
     need("vulkan")
     dim = 2 if name == "plane" else 3
-    kw = dict(order=ORDER, kernel=KERNELS[name], source_order=int(name == "dipoles"), dim=dim)
+    kw = dict(order=ORDER, kernel=KERNELS[name], source_order=int(name == "dipoles"), domain=DOMAINS[dim])
     cpu, gpu = fmmgen.FMM(**kw), fmmgen.FMM(target="vulkan", accurate=True, **kw)
     x = lattice()[:, :dim]
     q = np.random.default_rng(1).uniform(-1, 1, (len(x), cpu.source_size))
@@ -124,13 +125,13 @@ def test_spherical_backend(dim):
     need("cpu")
     x = np.random.default_rng(0).uniform(-1, 1, (3000, dim))
     q = np.random.default_rng(1).uniform(-1, 1, 3000)
-    tree = fmmgen.FMM(order=10, dim=dim, backend="spherical").build(x)
+    tree = fmmgen.FMM(order=10, domain=DOMAINS[dim], backend="spherical").build(x)
     exact = tree(q, method="direct")
     for got, e in zip(tree(q), exact):
         assert error(got, e) < 1e-8
     assert error(tree(q, method="barnes-hut")[0], exact[0]) < 1e-3
-    assert error(fmmgen.FMM(order=3, dim=dim).build(x)(q, method="direct")[1], exact[1]) < 1e-12
-    only = fmmgen.FMM(order=10, dim=dim, backend="spherical", potential=False)(x, q)
+    assert error(fmmgen.FMM(order=3, domain=DOMAINS[dim]).build(x)(q, method="direct")[1], exact[1]) < 1e-12
+    only = fmmgen.FMM(order=10, domain=DOMAINS[dim], backend="spherical", potential=False)(x, q)
     assert only.shape == (3000, 3)
 
 

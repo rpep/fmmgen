@@ -26,6 +26,8 @@ import os
 
 import sympy as sp
 
+from .utils import source_size
+
 from .kernel import near_field
 
 __all__ = ["Problem", "Layout", "Manifest", "Backend", "CartesianBackend", "SphericalBackend",
@@ -149,6 +151,15 @@ def _is_laplace(kernel):
     return True
 
 
+def _layouts(backend, problem, orders, planar, variant="full"):
+    """Those of a variant for each order, with the sources of planar="in-plane" if it is that."""
+    if planar != "in-plane":
+        return {p: backend.layout(problem, p, variant).__dict__ for p in orders}
+    source = source_size(problem.source_order, planar) * problem.nchannels
+    return {p: {**backend.layout(problem, p, planar if variant == "planar" else variant).__dict__, "source": source}
+            for p in orders}
+
+
 class CartesianBackend(Backend):
     """Cartesian Taylor operators, with the fastest generator that applies to the kernel.
 
@@ -191,10 +202,11 @@ class CartesianBackend(Backend):
         source = len(shell_indices(k.dim, s)) * nch
         if variant == "full":
             return Layout(len(source_indices(k.dim, p, s)) * nch, nterms(k.dim, p - s) * nch, source, out)
-        if variant == "planar":
+        if variant in ("planar", "in-plane"):
             if k.dim != 3:
                 raise ValueError("planar variants need a three-dimensional kernel")
-            return Layout(*planar_sizes(k.dim, p, s, nch, problem.field), source, out)
+            return Layout(*planar_sizes(k.dim, p, s, nch, problem.field, variant == "in-plane",
+                                        k.profile is not None), source, out)
         if variant == "compressed":
             from .harmonic import Nkeep
 
@@ -208,7 +220,7 @@ class CartesianBackend(Backend):
         orders = list(orders) if orders is not None else list(range(problem.source_order + 1, order + 1))
         engine = self.engine(problem)
         variants = [v for v, wanted in (("compressed", compress), ("planar", planar)) if wanted]
-        layouts = {v: {p: self.layout(problem, p, v).__dict__ for p in orders} for v in variants}  # validates
+        layouts = {v: _layouts(self, problem, orders, planar, v) for v in variants}  # validates
         targets = options.pop("targets", ("cpu",))
         targets = [targets] if isinstance(targets, str) else list(targets)
         if engine == "laplace":
@@ -243,7 +255,7 @@ class CartesianBackend(Backend):
             files += [f"{name}_{f}.{ext[1]}" for f in functions]
         return Manifest(self.name, problem.kernel.name, language, orders, problem.source_order, problem.nchannels,
                         list(self.tiers), files, functions,
-                        {p: self.layout(problem, p).__dict__ for p in orders}, list(self.dependencies), prefix=prefix,
+                        _layouts(self, problem, orders, planar), list(self.dependencies), prefix=prefix,
                         options={"engine": engine, "compress": compress, "planar": planar, "targets": targets},
                         variants=layouts)
 
@@ -260,7 +272,8 @@ class SphericalBackend(Backend):
     Options: `m2l` ("plain" or "rotation"), `trunc` ("box" or "total"), `unroll`, `max_unroll`; see
     `fmmgen.sh.generate_sh_code`. Cartesian-only options (CSE, minpow, horner) are ignored.
 
-    `planar=True` also emits the planar variants (`S2Mxy_p` ...) for charges in the z = 0 plane: (p+1)(p+2)/2
+    `planar` also emits the planar variants (`S2Mxy_p` ...) for the z = 0 plane: for charges, and for dipoles with
+    "in-plane", (p+1)(p+2)/2
     coefficients per expansion, listed under `variants` in the manifest. There is no compressed variant, since
     the expansion is already trace-free: asking for one is an error.
     """
@@ -289,11 +302,9 @@ class SphericalBackend(Backend):
         if p < 1:
             raise ValueError("order must be >= 1")
         source, out = 3 if problem.source_order else 1, 4 if problem.field else 1
-        if variant == "planar":
-            if problem.source_order != 0 or not problem.field:
-                raise ValueError("the spherical planar variant is for charges, with the field")
-            return Layout((p + 1) * (p + 2) // 2, (p + 1) * (p + 2) // 2, 1, 4)
-        if variant != "full":
+        if variant in ("planar", "in-plane") and problem.field and (variant == "in-plane" or not problem.source_order):
+            return Layout((p + 1) * (p + 2) // 2, (p + 1) * (p + 2) // 2, source, out)
+        if variant not in ("full", "planar", "in-plane"):
             raise ValueError(f"the spherical backend has no {variant!r} variant")
         return Layout((p + 1) ** 2, (p + 1) ** 2, source, out)
 
@@ -313,10 +324,10 @@ class SphericalBackend(Backend):
         files = [os.path.basename(f) for f in [report["header"]] + report["sources"]]
         info = {"m2l": opts.get("m2l", "plain"), "trunc": opts.get("trunc", "box"), "unroll": report["unroll"],
                 "planar": planar, "rotation_table_size": {p: rot_size(p) for p in orders}}
-        variants = {"planar": {p: self.layout(problem, p, "planar").__dict__ for p in orders}} if planar else {}
+        variants = {"planar": _layouts(self, problem, orders, planar, "planar")} if planar else {}
         return Manifest(self.name, problem.kernel.name, language, orders, problem.source_order, 1,
                         list(self.tiers), files, report["functions"],
-                        {p: self.layout(problem, p).__dict__ for p in orders},
+                        _layouts(self, problem, orders, planar),
                         list(self.dependencies), prefix=prefix, options=info, variants=variants)
 
 

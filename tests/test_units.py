@@ -46,4 +46,5 @@ def test_lennard_jones_in_any_unit(unit, epsilon):
 
 def test_planar_yukawa():
     x = np.random.default_rng(0).uniform(-1, 1, (500, 2))
-    check(fmmgen.FMM(order=4, kernel=yukawa(2.0), dim=2), x, lambda r: np.where(np.isinf(r), 0, np.exp(-2 * r) / r))
+    fmm = fmmgen.FMM(order=4, kernel=yukawa(2.0), domain=fmmgen.Plane())
+    check(fmm, x, lambda r: np.where(np.isinf(r), 0, np.exp(-2 * r) / r))

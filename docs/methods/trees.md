@@ -1,8 +1,8 @@
 # Trees and traversal
 
 The particles go into a cube, which is split into eight, and each part again while it holds too many particles: `ncrit` or
-more in the free driver, more than `ncrit` in the grid one. Crowded regions get small cells and empty ones none. With `dim=2`
-it is a quadtree, for points in a plane.
+more in the free driver, more than `ncrit` in the grid one. Crowded regions get small cells and empty ones none. For points
+[in a plane](../guides/plane.md) the free driver uses a quadtree.
 
 What differs between the two drivers is how they decide which cells act on each other through expansions.
 

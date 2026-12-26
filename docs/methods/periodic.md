@@ -1,6 +1,6 @@
 # Periodic copies
 
-*`period=` and `copies=` of `FMM.build`, with every backend. [The guide](../guides/periodic.md) says how to use them.*
+*`period=` and `copies=` of a domain, `Space` or `Plane`, with every backend. [The guide](../guides/periodic.md) says how to use them.*
 
 ## The idea
 

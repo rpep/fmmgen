@@ -191,13 +191,15 @@ fmmgen.recommend(fmmgen.Problem(yukawa(1.0)), [4, 8])   # advice per order, neve
 The Cartesian backend picks the fastest generator that applies. The Laplace kernel 1/r in three
 dimensions goes through `generate_code` (harmonic-aware derivative tensors); every other kernel goes
 through `generate_kernel_code`. Both emit the same operators with the same array layouts, and the manifest
-records the choice as `options["engine"]`. Two variants are emitted alongside the full operators when asked
+records the choice as `options["engine"]`. These variants are emitted alongside the full operators when asked
 for, and listed with their layouts under `variants` in the manifest:
 
 - `planar=True` (any three-dimensional kernel): sources and targets confined to the z = 0 plane, with
   moments still full 3D. Operators `S2Mxy_p`, `M2Lxy_p`, ... , `P2Pxy`, `P2P_batchxy` take smaller arrays
   (n_z <= source order for the multipole array, n_z <= 1 for the local array, or 0 without the field). It is
   also an option of `generate_code` and `generate_kernel_code`, and so of vector and separable kernels.
+- `planar="in-plane"`: the same for moments in the plane too, so that n_z = 0 is enough. Every function, also the ones
+  not for the plane, takes sources without components out of it: two numbers for a dipole.
 - `compress=True` (the Laplace kernel only): trace-free operators `S2Mc_p`, ... with (p+1)^2 coefficients.
 
 With `far_kernel`, the direct sums, `P2P` and `P2P_batch`, use `kernel` and everything else uses `far_kernel`:
@@ -239,7 +241,7 @@ operators are impractical to generate. In our single-thread micro-benchmarks (wo
 random charges, a shared machine, timings good to about 20%) the Laplace Cartesian operators were faster at
 moderate accuracy, about 3e-4 and looser, and the spherical ones were the only way to 1e-6 and 1e-8, so use
 `fmmgen.recommend` as a starting point, not as a verdict, and measure on your own tree. `planar=True` works
-here too: for charges in the z = 0 plane the coefficients with n + |m| odd vanish, so the planar expansions hold
+here too: for charges in the z = 0 plane, and dipoles with `planar="in-plane"`, the coefficients with n + |m| odd vanish, so the planar expansions hold
 (p+1)(p+2)/2 entries, the O(p^4) operators do about a quarter of the work and the z field is exactly zero (the
 rotation-based M2L has no planar form, so `M2Lxy_p` is the plain sum). There is no compressed variant, since the
 expansion is already trace-free.

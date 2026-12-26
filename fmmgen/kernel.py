@@ -54,7 +54,9 @@ import sympy as sp
 from sympy import ring, ZZ
 from sympy.matrices.expressions.matexpr import MatrixElement
 
+from .generator import in_plane_sources
 from .printers import FunctionPrinter
+from .utils import check_planar, source_size
 
 __all__ = ["Kernel", "generate_kernel_code", "multi_indices", "Dref", "derivative_layers",
            "numeric_derivative_tensor", "power_law", "lennard_jones", "morse", "buckingham", "ewald_real",
@@ -784,19 +786,22 @@ def _dedupe_R(code):
 # with n_z <= 1 (n_z <= 0 without the field). The planar operators are the full operators restricted to
 # those entries, with z set to 0, so they are valid for any kernel.
 # ----------------------------------------------------------------------------
-def _planar_keep(dim, p, s, nch, field):
-    """Global indices of the multipole and local entries kept by the planar variants (channel-major)."""
+def _planar_keep(dim, p, s, nch, field, in_plane=False, even=True):
+    """Global indices of the multipole and local entries kept by the planar variants (channel-major).
+
+    in_plane: moments are in the plane too. even: the kernel is even in z, so that their field also is."""
     J, idx = source_indices(dim, p, s), multi_indices(dim, p - s)
-    zmax = 1 if field else 0
-    keep_m = [c * len(J) + j for c in range(nch) for n, j in sorted(J.items(), key=lambda t: t[1]) if n[-1] <= s]
+    zmax = 1 if field and not (in_plane and even) else 0
+    keep_m = [c * len(J) + j for c in range(nch) for n, j in sorted(J.items(), key=lambda t: t[1])
+              if n[-1] <= (0 if in_plane else s)]
     keep_l = [c * len(idx) + i for c in range(nch) for n, i in sorted(idx.items(), key=lambda t: t[1])
               if n[-1] <= zmax]
     return keep_m, keep_l
 
 
-def planar_sizes(dim, p, s, nch, field):
+def planar_sizes(dim, p, s, nch, field, in_plane=False, even=True):
     """(multipole, local) array lengths of the planar variants at order p."""
-    km, kl = _planar_keep(dim, p, s, nch, field)
+    km, kl = _planar_keep(dim, p, s, nch, field, in_plane, even)
     return len(km), len(kl)
 
 
@@ -929,7 +934,10 @@ def generate_kernel_code(
     planar: also emit the planar variants S2Mxy_p ... M2Pxy_p, P2Pxy and P2P_batchxy for sources and targets
     confined to the z = 0 plane (three dimensions; moments stay full 3D), valid for any kernel. They take the
     same arguments but smaller multipole and local arrays (n_z <= source_order, and n_z <= 1 with the
-    field, n_z <= 0 without): see FMMGEN_PLANAR_MULTIPOLESIZE and FMMGEN_PLANAR_LOCALSIZE, indexed by order.
+    field, n_z <= 0 without). With planar="in-plane", for
+    moments in the plane as well, they keep n_z = 0 only, if the kernel depends on just the distance, and every
+    function takes sources without z components, two numbers for a dipole: see FMMGEN_PLANAR_MULTIPOLESIZE and
+    FMMGEN_PLANAR_LOCALSIZE, indexed by order.
 
     targets: as in `generate_code`. "vulkan" needs three dimensions and one channel, and functions that GLSL
     has or `fmmgen.vulkan` adds.
@@ -944,6 +952,7 @@ def generate_kernel_code(
     """
     if planar and kernel.dim != 3:
         raise ValueError("planar variants need a three-dimensional kernel")
+    in_plane = check_planar(planar)
     if prefix and language == "fortran":
         raise ValueError("prefix is not supported for fortran output (its module name is the namespace)")
     if prefix and not prefix.replace("_", "a").isalnum():
@@ -964,6 +973,8 @@ def generate_kernel_code(
     orders = list(orders) if orders is not None else list(range(s + 1, order + 1))
     if min(orders) < s:
         raise ValueError("every order must be >= source_order")
+    shell = source_size(s, planar) if in_plane else len(shell_indices(dim, s))
+    even = kernel.profile is not None
     order = max(orders)
     start = min(orders)
     p = FunctionPrinter(language=language, debug=not CSE, cuda=cuda, minpow=64 if minpow is None else minpow)
@@ -972,11 +983,10 @@ def generate_kernel_code(
     if "vulkan" in targets:
         from . import vulkan
 
-        shaders = vulkan.KernelShaders(near, vars_, s, len(shell_indices(dim, s)), debug=not CSE)
+        shaders = vulkan.KernelShaders(near, vars_, s, shell, debug=not CSE)
     header, chunks = "", []  # chunks: (function name, code)
     if report is None:
         report = {}
-    shell = len(shell_indices(dim, s))
 
     def emit(opname, lhs, exprs, inputs, operator="+=", internal=None, **kw):
         nonlocal header
@@ -999,7 +1009,7 @@ def generate_kernel_code(
         Lq = sp.MatrixSymbol("L", nl * nch, 1)
         Ssym = sp.MatrixSymbol("S", shell * nch, 1)
         if planar:
-            keep_m, keep_l = _planar_keep(dim, q, s, nch, field)
+            keep_m, keep_l = _planar_keep(dim, q, s, nch, field, in_plane, even)
             Mxy, Lxy = sp.MatrixSymbol("M", len(keep_m), 1), sp.MatrixSymbol("L", len(keep_l), 1)
             all_rows = None  # outputs F keep every row
             in_m, in_l = {"M": (nm * nch, keep_m)}, {"L": (nl * nch, keep_l)}
@@ -1014,6 +1024,8 @@ def generate_kernel_code(
 
         if "S2M" in operators:
             ops = _ops_S2M(dim, vars_, q, s, nch)
+            if in_plane:
+                ops = in_plane_sources(ops, s, nch)
             emit(f"S2M_{q}", "M", ops, coords + [Ssym])
             if planar:
                 planar_emit("S2M", "M", ops, keep_m, {}, coords + [Ssym])
@@ -1058,6 +1070,8 @@ def generate_kernel_code(
 
     if "P2P" in operators:
         P2P = _ops_P2P(near, potential, field, s, nch, vars_)
+        if in_plane:
+            P2P = in_plane_sources(P2P, s, nch)
         emit("P2P", "F", P2P, coords + [sp.MatrixSymbol("S", shell * nch, 1)])
         head, code, _ = p.generate_batch(prefix + "P2P_batch", "F", sp.Matrix(P2P), [str(v) for v in vars_],
                                          shell * nch)
@@ -1082,12 +1096,12 @@ def generate_kernel_code(
     osize = ((1 if potential else 0) + (dim if field else 0)) * nch
     planar_tables = None
     if planar:  # indexed by order 0..order; 0 where the order is below the source order
-        sizes = [planar_sizes(dim, o, s, nch, field) if o >= s else (0, 0) for o in range(order + 1)]
+        sizes = [planar_sizes(dim, o, s, nch, field, in_plane, even) if o >= s else (0, 0) for o in range(order + 1)]
         planar_tables = ([a for a, _ in sizes], [b for _, b in sizes])
 
     if language == "fortran":
         body = "".join(code for _, code in chunks)
-        _write_fortran_kernel(p, body, name, orders, kernel, osize, src_dir or include_dir,
+        _write_fortran_kernel(p, body, name, orders, kernel, shell * nch, osize, src_dir or include_dir,
                               planar_sizes=planar_tables if planar else None)
         return report
 
@@ -1121,14 +1135,14 @@ def generate_kernel_code(
     return report
 
 
-def _write_fortran_kernel(p, body, name, orders, kernel, osize, out_dir, planar_sizes=None):
+def _write_fortran_kernel(p, body, name, orders, kernel, ssize, osize, out_dir, planar_sizes=None):
     order, start = max(orders), min(orders)
     out = [f"module {name}", "  implicit none", "  private", "  integer, parameter, public :: wp = kind(1.0d0)"]
     out += [
         f"  integer, parameter, public :: FMMGEN_MINORDER = {start}",
         f"  integer, parameter, public :: FMMGEN_MAXORDER = {order + 1}",
         f"  integer, parameter, public :: FMMGEN_DIM = {kernel.dim}",
-        "  integer, parameter, public :: FMMGEN_SOURCESIZE = 1",
+        f"  integer, parameter, public :: FMMGEN_SOURCESIZE = {ssize}",
         f"  integer, parameter, public :: FMMGEN_OUTPUTSIZE = {osize}",
         f"  logical, parameter, public :: FMMGEN_PLANAR = {'.true.' if planar_sizes else '.false.'}",
     ]
