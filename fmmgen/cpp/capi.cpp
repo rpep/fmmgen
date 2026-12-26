@@ -20,6 +20,13 @@
 
 namespace {
 
+// The operators for a tree in the plane: those of a two-dimensional kernel are made for it.
+#if defined FMMGEN_DIM && FMMGEN_DIM == 2
+constexpr FMMVariantKind kFlat = FMMVariantKind::Full;
+#else
+constexpr FMMVariantKind kFlat = FMMVariantKind::Planar;
+#endif
+
 struct Solver {
   virtual ~Solver() {}
   virtual void solve(const double *sources, double *out, int method) = 0;
@@ -80,8 +87,7 @@ int fmmgen_create(void **handle, int dim, const double *x, size_t n, size_t ncri
                   int compressed, int gpu, const double *targets, size_t m, char *error, size_t length) {
   return guarded(error, length, [&] {
     if (dim == 2)
-      *handle = static_cast<Solver *>(new TreeSolver<2>(x, n, ncrit, order, theta, FMMVariantKind::Planar, gpu,
-                                                         targets, m));
+      *handle = static_cast<Solver *>(new TreeSolver<2>(x, n, ncrit, order, theta, kFlat, gpu, targets, m));
     else
       *handle = static_cast<Solver *>(new TreeSolver<3>(
           x, n, ncrit, order, theta, compressed ? FMMVariantKind::Compressed : FMMVariantKind::Full, gpu, targets, m));

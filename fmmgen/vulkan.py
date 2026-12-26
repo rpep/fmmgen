@@ -47,6 +47,7 @@ import re
 import sympy as sp
 from sympy.matrices.expressions.matexpr import MatrixElement
 
+from .bessel import besselK0, besselK1, definitions, needed
 from .generator import _keep_sets, _keep_sets_planar
 from .printers import FunctionPrinter
 from .utils import generate_mappings, source_size
@@ -200,6 +201,7 @@ float errorFunctionC(float x) {
 }
 """,
 }
+_FUNCTIONS.update(definitions("glsl"))
 _FUNCTIONS["cosine"] = _FUNCTIONS["sine"].replace("float sine(", "float cosine(").replace(
     "int(turns) & 3", "(int(turns) + 1) & 3")
 _FUNCTIONS["errorFunction"] = _FUNCTIONS["errorFunctionC"] + """\
@@ -211,7 +213,8 @@ float errorFunction(float x) {
 }
 """
 _BUILT_IN = (sp.exp, sp.log, sp.tan, sp.asin, sp.acos, sp.atan, sp.sinh, sp.cosh, sp.tanh, sp.asinh, sp.acosh, sp.atanh,
-             sp.Abs, sp.sign, sp.floor, sp.ceiling, sp.Min, sp.Max, sp.sin, sp.cos, sp.erf, sp.erfc, sp.Piecewise)
+             sp.Abs, sp.sign, sp.floor, sp.ceiling, sp.Min, sp.Max, sp.sin, sp.cos, sp.erf, sp.erfc, sp.Piecewise,
+             besselK0, besselK1)
 
 
 def _functions(body):
@@ -460,8 +463,9 @@ class KernelShaders:
                 fh.write(text)
         functions = [f(f"{name}_{op}_constants") for (op, _), f in zip(self.texts, self.functions) if f]
         r = sp.Symbol("r", positive=True)
-        value = self.kernel.expr.subs({v: r / sp.sqrt(3) for v in self.kernel.variables})
+        value = self.kernel.expr.subs({v: r / sp.sqrt(self.kernel.dim) for v in self.kernel.variables})
         text = FunctionPrinter(language="c", debug=False, minpow=64).printer.doprint(value)
+        functions.append(needed(text, "c"))
         functions.append(f"static double {name}_size(double r) {{ return fabs({text}); }}")
         _write_header(os.path.join(out_dir, f"{name}_vulkan.h"), name, prefix,
                       [(p, v, f"{name}_{op}", md, ld, n) for p, v, op, md, ld, n in self.m2l],

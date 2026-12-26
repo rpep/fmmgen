@@ -7,14 +7,29 @@
 #if defined FMMGEN_SPHERICAL || defined FMMGEN_OWN_SIZES
 static size_t full_msize(size_t order) { return FMMGEN_MULTIPOLESIZE[order]; }
 static size_t full_lsize(size_t order) { return FMMGEN_LOCALSIZE[order]; }
+#elif defined FMMGEN_DIM && FMMGEN_DIM == 2
+static size_t full_msize(size_t order) { return (order + 1) * (order + 2) / 2 - FMMGEN_SOURCESIZE * FMMGEN_SOURCEORDER / 2; }
+static size_t full_lsize(size_t order) {
+  return (order - FMMGEN_SOURCEORDER + 1) * (order - FMMGEN_SOURCEORDER + 2) / 2;
+}
 #else
 static size_t full_msize(size_t order) { return Msize(order, FMMGEN_SOURCEORDER); }
 static size_t full_lsize(size_t order) { return Lsize(order, FMMGEN_SOURCEORDER); }
 #endif
 
+#if defined FMMGEN_DIM && FMMGEN_DIM == 2
+// The operators of a two-dimensional kernel have no z argument.
+template <void (*F)(double, double, double *, double *, int)>
+static void flat(double x, double y, double, double *a, double *b, int order) { F(x, y, a, b, order); }
+
+static const FMMVariant kFull = {
+    flat<S2M>, flat<M2M>, flat<M2L>, flat<L2L>, flat<L2P>, flat<M2P>, full_msize, full_lsize, "two-dimensional",
+};
+#else
 static const FMMVariant kFull = {
     S2M, M2M, M2L, L2L, L2P, M2P, full_msize, full_lsize, "uncompressed",
 };
+#endif
 
 #ifdef FMMGEN_COMPRESSED
 // The generated tables, rather than a local (order+1)*(order+1): the header is

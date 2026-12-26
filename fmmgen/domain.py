@@ -43,9 +43,10 @@ class Space(Domain):
 
 
 class Plane(Domain):
-    """The plane z = 0, with positions (n, 2). The kernel is the same as in space.
+    """A plane, with positions (n, 2). It is the domain of two-dimensional kernels, and for a three-dimensional one the
+    plane z = 0, where the kernel is the same as in space.
 
-    Dipoles, and higher sources, can have all of their components, (n, 3), or only those in the plane, (n, 2), which is
-    faster. `Plane(period=(Lx, Ly))` is an infinite film, and `Plane(period=(Lx, None))` a strip along x.
+    There, dipoles, and higher sources, can have all of their components, (n, 3), or only those in the plane, (n, 2),
+    which is faster. `Plane(period=(Lx, Ly))` is an infinite film, and `Plane(period=(Lx, None))` a strip along x.
     """
     dim = 2

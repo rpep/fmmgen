@@ -44,6 +44,12 @@ std::vector<Range> split(size_t n, double budget, uint32_t max_groups, Work work
   return out;
 }
 
+#if defined FMMGEN_DIM && FMMGEN_DIM == 2
+constexpr int kernel_dim = 2;
+#else
+constexpr int kernel_dim = 3;
+#endif
+
 uint32_t narrow(size_t v) {
   if (v > std::numeric_limits<uint32_t>::max()) throw std::runtime_error("problem too large for the Vulkan solver");
   return (uint32_t)v;
@@ -86,12 +92,13 @@ struct VulkanFMM<D>::Impl {
   void create(bool accurate) {
     const size_t nc = tree.cells.size(), np = tree.particles.size(), nt = tree.ntargets();
     narrow(std::max(np * FMMGEN_SOURCESIZE, nt * FMMGEN_OUTPUTSIZE));
-    const int variant = D == 2 ? FMMGEN_VK_PLANAR
+    const int flat = kernel_dim == 2 ? FMMGEN_VK_FULL : FMMGEN_VK_PLANAR;
+    const int variant = D == 2 ? flat
                         : std::strcmp(fmm->name, "harmonic-compressed") == 0 ? FMMGEN_VK_COMPRESSED : FMMGEN_VK_FULL;
     for (const auto &e : fmmgen_vulkan_m2l) if (e.variant == variant && e.order == (int)tree.order) op = &e;
     const FmmgenVulkanP2P *near = nullptr;
     for (const auto &e : fmmgen_vulkan_p2p)
-      if (e.variant == (D == 2 ? FMMGEN_VK_PLANAR : FMMGEN_VK_FULL) && (e.accurate != 0) == accurate) near = &e;
+      if (e.variant == (D == 2 ? flat : FMMGEN_VK_FULL) && (e.accurate != 0) == accurate) near = &e;
     if (!op || !near) throw std::runtime_error("no Vulkan shaders were generated for this order and variant");
     narrow(nc * std::max(op->msize, op->lsize));
     if (op->msize != fmm->msize(tree.order))
@@ -255,7 +262,7 @@ struct VulkanFMM<D>::Impl {
       for (size_t m = 0; m < t.ntargets(); m++)
         for (int k = 0; k < FMMGEN_OUTPUTSIZE; k++)
           t.Fm[FMMGEN_OUTPUTSIZE*m + k] = F.as<float>()[FMMGEN_OUTPUTSIZE*m + k]
-                                          * (FMMGEN_OUTPUTSIZE != 3 && k == 0 ? potential : field);
+                                          * (FMMGEN_OUTPUTSIZE % kernel_dim == 1 && k == 0 ? potential : field);
       evaluate_L2P<D>(t.cells, tx, ty, tz, t.Fm.data(), t.ncrit, t.order);
     }
     t.scatter_output(t.Fm.data(), out);

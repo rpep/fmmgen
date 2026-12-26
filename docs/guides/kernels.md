@@ -16,6 +16,8 @@ fmmgen, in `fmmgen.kernel`:
 | `ewald_real(alpha)` | $\text{erfc}(\alpha r)/r$ | the short-range part of an Ewald sum |
 | `gaussian_screened_coulomb(alpha)` | $\text{erf}(\alpha r)/r$ | charges that are spread out |
 | `softened_power(eps, a)` | $(r^2 + \epsilon^2)^{-a/2}$ | softened gravity, with a = 1 |
+| `laplace_2d()` | $-\log r$, in two dimensions | point vortices, parallel wires |
+| `yukawa_2d(k)` | $K_0(kr)$, in two dimensions | lines of charge in an electrolyte, vortices in a superconductor |
 
 ```python
 from fmmgen.kernel import lennard_jones
@@ -30,6 +32,7 @@ Which backends take them:
 | $1/r$ | yes | yes | yes | yes |
 | `yukawa`, `helmholtz_cos` | yes | no | yes | yes |
 | `helmholtz` | no | no | yes | no |
+| those of two dimensions | yes | no | no | no |
 | all others | yes | no | no | yes |
 
 Apart from the spherical backend, which has no GPU version, that holds for the CPU and the GPU alike.
@@ -40,6 +43,32 @@ A backend can also take a kernel that it does not support if that becomes one th
 Forces between particles that have parameters of their own, such as Lennard-Jones with a size for each atom, and kernels that are
 matrices, such as `stokeslet()` for viscous flow and `kelvin(nu)` for elastic solids, can be generated as code but not yet run
 from `fmmgen.FMM`. They are [further down](#per-particle-parameters-and-mixing-rules).
+
+## Kernels of two dimensions
+
+`laplace_2d()` and `yukawa_2d(k)` are for problems that are themselves flat, or the same all along a third axis, so that each
+particle stands for an infinitely long line. Positions are `(n, 2)`, dipoles and the field too, and quadrupoles `(n, 3)`: xx, xy
+and yy. `domain` is `fmmgen.Plane()` without asking for it:
+
+```python
+from fmmgen.kernel import laplace_2d, yukawa_2d
+
+phi, field = fmmgen.FMM(8, laplace_2d())(x, q)        # -log(r), and q r / r^2
+phi, field = fmmgen.FMM(8, yukawa_2d(2.0))(x, q)      # K0(2 r)
+```
+
+A kernel of your own is two-dimensional if it is written in x and y only, or with `Kernel.radial(..., dim=2)`. Most of the
+others above take `dim=2` as well, for the same formula in a plane. That is no other physics, and gives the same as the
+three-dimensional kernel with [`domain=fmmgen.Plane()`](plane.md), which has more backends.
+
+$K_0$ and its derivative $-K_1$ are modified Bessel functions. fmmgen writes them out in whichever language it generates, as not
+even all C++ compilers have them. They have a relative error below 3e-15 in double precision, and 2e-6 in the single precision
+of a GPU, where rounding of $kr$ itself adds to that for a large $kr$. Beyond $kr = 700$, or 80 on a GPU, they become 0.
+In kernels of your own, `sympy.besselk` of any integer order becomes these two.
+
+[Periodic copies](periodic.md) work too. A lattice in both directions has no
+definite sum for $-\log r$, unless you say how many `copies`. Along one axis its potential is relative to a constant, as it
+is for $1/r$.
 
 ## A simpler kernel far away
 

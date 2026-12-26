@@ -22,7 +22,15 @@ static inline double zc(const std::array<double, D> &centre) {
 // caller already has, exactly as every other operator call in this file
 // does via zc<D>()/Tree::body_z_zero, and is what every call site used
 // unconditionally before this existed.
-#ifdef FMMGEN_PLANAR
+#if defined FMMGEN_DIM && FMMGEN_DIM == 2
+// A two-dimensional kernel has no z arguments, and no planar operators apart from its own.
+template <int D>
+static inline void p2p_batch_dispatch(double tx, double ty, double,
+                                      const double *bx, const double *by, const double *,
+                                      const double *bS, size_t begin, size_t end, double *F) {
+  P2P_batch(tx, ty, bx, by, bS, begin, end, F);
+}
+#elif defined FMMGEN_PLANAR
 // Only the Laplace generator leaves the z arguments out; the others keep, and ignore, them.
 static inline void planar_batch(void (*batch)(double, double, const double *, const double *, const double *, size_t,
                                               size_t, double *),

@@ -47,6 +47,12 @@ class _LargeNumbers:
             return super()._print_Rational(expr)
         return self._print(sp.Float(expr, 17))
 
+    # Defined next to the generated code, by fmmgen.bessel.
+    def _print_besselK0(self, expr):
+        return f"{type(expr).__name__}({self._print(expr.args[0])})"
+
+    _print_besselK1 = _print_besselK0
+
 
 class _HalfPowers:
     """Prints powers like x**(-5/2) with sqrt: pow is slow, and keeps loops from being vectorised."""

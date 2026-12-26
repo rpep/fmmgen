@@ -27,7 +27,7 @@ All four [backends](backends.md) take them, on the CPU and, where they have one,
 
 This is about where things are, not about another physics. Two charges in a plane still act on each other with $1/r$, as they
 do in space. In a world that is itself two-dimensional, or for infinitely long parallel lines, it would be $\log r$. That is
-another kernel, which `FMM` does not have yet.
+another kernel, `laplace_2d()`: see [kernels of two dimensions](kernels.md#kernels-of-two-dimensions).
 
 ## Why it is cheaper
 
