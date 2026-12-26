@@ -16,8 +16,9 @@ using namespace kifmm;
 namespace {
 
 constexpr uint32_t NC = FMMGEN_KIFMM_COMPONENTS;
+constexpr uint32_t NQ = FMMGEN_KIFMM_SOURCES * NC;   // numbers per source
 constexpr uint32_t FAR_LEVEL = 2;            // cells of coarser levels all touch, so they need no expansion
-constexpr double PER_SUBMIT = 4e9;           // interactions: see P2P_PER_SUBMIT in vulkan_fmm.cpp
+constexpr double PER_SUBMIT = 4e9 / (1 + FMMGEN_KIFMM_SOURCE_ORDER);   // interactions: see P2P_PER_SUBMIT in vulkan_fmm.cpp
 constexpr size_t SPECTRUM_BYTES = 1u << 28;  // M2L runs in batches whose spectra fit in this
 
 // As the shaders declare them.
@@ -59,8 +60,8 @@ struct VulkanKIFMM::Impl {
   std::vector<Buffer> matrices;              // one per set of operators, as a device may not bind them all as one
   std::vector<Term> terms;
 
-  Impl(const double *x, size_t n, size_t ncrit, size_t order) {
-    try { create(x, n, ncrit, order); } catch (...) { release(); throw; }
+  Impl(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t m) {
+    try { create(x, n, ncrit, order, y, m); } catch (...) { release(); throw; }
   }
   ~Impl() { release(); }
 
@@ -154,13 +155,13 @@ struct VulkanKIFMM::Impl {
     }
   }
 
-  //! One command buffer per range of bodies with about PER_SUBMIT interactions, given those of a body of each leaf.
+  //! One command buffer per range of targets with about PER_SUBMIT interactions, given those of a target of each leaf.
   template <typename Body>
   void record_bodies(const std::vector<double> &cost, Body body) {
     size_t first = 0, last = 0;
     double work = 0.0;
     for (size_t row = 0; row < lists.leaves.size(); row++) {
-      const Span leaf = tree.cells[lists.leaves[row]].bodies;
+      const Span leaf = tree.cells[lists.leaves[row]].targets;
       for (last = leaf.begin; last < leaf.end;) {
         const double room = std::max(1.0, (PER_SUBMIT - work) / std::max(cost[row], 1.0));
         const size_t take = (size_t)std::min(room, (double)(leaf.end - last));
@@ -228,10 +229,10 @@ struct VulkanKIFMM::Impl {
 
   // -- the stages, in order ---------------------------------------------------------
 
-  void create(const double *x, size_t n, size_t ncrit, size_t order) {
+  void create(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t count) {
     for (const FmmgenKifmmOrder &o : fmmgen_kifmm_orders) if (o.order == (int)order) shaders = &o;
     if (!shaders) throw std::runtime_error("no kernel-independent shaders were generated for this order");
-    tree = build_octree(x, n, ncrit);
+    tree = build_octree(x, n, ncrit, y, count);
     const uint32_t surface = 6 * ((uint32_t)order - 1) * ((uint32_t)order - 1) + 2;
     lists = build_lists(tree, surface);
     const bool far = !lists.families.empty() || !lists.cells.empty() || !lists.far.values.empty();
@@ -245,16 +246,17 @@ struct VulkanKIFMM::Impl {
     pool = vk->make_pool(sets, 6 * sets);
     fence = vk->make_fence();
 
-    targets = buffer(16 * n, Memory::Upload);
+    const size_t nt = tree.target.size();
+    targets = buffer(16 * nt, Memory::Upload);
     for (uint32_t row = 0; row < lists.leaves.size(); row++) {
-      const Span bodies = tree.cells[lists.leaves[row]].bodies;
-      for (uint32_t m = bodies.begin; m < bodies.end; m++) {
-        for (int d = 0; d < 3; d++) targets.as<float>()[4 * (size_t)m + d] = (float)tree.body[m][d];
+      const Span span = tree.cells[lists.leaves[row]].targets;
+      for (uint32_t m = span.begin; m < span.end; m++) {
+        for (int d = 0; d < 3; d++) targets.as<float>()[4 * (size_t)m + d] = (float)tree.target[m][d];
         targets.as<uint32_t>()[4 * (size_t)m + 3] = row;
       }
     }
-    sources = buffer(4 * n * (3 + NC), Memory::Upload);
-    results = buffer(16 * n * NC, Memory::ReadBack);
+    sources = buffer(4 * n * (3 + NQ), Memory::Upload);
+    results = buffer(16 * nt * NC, Memory::ReadBack);
     if (far) {
       row_bytes = 4 * op->stride * NC;
       up = buffer(tree.cells.size() * row_bytes, Memory::Device);
@@ -294,10 +296,12 @@ struct VulkanKIFMM::Impl {
     compile(to_points, shaders->to_points, 6);
     compile(translate, shaders->translate, 4);
 
-    std::vector<uint32_t> far_leaves;
-    for (uint32_t c : lists.leaves) if (tree.cells[c].level >= FAR_LEVEL) far_leaves.push_back(c);
-    scratch_a = buffer(far_leaves.size() * row_bytes, Memory::Device);
-    scratch_b = buffer(far_leaves.size() * row_bytes, Memory::Device);
+    std::vector<uint32_t> far_leaves, target_leaves;
+    for (uint32_t c : lists.sources) if (tree.cells[c].level >= FAR_LEVEL) far_leaves.push_back(c);
+    for (uint32_t c : lists.leaves) if (tree.cells[c].level >= FAR_LEVEL) target_leaves.push_back(c);
+    const size_t rows = std::max(far_leaves.size(), target_leaves.size());
+    scratch_a = buffer(rows * row_bytes, Memory::Device);
+    scratch_b = buffer(rows * row_bytes, Memory::Device);
 
     // Particles to surfaces: S2M for each leaf, then P2L for the cells with an X list.
     std::vector<Patch> patches;
@@ -322,6 +326,10 @@ struct VulkanKIFMM::Impl {
       const float h = (float)tree.cells[c].h();
       up1[s].push_back({row, row, UP_FIRST, 1.0f});
       up2[s].push_back({c, row, UP_SECOND, h});
+    }
+    for (uint32_t row = 0; row < target_leaves.size(); row++) {
+      const uint32_t c = target_leaves[row], s = set_of(tree.cells[c].level);
+      const float h = (float)tree.cells[c].h();
       down1[s].push_back({row, c, DOWN_FIRST, 1.0f});
       down2[s].push_back({row, row, DOWN_SECOND, h});
     }
@@ -332,12 +340,11 @@ struct VulkanKIFMM::Impl {
       std::vector<Term> ups, downs;
       for (uint32_t c = tree.levels[level]; c < tree.levels[level + 1]; c++) {
         const OctreeCell &cell = tree.cells[c];
-        if (cell.leaf() || !cell.bodies.size()) continue;
+        if (cell.leaf()) continue;
         for (uint32_t o = 0; o < 8; o++) {
           const uint32_t child = cell.child + o;
-          const bool empty = !tree.cells[child].bodies.size();
-          ups.push_back({c, empty ? NONE : child, M2M + o, 1.0f});
-          if (!empty) downs.push_back({child, c, L2L + o, 1.0f});
+          if (cell.bodies.size()) ups.push_back({c, tree.cells[child].bodies.size() ? child : NONE, M2M + o, 1.0f});
+          if (tree.cells[child].targets.size()) downs.push_back({child, c, L2L + o, 1.0f});
         }
       }
       m2m.push_back(add_terms(ups, 8, set_of(level)));
@@ -400,7 +407,7 @@ struct VulkanKIFMM::Impl {
       use(c, to_points, l2p);
       Push push{};
       push.alpha = (float)OUTER;
-      dispatch(c, to_points, push, 0, tree.body.size());
+      dispatch(c, to_points, push, 0, tree.target.size());
     });
 
     if (!lists.far.values.empty()) {
@@ -473,14 +480,14 @@ struct VulkanKIFMM::Impl {
     const size_t n = tree.original.size();
     double most = 0.0;
     #pragma omp parallel for reduction(max:most)
-    for (size_t i = 0; i < n * NC; i++) most = std::max(most, std::abs(q[i]));
+    for (size_t i = 0; i < n * NQ; i++) most = std::max(most, std::abs(q[i]));
     if (most == 0.0) most = 1.0;
     float *const s = sources.as<float>();
     #pragma omp parallel for
     for (size_t m = 0; m < n; m++) {
-      float *to = s + m * (3 + NC);
+      float *to = s + m * (3 + NQ);
       for (int d = 0; d < 3; d++) to[d] = (float)tree.body[m][d];
-      for (uint32_t k = 0; k < NC; k++) to[3 + k] = (float)(q[NC * (size_t)tree.original[m] + k] / most);
+      for (uint32_t k = 0; k < NQ; k++) to[3 + k] = (float)(q[NQ * (size_t)tree.original[m] + k] / most);
     }
 
     // One submission per command buffer: the driver's time limit applies to each.
@@ -493,18 +500,19 @@ struct VulkanKIFMM::Impl {
     check(vkWaitForFences(vk->device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     check(vkResetFences(vk->device, 1, &fence), "vkResetFences");
 
-    // The shaders sum H G(H d) and minus its gradient with respect to d = r / H.
-    const double potential = most / tree.H, field = most / (tree.H * tree.H);
+    // The shaders sum H G(H d), and all derivatives are with respect to d = r / H.
+    const double potential = most * std::pow(tree.H, -1 - FMMGEN_KIFMM_SOURCE_ORDER), field = potential / tree.H;
     const float *const r = results.as<float>();
     #pragma omp parallel for
-    for (size_t m = 0; m < n; m++)
+    for (size_t m = 0; m < tree.target.size(); m++)
       for (uint32_t k = 0; k < 4; k++)
         for (uint32_t c = 0; c < NC; c++)
-          F[(4 * (size_t)tree.original[m] + k) * NC + c] = r[(m * NC + c) * 4 + k] * (k ? field : potential);
+          F[(4 * (size_t)tree.target_original[m] + k) * NC + c] = r[(m * NC + c) * 4 + k] * (k ? field : potential);
   }
 };
 
-VulkanKIFMM::VulkanKIFMM(const double *x, size_t n, size_t ncrit, size_t order) : impl(new Impl(x, n, ncrit, order)) {}
+VulkanKIFMM::VulkanKIFMM(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t m)
+    : impl(new Impl(x, n, ncrit, order, y, m)) {}
 VulkanKIFMM::~VulkanKIFMM() = default;
 void VulkanKIFMM::solve(const double *q, double *F) { impl->solve(q, F); }
 std::string VulkanKIFMM::device_name() const { return impl->vk->properties.deviceName; }

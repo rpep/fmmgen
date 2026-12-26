@@ -84,7 +84,7 @@ struct ListBuilder {
 
   ListBuilder(const Octree &t, uint32_t most) : tree(t), direct(most), around(find_neighbours(t)) {}
 
-  bool small(const OctreeCell &cell) const { return cell.bodies.size() <= direct; }
+  bool few(const Span &span) const { return span.size() <= direct; }
 
   //! Leaves that touch the parent but not the cell itself.
   void coarse(uint32_t c, std::vector<uint32_t> &out) const {
@@ -105,7 +105,7 @@ struct ListBuilder {
       stack.pop_back();
       const OctreeCell &other = tree.cells[b];
       if (!other.bodies.size()) continue;
-      if (!adjacent(other, cell) && !small(other)) lists.far.values.push_back(b);
+      if (!adjacent(other, cell) && !few(other.bodies)) lists.far.values.push_back(b);
       else if (other.leaf()) lists.near.values.push_back(b);
       else for (uint32_t o = 0; o < 8; o++) stack.push_back(other.child + o);
     }
@@ -126,21 +126,22 @@ struct ListBuilder {
   void build() {
     for (uint32_t c = 0; c < tree.cells.size(); c++) {
       const OctreeCell &cell = tree.cells[c];
-      if (!cell.bodies.size()) continue;
+      if (cell.leaf() && cell.bodies.size()) lists.sources.push_back(c);
+      if (!cell.targets.size()) continue;
       if (cell.leaf()) lists.leaves.push_back(c);
       else family(c);
-      if (!(cell.leaf() && small(cell))) coarse(c, lists.local.values);
+      if (!(cell.leaf() && few(cell.targets))) coarse(c, lists.local.values);
       if (lists.local.values.size() > lists.local.offsets.back()) {
         lists.cells.push_back(c);
         lists.local.end_row();
       }
     }
-    // Consecutive leaves must hold consecutive bodies, for work to be cut into ranges of bodies.
+    // Consecutive leaves must hold consecutive targets, for work to be cut into ranges of targets.
     std::sort(lists.leaves.begin(), lists.leaves.end(), [&](uint32_t a, uint32_t b) {
-      return tree.cells[a].bodies.begin < tree.cells[b].bodies.begin;
+      return tree.cells[a].targets.begin < tree.cells[b].targets.begin;
     });
     for (uint32_t c : lists.leaves) {
-      if (small(tree.cells[c])) coarse(c, lists.near.values);
+      if (few(tree.cells[c].targets)) coarse(c, lists.near.values);
       fine(c);
       lists.near.end_row();
       lists.far.end_row();
@@ -150,9 +151,30 @@ struct ListBuilder {
 
 }  // namespace
 
-Octree build_octree(const double *x, size_t n, size_t ncrit) {
-  if (n == 0 || n >= NONE) throw std::runtime_error("unsupported number of particles");
+namespace {
+
+//! Which cell of the deepest level each of n points is in, in order.
+std::vector<Keyed> sorted_keys(const double *x, size_t n, const double *centre, double H) {
+  std::vector<Keyed> keyed(n);
+  #pragma omp parallel for
+  for (size_t i = 0; i < n; i++) {
+    uint64_t key = 0;
+    for (int d = 0; d < 3; d++) {
+      const double at = 0.5 * ((x[3*i + d] - centre[d]) / H + 1.0) * (1 << MAX_LEVEL);
+      key |= spread_bits((uint64_t)std::min(std::max(at, 0.0), (1 << MAX_LEVEL) - 1.0)) << d;
+    }
+    keyed[i] = {key, (uint32_t)i};
+  }
+  radix_sort(keyed);
+  return keyed;
+}
+
+}  // namespace
+
+Octree build_octree(const double *x, size_t n, size_t ncrit, const double *y, size_t m) {
+  if (n == 0 || n >= NONE || (y && (m == 0 || m >= NONE))) throw std::runtime_error("unsupported number of particles");
   Octree tree;
+  tree.separate = y != nullptr;
   double low[3], high[3], centre[3], extent = 0.0;
   for (int d = 0; d < 3; d++) {
     low[d] = std::numeric_limits<double>::infinity();
@@ -161,44 +183,44 @@ Octree build_octree(const double *x, size_t n, size_t ncrit) {
       low[d] = std::min(low[d], x[3*i + d]);
       high[d] = std::max(high[d], x[3*i + d]);
     }
+    for (size_t i = 0; y && i < m; i++) {
+      low[d] = std::min(low[d], y[3*i + d]);
+      high[d] = std::max(high[d], y[3*i + d]);
+    }
     centre[d] = 0.5 * low[d] + 0.5 * high[d];
     extent = std::max(extent, high[d] - low[d]);
   }
   if (extent > 0.0) tree.H = 0.5 * extent * (1.0 + 1e-6);   // keeps every body strictly inside
 
-  std::vector<Keyed> keyed(n);
-  #pragma omp parallel for
-  for (size_t i = 0; i < n; i++) {
-    uint64_t key = 0;
-    for (int d = 0; d < 3; d++) {
-      const double at = 0.5 * ((x[3*i + d] - centre[d]) / tree.H + 1.0) * (1 << MAX_LEVEL);
-      key |= spread_bits((uint64_t)std::min(std::max(at, 0.0), (1 << MAX_LEVEL) - 1.0)) << d;
-    }
-    keyed[i] = {key, (uint32_t)i};
-  }
-  radix_sort(keyed);
+  const std::vector<Keyed> keyed = sorted_keys(x, n, centre, tree.H);
+  const std::vector<Keyed> target_keys = y ? sorted_keys(y, m, centre, tree.H) : std::vector<Keyed>();
 
   OctreeCell root;
   root.bodies.end = (uint32_t)n;
+  root.targets.end = (uint32_t)(y ? m : n);
   tree.cells.push_back(root);
   tree.levels = {0, 1};
   for (uint32_t level = 0; level < MAX_LEVEL; level++) {
     const uint32_t shift = 3 * (MAX_LEVEL - level - 1);
     for (uint32_t c = tree.levels[level]; c < tree.levels[level + 1]; c++) {
       const OctreeCell cell = tree.cells[c];
-      if (cell.bodies.size() <= ncrit) continue;
+      if ((size_t)cell.bodies.size() + (y ? cell.targets.size() : 0) <= ncrit) continue;
       tree.cells[c].child = (uint32_t)tree.cells.size();
-      uint32_t begin = cell.bodies.begin;
+      uint32_t begin = cell.bodies.begin, first = cell.targets.begin;
       for (uint32_t octant = 0; octant < 8; octant++) {
         OctreeCell child;
         child.level = level + 1;
         child.parent = c;
         for (int d = 0; d < 3; d++) child.ijk[d] = 2 * cell.ijk[d] + ((octant >> d) & 1);
-        const auto end = std::partition_point(
-            keyed.begin() + begin, keyed.begin() + cell.bodies.end,
-            [&](const Keyed &k) { return ((k.key >> shift) & 7) <= octant; });
-        child.bodies = {begin, (uint32_t)(end - keyed.begin())};
+        const auto part = [&](const std::vector<Keyed> &keys, uint32_t from, uint32_t to) {
+          const auto end = std::partition_point(keys.begin() + from, keys.begin() + to,
+                                                [&](const Keyed &k) { return ((k.key >> shift) & 7) <= octant; });
+          return Span{from, (uint32_t)(end - keys.begin())};
+        };
+        child.bodies = part(keyed, begin, cell.bodies.end);
         begin = child.bodies.end;
+        child.targets = y ? part(target_keys, first, cell.targets.end) : child.bodies;
+        first = child.targets.end;
         tree.cells.push_back(child);
       }
     }
@@ -208,15 +230,25 @@ Octree build_octree(const double *x, size_t n, size_t ncrit) {
 
   tree.original.resize(n);
   tree.body.resize(n);
+  tree.target_original.resize(target_keys.size());
+  tree.target.resize(target_keys.size());
   #pragma omp parallel for schedule(dynamic, 64)
   for (size_t c = 0; c < tree.cells.size(); c++) {
     const OctreeCell &cell = tree.cells[c];
     if (!cell.leaf()) continue;
-    for (uint32_t m = cell.bodies.begin; m < cell.bodies.end; m++) {
-      const uint32_t i = tree.original[m] = keyed[m].index;
-      for (int d = 0; d < 3; d++)
-        tree.body[m][d] = (x[3*(size_t)i + d] - centre[d]) / tree.H - cell.centre(d);
-    }
+    const auto place = [&](const double *at, const std::vector<Keyed> &keys, Span span, std::vector<uint32_t> &original,
+                           std::vector<std::array<double, 3>> &offset) {
+      for (uint32_t k = span.begin; k < span.end; k++) {
+        const uint32_t i = original[k] = keys[k].index;
+        for (int d = 0; d < 3; d++) offset[k][d] = (at[3*(size_t)i + d] - centre[d]) / tree.H - cell.centre(d);
+      }
+    };
+    place(x, keyed, cell.bodies, tree.original, tree.body);
+    if (y) place(y, target_keys, cell.targets, tree.target_original, tree.target);
+  }
+  if (!y) {
+    tree.target_original = tree.original;
+    tree.target = tree.body;
   }
   return tree;
 }

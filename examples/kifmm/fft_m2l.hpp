@@ -215,7 +215,7 @@ public:
         for (uint32_t t = 0; t < b.targets; t++) {
           const OctreeCell &parent = tree.cells[families[b.target + t].parent];
           for (uint32_t o = 0; o < 8; o++) {
-            if (!tree.cells[parent.child + o].bodies.size()) continue;
+            if (!tree.cells[parent.child + o].targets.size()) continue;
             for (size_t k = 0; k < nf; k++) {
               const Pair &from = target_spectra[(k / LANES * b.targets + t) * 8 + o];
               s.re[k] = from.re[k % LANES];

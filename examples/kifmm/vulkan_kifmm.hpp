@@ -3,7 +3,7 @@
 #include <memory>
 #include <string>
 
-/*! \brief Kernel-independent FMM for charges, with every stage of a solve on a GPU.
+/*! \brief Kernel-independent FMM for charges or multipoles, with every stage of a solve on a GPU.
 
     Cells are represented by densities on a surface around them instead of by
     the coefficients of an expansion, so all it needs of a kernel are its values.
@@ -14,12 +14,14 @@
 class VulkanKIFMM {
 public:
   //! x: three coordinates per particle; ncrit: most particles in a leaf; order: 2 or more.
-  VulkanKIFMM(const double *x, size_t n, size_t ncrit, size_t order);
+  //! y: m points at which to evaluate, instead of at the particles.
+  VulkanKIFMM(const double *x, size_t n, size_t ncrit, size_t order, const double *y = nullptr, size_t m = 0);
   ~VulkanKIFMM();
   VulkanKIFMM(const VulkanKIFMM &) = delete;
   VulkanKIFMM &operator=(const VulkanKIFMM &) = delete;
 
-  //! Potential, then the three components of the field, per particle. With a complex kernel every
+  //! q: FMMGEN_KIFMM_SOURCES values per particle, one for charges, three for dipoles; F: potential, then the
+  //! three components of the field. With a complex kernel every
   //! number, in q as well as F, is a pair: real part, imaginary part.
   void solve(const double *q, double *F);
   std::string device_name() const;

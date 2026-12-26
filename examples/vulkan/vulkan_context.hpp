@@ -21,7 +21,7 @@ inline void check(VkResult r, const char *what) {
 constexpr uint32_t LOCAL_SIZE = 64;   // local_size_x of the generated shaders
 
 // Push constants. zero is there for the P2P shaders: see `opaque` in them.
-struct Range { uint32_t first, last, zero; };
+struct Range { uint32_t first, last, zero, separate; };   // separate: P2P has targets of its own
 
 enum class Memory {
   Upload,    // written by the CPU, read by the GPU

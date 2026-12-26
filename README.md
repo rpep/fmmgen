@@ -100,6 +100,41 @@ three-dimensional [kernel](#other-kernels), such as `fmmgen.kernel.yukawa(1.0)`,
 `source_order=1` dipoles. Compiled libraries are kept in the user's cache directory, or in
 `FMMGEN_CACHE_DIR`.
 
+### Other points, and periodic systems
+
+Both of these work with every backend, on the CPU and the GPU:
+
+```python
+# Evaluate at other points than the particles. A source exactly at one does not act on it.
+phi, field = fmm.build(x, targets=points)(q)
+
+# A film: repeat the particles forever at distances Lx and Ly along x and y.
+phi, field = fmm.build(x, period=(Lx, Ly))(q)
+
+# A wire along z, and an array of 11 x 5 dots of which `x` is the one in the middle.
+fmm.build(x, period=(None, None, Lz))
+fmm.build(x, period=(Lx, Ly), copies=(11, 5))
+```
+
+An infinite lattice needs a sum that does not depend on how one goes to infinity. For 1/r, and so for charges
+and for dipoles in magnetostatics, that is so in one or two dimensions. In three, the result depends on the shape of
+the sample far away, so `period` with three distances is an error unless `copies` makes it finite; kernels that decay
+faster, like Yukawa or Lennard-Jones, can repeat in all three. Potentials of charges with 1/r are relative to a
+constant, which is 0 if they add up to 0. Fields have no such freedom.
+
+Give each particle once: not on both of two opposite faces that touch when repeated. Copies that are closer than about
+the size of the sample are added to the tree, at most 8 for a film that is as long as it is wide, but more if it is
+much longer in one direction than its period in another. All others, however many, go through one small grid
+(`fmmgen/periodic.py`). They limit the relative accuracy to about 5e-6 at order 4, 2e-7 at 6 and 1e-9 at 10 and above. Solving
+for 100,000 dipoles at order 6 takes, in ms on an M2 Pro:
+
+| | no copies | infinite film, gap of 1% | infinite, gap as wide as the sample |
+|---|---|---|---|
+| Cartesian, CPU | 191 | 253 | 220 |
+| kernel-independent, CPU | 77 | 213 | 102 |
+| Cartesian, GPU | 16 | 49 | 37 |
+| kernel-independent, GPU | 8 | 41 | 30 |
+
 ### Choosing a backend
 
 `FMM(..., backend=...)` chooses how a group of particles is represented:
@@ -108,7 +143,7 @@ three-dimensional [kernel](#other-kernels), such as `fmmgen.kernel.yukawa(1.0)`,
 |---|---|---|---|
 | `"cartesian"` (default) | any | charges, dipoles, ... | CPU, GPU |
 | `"spherical"` | Laplace | charges | CPU |
-| `"kernel-independent"` | Laplace, Yukawa, Helmholtz | charges | CPU, GPU |
+| `"kernel-independent"` | Laplace, Yukawa, Helmholtz | charges, dipoles, ... | CPU, GPU |
 | `"interpolation"` | any real one | charges, dipoles, ... | CPU |
 
 Times for one solve and relative errors of the field, for 100000 random charges in a cube on an M2 Pro (8+4 CPU
@@ -126,6 +161,15 @@ cores, 19 GPU cores), with the best of the `ncrit` values tried:
 | interpolation, CPU | 6 | 46 ms, 1e-5 | 77 ms, 1e-5 |
 | interpolation, CPU | 8 | 88 ms, 4e-7 | 125 ms, 6e-7 |
 | interpolation, CPU | 12 | 121 ms, 2e-9 | 335 ms, 2e-9 |
+
+For 100000 random dipoles or quadrupoles (`source_order=1` or `2`), with the larger error of the potential and the field:
+
+| Backend | Order | Laplace, dipoles | Laplace, quadrupoles | Yukawa, dipoles |
+|---|---|---|---|---|
+| Cartesian, CPU | 6 | 276 ms, 3e-6 | 641 ms, 5e-8 | 878 ms, 2e-6 |
+| kernel-independent, CPU | 6 | 83 ms, 3e-6 | 103 ms, 2e-7 | 125 ms, 3e-6 |
+| Cartesian, GPU, `accurate=True` | 6 | 25 ms, 3e-6 | 37 ms, 4e-7 | 50 ms, 2e-6 |
+| kernel-independent, GPU | 6 | 9 ms, 8e-6 | 11 ms, 5e-6 | 10 ms, 6e-6 |
 
 The order means something different for each, so compare errors. `accurate` belongs to the Cartesian backend.
 
@@ -163,7 +207,8 @@ phi, field = waves(x, q + 0j)      # exp(i k r) / r: complex charges and results
 This is a different method, which represents each cell by densities on a surface around it ([Ying, Biros and Zorin,
 2004](https://github.com/rpep/fmmgen/blob/master/REFERENCES.md)) and does M2L by FFT. `order` is the number of points along an edge of that surface. On the CPU it runs from 2 to
 16, in double precision, and each step gains about a digit: 6 gives about 1e-6 and 16 about 1e-13. On a GPU every
-stage runs there, in single precision, and it stops at 10; errors level off at about 1e-6, which order 6 reaches.
+stage runs there, in single precision, and it stops at 10; errors level off at about 1e-6, which order 6 reaches. In
+strongly clustered points they can be 1e-5 to 1e-4, more so for higher multipoles.
 
 Helmholtz is for low frequencies: at order 6 the error was 1e-5 to 3e-5 with 3 wavelengths across the domain, and 1% to
 2% with 6; order 8 gave 1e-4 or better for the latter. Building a tree also computes translation matrices, for each

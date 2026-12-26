@@ -3,7 +3,8 @@
 A cell is represented by densities on a cube around it that reproduce its potential, instead of
 by the coefficients of an expansion (Ying, Biros and Zorin, J. Comput. Phys. 196, 591, 2004).
 All that needs of the kernel is its value, so the shaders here are the same for every kernel
-except for one function, which is printed from the SymPy expression. M2L is a convolution
+except for one function, which is printed from the SymPy expression, and another for sources that are
+not charges: the potential of a multipole satisfies the same equation as that of a charge. M2L is a convolution
 between two such cubes, and is done by FFT.
 
 `write_kifmm` writes {name}_kifmm.h, which has the kernel as a C function in double precision. That
@@ -33,6 +34,7 @@ import re
 
 import sympy as sp
 
+from .kernel import shell_indices
 from .printers import CCodePrinter, GLSLCodePrinter
 
 MIN_ORDER = 2
@@ -96,16 +98,80 @@ def _statements(exprs, names, printer, kind):
     return lines + [f"  {n} = {printer.doprint(e)};" for n, e in zip(names, reduced)]
 
 
-def _glsl_kernel(kernel):
-    value, slope = _scaled(kernel)
-    exprs = [_reciprocal(sp.expand(e)) for e in value + slope]
-    # sin and cos of the same angle come from one call.
+def _source_exprs(kernel, source_order):
+    """Potential and field of one source, for the kernel s G(s r): four expressions, or eight with every real
+    part followed by its imaginary part for a complex kernel.
+
+    The numbers S[i] of a source multiply the derivatives D_m G, |m| = source_order, as in the Cartesian
+    operators. With f_0 = G and f_(k+1) = f_k' / r, those are sums of polynomials P_k(x) f_k. To stay within
+    the range of a float for close pairs, they are written in terms of the direction e = x / r and
+    h_k = r^(2k) f_k, which like the kernel is about 1/r, times a power of u = 1/r."""
+    e = sp.symbols("ex ey ez")
+    shell = sorted(shell_indices(3, source_order).items(), key=lambda item: item[1])
+    parts = len(_scaled(kernel)[0])
+
+    def differentiate(polynomials, d):
+        out = [sp.diff(p, e[d]) for p in polynomials] + [sp.Integer(0)]
+        for k, p in enumerate(polynomials):
+            out[k + 1] += p * e[d]
+        return out
+
+    def contract(part):
+        total = [sp.Integer(0)] * (source_order + 1)
+        for m, i in shell:
+            term = [sp.Symbol(f"S[{parts * i + part}]")]
+            for d in range(3):
+                for _ in range(m[d]):
+                    term = differentiate(term, d)
+            total = [a + b for a, b in zip(total, term)]
+        potential = total + [sp.Integer(0)]
+        return [potential] + [[-p for p in differentiate(total, d)] for d in range(3)]
+
+    f = _s * kernel.profile.subs(sp.Symbol("R", positive=True), _s * _r)
+    h = []
+    for k in range(source_order + 2):
+        re_, im = sp.expand(_r ** (2 * k) * f).as_real_imag()
+        h.append([sp.powsimp(sp.expand(v)) for v in ((re_, im) if parts == 2 else (re_,))])
+        f = sp.expand(sp.diff(f, _r) / _r)
+    q = [contract(part) for part in range(parts)]
+    out = []
+    for row in range(4):
+        power = _u ** (source_order + (row > 0))
+        re_ = sum(q[0][row][k] * h[k][0] for k in range(source_order + 2))
+        if parts == 1:
+            out.append(power * re_)
+        else:
+            out.append(power * (re_ - sum(q[1][row][k] * h[k][1] for k in range(source_order + 2))))
+            out.append(power * sum(q[0][row][k] * h[k][1] + q[1][row][k] * h[k][0] for k in range(source_order + 2)))
+    return out
+
+
+def _with_phases(exprs, printer):
+    """(lines, exprs): sin and cos of the same angle come from one call."""
     angles = sorted({f.args[0] for e in exprs for f in e.atoms(sp.sin, sp.cos)}, key=str)
-    printer = GLSLCodePrinter(minpow=64)
-    n, lines = len(value), []
+    lines = []
     for i, a in enumerate(angles):
         lines.append(f"  vec2 phase{i} = unitPhase({printer.doprint(a)});")
         exprs = [e.subs({sp.cos(a): sp.Symbol(f"phase{i}.x"), sp.sin(a): sp.Symbol(f"phase{i}.y")}) for e in exprs]
+    return lines, exprs
+
+
+def _glsl_sources(kernel, source_order):
+    if source_order == 0:
+        return _CHARGES
+    printer = GLSLCodePrinter(minpow=64)
+    lines, exprs = _with_phases([_reciprocal(e) for e in _source_exprs(kernel, source_order)], printer)
+    parts = len(exprs) // 4
+    names = [f"total[{i}]" for i in range(len(exprs))]
+    return (_MULTIPOLES.replace("@NUMBERS@", str(len(shell_indices(3, source_order)) * parts))
+            .replace("@POTENTIAL@", "\n".join(lines + _statements(exprs[:parts], names, printer, "float")))
+            .replace("@FIELD@", "\n".join(lines + _statements(exprs, names, printer, "float"))))
+
+
+def _glsl_kernel(kernel):
+    value, slope = _scaled(kernel)
+    printer, n = GLSLCodePrinter(minpow=64), len(value)
+    lines, exprs = _with_phases([_reciprocal(sp.expand(e)) for e in value + slope], printer)
     names = ["value", "slope"] if n == 1 else ["value.x", "value.y", "slope.x", "slope.y"]
     only_value = lines + _statements(exprs[:n], names[:n], printer, "float")
     return _KERNEL.replace("@VALUE@", "\n".join(only_value)).replace(
@@ -118,22 +184,35 @@ def vectorisable(code):
     return code, _C_MATH if uses else ""
 
 
-def _c_kernel(kernel):
+def _c_sources(kernel, source_order):
+    exprs = _source_exprs(kernel, source_order)
+    body = "\n".join(_statements([_reciprocal(e) for e in exprs], [f"out[{i}]" for i in range(len(exprs))],
+                                 CCodePrinter(minpow=64), "double"))
+    return ("/* Potential and field at (x, y, z), r from a source, for the kernel s G(s r). */\n"
+            "static inline void fmmgen_kifmm_source(double x, double y, double z, double r, double s,\n"
+            "                                       const double *S, double *out) {\n"
+            f"  const double u = 1.0 / r, ex = x*u, ey = y*u, ez = z*u;\n{body}\n"
+            "  (void)s; (void)ex; (void)ey; (void)ez;\n}\n")
+
+
+def _c_kernel(kernel, source_order):
     value, slope = _scaled(kernel)
     names = [f"value[{i}]" for i in range(len(value))] + [f"slope[{i}]" for i in range(len(value))]
     body = "\n".join(_statements(value + slope, names, CCodePrinter(minpow=64), "double"))
     body, helpers = vectorisable(body)
+    sources, more = vectorisable(_c_sources(kernel, source_order))
+    helpers = helpers or more
     return (helpers +
             "/* s G(s r), and minus its derivative over r: real part, then the imaginary part if there is one. */\n"
             f"static inline void fmmgen_kifmm_kernel(double r, double s, double *value, double *slope) {{\n{body}\n"
-            "  (void)s;\n}\n")
+            "  (void)s;\n}\n\n" + sources)
 
 
 def surface_points(p):
     return 6 * (p - 1) ** 2 + 2
 
 
-def _shaders(kernel, p):
+def _shaders(kernel, p, source_order):
     """{shader: GLSL} for order p, or for P2P if p is None."""
     components = len(_scaled(kernel)[0])
     n = surface_points(p) if p else 0
@@ -144,10 +223,11 @@ def _shaders(kernel, p):
                  f"const uint SURFACE = {n}u;  // surface points in total",
                  f"const uint STRIDE = {(n + 3) // 4 * 4}u;   // rounded up, for vec4 access"]
     head = "\n".join(head) + "\n" + _COMMON
-    if not p:
-        return {"P2P": head + _glsl_kernel(kernel) + _P2P}
     particles, m2l = head + _glsl_kernel(kernel), head + _M2L_COMMON
-    return {"P2S": particles + _P2S, "S2P": particles + _S2P, "translate": head + _TRANSLATE,
+    sources = particles + _glsl_sources(kernel, source_order)
+    if not p:
+        return {"P2P": sources + _P2P}
+    return {"P2S": sources + _P2S, "S2P": particles + _S2P, "translate": head + _TRANSLATE,
             "forward": m2l + _FORWARD, "product": m2l + _PRODUCT, "inverse": m2l + _INVERSE}
 
 
@@ -156,7 +236,7 @@ def output_files(name, orders, targets):
     return shaders * ("vulkan" in targets) + [f"{name}_kifmm.h"]
 
 
-def write_kifmm(kernel, name, orders, out_dir, targets=("cpu",)):
+def write_kifmm(kernel, name, orders, out_dir, targets=("cpu",), source_order=0):
     """Write the header for `kernel`, and the shaders if targets has "vulkan". Returns the file names."""
     c = helmholtz_constant(kernel)
     most = min(MAX_ORDER[t] for t in targets)
@@ -170,9 +250,9 @@ def write_kifmm(kernel, name, orders, out_dir, targets=("cpu",)):
             os.remove(os.path.join(out_dir, old))
     texts = {}
     if "vulkan" in targets:
-        texts[f"{name}_KI_P2P"] = _shaders(kernel, None)["P2P"]
+        texts[f"{name}_KI_P2P"] = _shaders(kernel, None, source_order)["P2P"]
         for p in orders:
-            texts.update({f"{name}_KI_{s}_{p}": t for s, t in _shaders(kernel, p).items()})
+            texts.update({f"{name}_KI_{s}_{p}": t for s, t in _shaders(kernel, p, source_order).items()})
     for stem, text in texts.items():
         with open(os.path.join(out_dir, f"{stem}.comp"), "w") as fh:
             fh.write(text)
@@ -181,9 +261,11 @@ def write_kifmm(kernel, name, orders, out_dir, targets=("cpu",)):
     out = [f"#ifndef {guard}", f"#define {guard}", "/* Generated by fmmgen: see fmmgen/kifmm.py. */",
            "#include <math.h>", "#include <stddef.h>", "#include <stdint.h>", "#include <string.h>", "",
            f"#define FMMGEN_KIFMM_COMPONENTS {len(_scaled(kernel)[0])}  /* 1 for a real kernel, 2 for a complex one */",
+           f"#define FMMGEN_KIFMM_SOURCES {len(shell_indices(3, source_order))}  /* values per source */",
+           f"#define FMMGEN_KIFMM_SOURCE_ORDER {source_order}",
            f"#define FMMGEN_KIFMM_HOMOGENEOUS {int(is_homogeneous(kernel))}",
            f"#define FMMGEN_KIFMM_DECAY {decay_rate(c)!r}  /* a, where the kernel falls off as exp(-a r) */", "",
-           _c_kernel(kernel)]
+           _c_kernel(kernel, source_order)]
     if texts:
         out += _embedded(name, orders, texts)
     out += ["#endif", ""]
@@ -293,15 +375,9 @@ _KERNEL = """\
 layout(constant_id = 0) const float s = 1.0;  // the root cell's half-width
 
 #if COMPLEX
-struct Source { float x; float y; float z; float re; float im; };
 #define FIELD mat2x4  // real and imaginary parts of (potential, field)
-vec3 position(Source q) { return vec3(q.x, q.y, q.z); }
-VALUE charge(Source q) { return vec2(q.re, q.im); }
 #else
-#define Source vec4
 #define FIELD vec4    // potential, field
-vec3 position(Source q) { return q.xyz; }
-VALUE charge(Source q) { return q.w; }
 #endif
 
 // cos and sin. Vulkan only promises an absolute error of 2^-11 for its own; these polynomials
@@ -364,6 +440,65 @@ FIELD field(vec3 d, VALUE q) {
 
 """
 
+_CHARGES = """\
+#if COMPLEX
+struct Source { float x; float y; float z; float re; float im; };
+vec3 position(Source q) { return vec3(q.x, q.y, q.z); }
+VALUE charge(Source q) { return vec2(q.re, q.im); }
+#else
+#define Source vec4
+vec3 position(Source q) { return q.xyz; }
+VALUE charge(Source q) { return q.w; }
+#endif
+VALUE sourcePotential(vec3 d, Source q) { return potential(d, charge(q)); }
+FIELD sourceField(vec3 d, Source q) { return field(d, charge(q)); }
+
+"""
+
+# See _source_exprs.
+_MULTIPOLES = """\
+const uint NUMBERS = @NUMBERS@u;
+struct Source { float x; float y; float z; float moments[NUMBERS]; };
+vec3 position(Source q) { return vec3(q.x, q.y, q.z); }
+
+VALUE sourcePotential(vec3 d, Source q) {
+  float r2 = dot(d, d);
+  if (r2 == 0.0) return ZERO;
+  float u = inversesqrt(r2), r = r2 * u, ex = d.x * u, ey = d.y * u, ez = d.z * u;
+  float S[NUMBERS] = q.moments;
+#if COMPLEX
+  float total[2];
+#else
+  float total[1];
+#endif
+@POTENTIAL@
+#if COMPLEX
+  return vec2(total[0], total[1]);
+#else
+  return total[0];
+#endif
+}
+
+FIELD sourceField(vec3 d, Source q) {
+  float r2 = dot(d, d);
+  if (r2 == 0.0) return FIELD(0.0);
+  float u = inversesqrt(r2), r = r2 * u, ex = d.x * u, ey = d.y * u, ez = d.z * u;
+  float S[NUMBERS] = q.moments;
+#if COMPLEX
+  float total[8];
+#else
+  float total[4];
+#endif
+@FIELD@
+#if COMPLEX
+  return mat2x4(total[0], total[2], total[4], total[6], total[1], total[3], total[5], total[7]);
+#else
+  return vec4(total[0], total[1], total[2], total[3]);
+#endif
+}
+
+"""
+
 _P2P = """\
 // Near field: one invocation per target, looping over its leaf's source blocks.
 layout(push_constant) uniform Push { uint first; uint last; } pc;
@@ -386,7 +521,7 @@ void main() {
     vec3 local = x + vec3(block.shiftX, block.shiftY, block.shiftZ);
     for (uint s = block.begin; s < block.end; ++s) {
       Source source = sources[s];
-      sum += field(local - position(source), charge(source));
+      sum += sourceField(local - position(source), source);
     }
   }
   results[t] += sum;
@@ -418,7 +553,7 @@ void main() {
     vec3 local = offset + vec3(block.shiftX, block.shiftY, block.shiftZ);
     for (uint s = block.begin; s < block.end; ++s) {
       Source source = sources[s];
-      sum += potential(local - position(source), charge(source));
+      sum += sourcePotential(local - position(source), source);
     }
   }
   check[item.row * STRIDE + k] += sum;
