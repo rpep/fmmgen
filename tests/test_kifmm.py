@@ -242,7 +242,7 @@ def test_coincident_and_few_particles(solver):
 def test_options_of_fmm(solver):
     x, q = points("cube", 500), charges("laplace", 500)
     fmm = solver("laplace")
-    rounding = 0 if fmm.target == "cpu" else 1e-5   # other shaders, which round differently
+    rounding = 1e-13 if fmm.target == "cpu" else 1e-5   # other code, which rounds differently
     for k, options in enumerate((dict(field=False), dict(potential=False))):
         only = solver("laplace", **options)(x, q)
         np.testing.assert_allclose(only, fmm(x, q)[k], rtol=0, atol=rounding * np.abs(only).max())

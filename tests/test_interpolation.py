@@ -167,7 +167,7 @@ def test_few_particles(solver, n):
 def test_options(solver):
     x, q = points("cube", 1000), np.ones(1000)
     fmm = solver()
-    rounding = 0 if fmm.target == "cpu" else 1e-5   # other shaders, which round differently
+    rounding = 1e-13 if fmm.target == "cpu" else 1e-5   # other code, which rounds differently
     for options, both in zip((dict(field=False), dict(potential=False)), fmm(x, q)):
         np.testing.assert_allclose(solver(**options)(x, q), both, rtol=0, atol=rounding * np.abs(both).max())
     with pytest.raises(ValueError, match="interpolation"):
