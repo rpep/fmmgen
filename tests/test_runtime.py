@@ -17,6 +17,7 @@ N = 3000
 def cache(tmp_path_factory):
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("FMMGEN_CACHE_DIR", str(tmp_path_factory.mktemp("cache")))
+        mp.setattr(runtime, "_LIBRARIES", {})   # other tests may have loaded some from another directory
         yield
 
 
