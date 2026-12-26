@@ -30,6 +30,7 @@ cython = ["Cython>=0.29.32", "setuptools>=68"]
 
 [project.urls]
 Homepage = "https://github.com/rpep/fmmgen"
+Documentation = "https://rpep.dev/fmmgen/"
 Issues = "https://github.com/rpep/fmmgen/issues"
 Paper = "https://arxiv.org/abs/2005.12351"
 
@@ -41,6 +42,12 @@ dev = [
     "pre-commit>=4",
     "setuptools>=68",
     "Cython>=0.29.32",
+]
+docs = [
+    "sphinx>=8,<10",
+    "myst-parser[linkify]>=4",
+    "furo",
+    "sphinx-copybutton",
 ]
 
 [build-system]

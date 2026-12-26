@@ -6,6 +6,7 @@ What each part of fmmgen is based on. The implementations are its own.
 
 - Barnes, J., & Hut, P. (1986). A hierarchical O(N log N) force-calculation algorithm. *Nature*, 324, 446-449. https://doi.org/10.1038/324446a0
 - Greengard, L., & Rokhlin, V. (1987). A fast algorithm for particle simulations. *Journal of Computational Physics*, 73(2), 325-348. https://doi.org/10.1016/0021-9991(87)90140-9
+- Carrier, J., Greengard, L., & Rokhlin, V. (1988). A fast adaptive multipole algorithm for particle simulations. *SIAM Journal on Scientific and Statistical Computing*, 9(4), 669-686. https://doi.org/10.1137/0909044 - the four lists of an adaptive tree.
 - Beatson, R., & Greengard, L. (1997). A short course on fast multipole methods. In *Wavelets, Multilevel Methods and Elliptic PDEs*, Oxford University Press, ISBN 0 19 850190 0.
 - Dehnen, W. (2002). A hierarchical O(N) force calculation algorithm. *Journal of Computational Physics*, 179(1), 27-42. https://doi.org/10.1006/jcph.2002.7026 - the traversal of pairs of cells.
 

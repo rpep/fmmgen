@@ -125,20 +125,18 @@ FK = "fk"  # name of the univariate-derivative array in generated code
 class Kernel:
     """A translation-invariant kernel G(r), r = target - source.
 
-    Parameters
-    ----------
-    expr : sympy expression in `variables` (and `params`).
-    variables : tuple of symbols; its length is the dimension (1, 2 or 3).
+    expr: sympy expression in `variables` (and `params`).
+    variables: tuple of symbols; its length is the dimension (1, 2 or 3).
         Defaults to the free symbols x, y, z that appear, in that order.
-    params : {symbol or name: number}. Numerical values are baked into the
+    params: {symbol or name: number}. Numerical values are baked into the
         generated code (regenerate to change them).
-    pde : {multi-index: coefficient} describing  sum c_a d^a G = 0  (r != 0).
+    pde: {multi-index: coefficient} describing  sum c_a d^a G = 0  (r != 0).
         The highest degree in the last variable must occur in exactly one term,
         with all other terms of that degree lower, and no term may have higher
         total order than the pivot. It is verified numerically at construction.
-    derivs : callable hook, see the module docstring.
-    method : "auto" (default), "recurrence", "faa" or "symbolic".
-    radial_derivs : optional callable kmax -> [f_0..f_kmax] (sympy in the radial
+    derivs: callable hook, see the module docstring.
+    method: "auto" (default), "recurrence", "faa" or "symbolic".
+    radial_derivs: optional callable kmax -> [f_0..f_kmax] (sympy in the radial
         symbol), the univariate derivatives f^(k)(s) of the profile in s = R^2,
         for kernels whose naive derivatives cancel catastrophically (see
         `_stable_erf_derivs`). Default: differentiate the profile symbolically.
@@ -900,10 +898,12 @@ def generate_kernel_code(
 
     Emits, for every p in `orders` (default source_order+1..order): S2M_p,
     M2M_p, M2L_p, L2L_p, L2P_p, M2P_p; plus P2P and P2P_batch, and order-dispatch
-    wrappers. Argument lists match the Laplace operators (dimension permitting):
+    wrappers. Argument lists match the Laplace operators (dimension permitting)::
+
         S2M_p(x,y,z, S, M)         M2M_p(x,y,z, M, Ms)    M2L_p(x,y,z, M, L)
         L2L_p(x,y,z, L, Ls)        L2P_p(x,y,z, L, F)     M2P_p(x,y,z, M, F)
         P2P(x,y,z, S, F)           P2P_batch(tx,ty,tz, sx,sy,sz, S, begin, end, F)
+
     F holds [phi, -dphi/dx_i...] (potential and/or field).
 
     `order` is the highest order emitted. FMMGEN_MAXORDER in the header is one more, an exclusive bound as in
@@ -1234,8 +1234,10 @@ def helmholtz_cos(k=1.0, dim=3, **kw):
 
     Low-frequency Helmholtz only (k D up to about 4 across a box): the Cartesian
     expansion loses accuracy as the box grows in wavelengths. For a complex source
-    q = a + i b, Re/Im of the potential are
+    q = a + i b, Re/Im of the potential are::
+
         Re = cos * a - sin * b,   Im = cos * b + sin * a
+
     so generate each of `helmholtz_cos` and `helmholtz_sin` with nchannels=2
     (channels a and b), which shares each derivative tensor between the channels.
     """

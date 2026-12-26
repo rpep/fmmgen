@@ -35,3 +35,4 @@ examples/operators*.comp
 examples/operators_vulkan.h
 *.comp.inc
 examples/.vulkan-*
+docs/_build/
