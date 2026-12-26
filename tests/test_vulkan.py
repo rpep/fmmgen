@@ -18,7 +18,7 @@ import fmmgen
 from fmmgen.kernel import Kernel, yukawa
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
-UNKNOWN = Kernel.radial(sp.besselk(0, sp.Symbol("r", positive=True)), sp.Symbol("r", positive=True))
+UNKNOWN = Kernel.radial(sp.besselj(0, sp.Symbol("r", positive=True)), sp.Symbol("r", positive=True))
 OPTIONS = dict(CSE=True, minpow=11, harmonic_derivs=True, language="c++")
 
 
