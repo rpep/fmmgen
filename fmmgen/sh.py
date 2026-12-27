@@ -474,6 +474,7 @@ static void sh_m2l_rot_apply(int p, int total, const double *Dt, const double *M
     for (int i = 0; i < (p + 1) * (p + 1); i++) c[i] = SH_SB[i] * M[i];
     sh_rot_apply_blocks(p, D, c, cm, 0);
     rp[0] = 1.0;
+    cl[0] = 0.0;   /* compilers do not see that the loop below always sets it */
     for (int k = 1; k <= p + 1; k++) rp[k] = rp[k - 1] * rinv;
     for (int j = 0; j <= p; j++)
         for (int i = j * j; i < (j + 1) * (j + 1); i++) cm[i] *= rp[j + 1];
