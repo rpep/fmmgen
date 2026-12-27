@@ -227,8 +227,6 @@ def compile_code(folder, language):
     ids=["laplace", "any kernel", "spherical", "unrolled"])
 def test_exported_code(tmp_path, backend, kernel, options, language):
     """Dipoles through the operators as they are written, for the plane and compressed too."""
-    if backend == "spherical" and language == "fortran":
-        pytest.skip("C and C++ only")
     expr = KERNELS[kernel][1]
     p = 6
     man = fmmgen.generate(Kernel(expr, X), p, "ops", orders=[p], backend=backend, source_order=1, gradient=True,

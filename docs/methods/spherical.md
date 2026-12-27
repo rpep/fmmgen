@@ -64,7 +64,6 @@ operators of the same order. That is why it is more accurate at the same order, 
 ## Limits
 
 - Only the kernel 1/r.
-- No Fortran.
 - Orders to 16 on the GPU. Single precision gains nothing from about 8 on.
 
 ## Where it is

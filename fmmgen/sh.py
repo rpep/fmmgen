@@ -1042,13 +1042,16 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
 
     targets: with "vulkan", also write shaders for the GPU, up to order 16: see `fmmgen.sh_vulkan`.
 
+    language: "c", "c++", or "fortran" for a module <name>.f90. That is always straight-line code, whatever `unroll`
+    is, and only the names without an order are public.
+
     split: with unroll=True, write each unrolled operator to its own file, <name>_<operator>.c (or .cpp), so that
     make -j can compile them in parallel; <name>.c keeps the rest. Ignored with a warning for loop code, which is
     one small file that compiles quickly.
 
     Returns a report dict (paths, orders, functions, generated size)."""
-    if language not in ("c", "c++"):
-        raise ValueError("language must be 'c' or 'c++'")
+    if language not in ("c", "c++", "fortran"):
+        raise ValueError("language must be 'c', 'c++' or 'fortran'")
     if m2l not in ("rotation", "plain"):
         raise ValueError("m2l must be 'rotation' or 'plain'")
     if trunc not in ("box", "total"):
@@ -1062,6 +1065,11 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
     targets = [targets] if isinstance(targets, str) else list(targets)
     if not targets or set(targets) - {"cpu", "vulkan"}:
         raise ValueError("targets must be 'cpu', 'vulkan' or both")
+    if language == "fortran":
+        if prefix or split or "vulkan" in targets:
+            raise NotImplementedError("Fortran output of the spherical backend has no prefix, split or Vulkan shaders "
+                                      "(write those with C or C++)")
+        unroll = True
     in_plane = check_planar(planar)
     half = planar and field and (source_order == 0 or in_plane)   # whether half of the entries are 0, and left out
     if orders is not None:
@@ -1078,6 +1086,17 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
         raise ValueError(
             f"unroll=True with p up to {pmax} > max_unroll={max_unroll}: straight-line code grows like p^5 "
             "(see fmmgen/sh.py); use unroll=False or raise max_unroll explicitly")
+    if language == "fortran":
+        from .sh_fortran import write_sh_fortran
+
+        out_dir = src_dir or include_dir or "."
+        os.makedirs(out_dir, exist_ok=True)
+        orders = orders or list(range(pmin, pmax + 1))
+        path, public = write_sh_fortran(name, orders, out_dir, m2l, trunc, source_order, field, gradient, planar, half,
+                                        near_kernel)
+        text = open(path).read()
+        return {"shaders": [], "header": path, "source": path, "sources": [], "orders": orders, "unroll": True,
+                "functions": public, "lines": text.count("\n"), "bytes": len(text)}
     if split and not unroll:
         logger.warning("split is ignored for the spherical backend's loop code (unroll=False)")
         split = False

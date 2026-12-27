@@ -161,8 +161,6 @@ def direct_sum_function(folder, language, name):
 @pytest.mark.parametrize("backend,name,source_order", [
     ("cartesian", "softened", 0), ("cartesian", "erf", 1), ("cartesian", "lennard-jones", 1), ("spherical", "erf", 0)])
 def test_generated_code(tmp_path, backend, name, source_order, language):
-    if backend == "spherical" and language == "fortran":
-        pytest.skip("this backend writes no Fortran")
     kernel, far = KERNELS[name]
     texts = []
     cases = {"a": dict(kernel=kernel, far_kernel=far), "b": dict(kernel=far), "c": dict(kernel=kernel)}

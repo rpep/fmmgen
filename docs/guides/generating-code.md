@@ -1,13 +1,13 @@
 # Generating code
 
 `fmmgen.FMM` generates, compiles and runs everything for you. To use the operators in a program of your own, write them to
-files instead, in C, C++, Fortran 90, Vulkan compute shaders or CUDA. Only the Cartesian operators, for any kernel, come in
+files instead, in C, C++, Fortran 90, Vulkan compute shaders or CUDA. The Cartesian operators, for any kernel, come in
 all of these:
 
 | Backend | C and C++ | Fortran 90 | Vulkan | CUDA |
 |---|---|---|---|---|
 | Cartesian | yes | yes | M2L and P2P | yes, not yet run on a GPU |
-| spherical | yes | no | M2L and P2P | no |
+| spherical | yes | yes | M2L and P2P | no |
 | kernel-independent | the kernel, for the solver in `examples/kifmm` | no | all stages | no |
 | interpolation | the kernel, for the solver in `examples/kifmm` | no | all stages | no |
 
