@@ -18,7 +18,7 @@ import fmmgen
 from fmmgen.kernel import Kernel, yukawa
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
-UNKNOWN = Kernel.radial(sp.besselk(0, sp.Symbol("r", positive=True)), sp.Symbol("r", positive=True))
+UNKNOWN = Kernel.radial(sp.besselj(0, sp.Symbol("r", positive=True)), sp.Symbol("r", positive=True))
 OPTIONS = dict(CSE=True, minpow=11, harmonic_derivs=True, language="c++")
 
 
@@ -71,7 +71,7 @@ def test_stale_shaders_are_removed(tmp_path):
     (dict(targets=("cpu", "cuda")), ValueError),
     (dict(targets="vulkan"), ValueError),
     (dict(targets=("cpu", "vulkan"), language="fortran"), NotImplementedError),
-    (dict(targets=("cpu", "vulkan"), kernel=yukawa(1.0, dim=2, pde=None)), NotImplementedError),
+    (dict(targets=("cpu", "vulkan"), kernel=yukawa(1.0, dim=1)), NotImplementedError),
     (dict(targets=("cpu", "vulkan"), kernel=UNKNOWN), NotImplementedError),
 ])
 def test_unsupported_requests_write_nothing(tmp_path, kw, error):

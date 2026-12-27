@@ -47,6 +47,17 @@ class _LargeNumbers:
             return super()._print_Rational(expr)
         return self._print(sp.Float(expr, 17))
 
+    def _factor(self, expr):
+        """As one factor of a product: in parentheses if it is a sum or anything else that needs them."""
+        text = self._print(expr)
+        return f"({text})" if expr.is_Add or expr.is_Mul or expr.is_Number and expr.is_negative else text
+
+    # Defined next to the generated code, by fmmgen.bessel.
+    def _print_besselK0(self, expr):
+        return f"{type(expr).__name__}({self._print(expr.args[0])})"
+
+    _print_besselK1 = _print_besselK0
+
 
 class _HalfPowers:
     """Prints powers like x**(-5/2) with sqrt: pow is slow, and keeps loops from being vectorised."""
@@ -70,11 +81,11 @@ class CCodePrinter(_LargeNumbers, _HalfPowers, C99Base):
         if self.minpow:
             n = integral_exponent(expr.exp)
             if n is not None and 0 < n <= self.minpow:
-                base = self._print(expr.base)
+                base = self._factor(expr.base)
                 return "(" + "*".join([base] * n) + ")"
 
             elif n is not None and -self.minpow <= n < 0:
-                base = self._print(expr.base)
+                base = self._factor(expr.base)
                 return "(1 / (" + "*".join([base] * abs(n)) + "))"
             else:
                 return super()._print_Pow(expr)
@@ -91,11 +102,11 @@ class CXXCodePrinter(_LargeNumbers, _HalfPowers, CXX11Base):
         if self.minpow:
             n = integral_exponent(expr.exp)
             if n is not None and 0 < n <= self.minpow:
-                base = self._print(expr.base)
+                base = self._factor(expr.base)
                 return "(" + "*".join([base] * n) + ")"
 
             elif n is not None and -self.minpow <= n < 0:
-                base = self._print(expr.base)
+                base = self._factor(expr.base)
                 return "(1 / (" + "*".join([base] * abs(n)) + "))"
             else:
                 return super()._print_Pow(expr)
@@ -179,10 +190,10 @@ class FortranCodePrinter(_LargeNumbers, FBase):
         if self.minpow:
             n = integral_exponent(expr.exp)
             if n is not None and 0 < n <= self.minpow:
-                base = self._print(expr.base)
+                base = self._factor(expr.base)
                 return "(" + "*".join([base] * n) + ")"
             elif n is not None and -self.minpow <= n < 0:
-                base = self._print(expr.base)
+                base = self._factor(expr.base)
                 return "(1.0d0/(" + "*".join([base] * abs(n)) + "))"
         # Phi_derivatives builds exponents as Python floats (see
         # integral_exponent), which would print as `x**3.0d0`, a pow() call.

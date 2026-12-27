@@ -55,12 +55,14 @@ from sympy import ring, ZZ
 from sympy.matrices.expressions.matexpr import MatrixElement
 
 from .generator import in_plane_sources
+from .bessel import NUMPY, besselK0, besselK1, needed, rewrite
 from .printers import FunctionPrinter
 from .utils import check_planar, source_size
 
 __all__ = ["Kernel", "generate_kernel_code", "multi_indices", "Dref", "derivative_layers",
            "numeric_derivative_tensor", "power_law", "lennard_jones", "morse", "buckingham", "ewald_real",
-           "gaussian_screened_coulomb", "softened_power", "yukawa", "helmholtz", "helmholtz_cos", "helmholtz_sin"]
+           "gaussian_screened_coulomb", "softened_power", "yukawa", "helmholtz", "helmholtz_cos", "helmholtz_sin",
+           "laplace_2d", "yukawa_2d"]
 
 R = sp.Symbol("R")  # plain symbol: the printer defines it when it sees it
 _Rpos = sp.Symbol("R", positive=True)
@@ -158,7 +160,7 @@ class Kernel:
 
     def __init__(self, expr, variables=None, params=None, pde=None, derivs=None, method="auto", name=None,
                  radial_derivs=None):
-        expr = sp.sympify(expr)
+        expr = rewrite(sp.sympify(expr))
         if variables is None:
             names = {s.name: s for s in expr.free_symbols}
             variables = tuple(names[n] for n in ("x", "y", "z") if n in names)
@@ -249,7 +251,7 @@ class Kernel:
         """numpy function of the kernel variables for `expr` (erf/erfc vectorised from math)."""
         import numpy as np
 
-        mods = [{"erf": np.vectorize(math.erf), "erfc": np.vectorize(math.erfc)}, "numpy"]
+        mods = [{"erf": np.vectorize(math.erf), "erfc": np.vectorize(math.erfc), **NUMPY}, "numpy"]
         return sp.lambdify(self.variables, expr, mods)
 
     def lambdify(self):
@@ -276,7 +278,9 @@ def _radial_derivs(g, kmax):
     f = g.subs(_Rpos, sp.sqrt(s))
     fs = [f]
     for _ in range(kmax):
-        fs.append(sp.diff(fs[-1], s))
+        d = sp.diff(fs[-1], s)
+        # Each derivative of K0 and K1 has both, so without collecting terms their number would double every time.
+        fs.append(sp.powsimp(sp.expand(d)) if d.has(besselK0, besselK1) else d)
     return [sp.powsimp(sp.expand(e.subs(s, _Rpos**2))) for e in fs]
 
 
@@ -968,8 +972,8 @@ def generate_kernel_code(
         raise NotImplementedError("split is only supported for C/C++ output (not for fortran)")
     s, nch = source_order, nchannels
     dim, vars_ = kernel.dim, kernel.variables
-    if "vulkan" in targets and (dim != 3 or nch != 1):
-        raise NotImplementedError("the 'vulkan' target supports three-dimensional kernels with one channel")
+    if "vulkan" in targets and (dim == 1 or nch != 1):
+        raise NotImplementedError("the 'vulkan' target supports two- and three-dimensional kernels with one channel")
     orders = list(orders) if orders is not None else list(range(s + 1, order + 1))
     if min(orders) < s:
         raise ValueError("every order must be >= source_order")
@@ -1155,7 +1159,7 @@ def _write_fortran_kernel(p, body, name, orders, kernel, ssize, osize, out_dir, 
     public = list(dict.fromkeys(stems + [n for n in p.signatures if not n.endswith(suffix) and not n[-1].isdigit()]))
     for k in range(0, len(public), 8):
         out.append("  public :: " + ", ".join(public[k:k + 8]))
-    out += ["contains", "", body]
+    out += ["contains", "", needed(body, "fortran"), body]
     for stem in stems:
         args = p.signatures[stem + suffix] + [("order", "int")]
         out.append(f"subroutine {stem}({', '.join(n for n, _ in args)})")
@@ -1223,13 +1227,27 @@ def softened_power(eps=0.1, a=1, dim=3, **kw):
 
 
 def yukawa(k=1.0, dim=3, **kw):
-    """exp(-k r) / r, with its Helmholtz-type pde."""
+    """exp(-k r) / r, with its Helmholtz-type pde in three dimensions. In two, that has another kernel: `yukawa_2d`."""
     k = _as_number(k)
-    pde = {**{tuple(2 if j == i else 0 for j in range(dim)): 1 for i in range(dim)}, tuple([0] * dim): -k**2}
+    pde = {(2, 0, 0): 1, (0, 2, 0): 1, (0, 0, 2): 1, (0, 0, 0): -k**2} if dim == 3 else None
     return Kernel.radial(sp.exp(-k * _r) / _r, _r, dim, pde=kw.pop("pde", pde), **kw)
 
 
+def laplace_2d(**kw):
+    """-log(r), the Laplace kernel of two dimensions: point vortices, or parallel lines of charge or current."""
+    return Kernel.radial(-sp.log(_r), _r, 2, pde=kw.pop("pde", {(2, 0): 1, (0, 2): 1}), **kw)
+
+
+def yukawa_2d(k=1.0, **kw):
+    """K0(k r), a modified Bessel function: the kernel of `yukawa` in two dimensions, which is `laplace_2d` close by and
+    falls off as exp(-k r) / sqrt(r). Lines of charge in an electrolyte, or vortices in a superconductor."""
+    k = _as_number(k)
+    return Kernel.radial(besselK0(k * _r), _r, 2, pde=kw.pop("pde", {(2, 0): 1, (0, 2): 1, (0, 0): -k**2}), **kw)
+
+
 def _helmholtz_pde(k, dim):
+    if dim != 3:
+        return None   # these kernels over r solve the equation in three dimensions only
     return {**{tuple(2 if j == i else 0 for j in range(dim)): 1 for i in range(dim)}, tuple([0] * dim): k**2}
 
 

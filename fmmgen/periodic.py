@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import sympy as sp
 
+from .bessel import NUMPY
 from .kernel import shell_indices
 
 _TABLE = 26            # Chebyshev points per axis for F
@@ -27,15 +28,15 @@ _MOST = 4_000_000      # copies to add up without it
 
 
 def _function(kernel):
-    """The kernel as a NumPy function of x, y and z."""
+    """The kernel as a NumPy function of x, y and z, of which a two-dimensional one ignores the last."""
     if kernel is None:
         return lambda x, y, z: 1.0 / np.sqrt(x * x + y * y + z * z)
     scalar = {name: np.vectorize(getattr(math, name), otypes=[float]) for name in ("erf", "erfc", "gamma")}
-    f = sp.lambdify(kernel.variables, kernel.expr, modules=[scalar, "numpy"])
+    f = sp.lambdify(kernel.variables, kernel.expr, modules=[scalar, NUMPY, "numpy"])
 
     def g(x, y, z):
         with np.errstate(under="ignore"):
-            return f(x, y, z) * np.ones(np.broadcast(x, y, z).shape)
+            return f(*(x, y, z)[:len(kernel.variables)]) * np.ones(np.broadcast(x, y, z).shape)
     return g
 
 
@@ -70,6 +71,7 @@ class Lattice:
         self.period = np.array([p or 0.0 for p in period], dtype=float)
         self.repeated = [p is not None for p in period]
         self.g, self.p, self.source_order = _function(kernel), points, source_order
+        self.dim = 3 if kernel is None else kernel.dim
         boxes = [(x.min(axis=0), x.max(axis=0)) for x in (sources, targets)]
         self.centre = [0.5 * (low + high) for low, high in boxes]
         half = [0.5 * (high - low) for low, high in boxes]
@@ -118,6 +120,9 @@ class Lattice:
         unit = max(np.abs(self.g(*(L * u for u in (0.48, 0.6, 0.64)))), 1e-300)
         if np.abs(v[2]) < 1e-30 * unit or degree[0] < -30:   # decays exponentially
             return self._short(d, unit)
+        rise = np.real(v[1::2] - v[::2])
+        if rise[0] and abs(rise[1] / rise[0] - 1) < 1e-6:   # a logarithm, whose derivatives are powers
+            degree = np.zeros(2)
         if abs(degree[0] - degree[1]) > 1e-6:
             raise ValueError("this kernel does not decay as a power of the distance, or faster: give copies")
         degree = round(degree[1] * 1e6) / 1e6
@@ -213,8 +218,10 @@ class Lattice:
         """
         if self.matrix is None:
             return
-        shell = shell_indices(3, self.source_order)
-        powers = np.array(sorted(shell, key=shell.get), dtype=np.int32)
+        shell = shell_indices(self.dim, self.source_order)
+        powers = np.array([(*n, 0)[:3] for n in sorted(shell, key=shell.get)], dtype=np.int32)
+        if self.dim == 2:   # the grids are three-dimensional, but nothing depends on z
+            out, wanted = np.zeros((len(out), {1: 1, 2: 3, 3: 4}[out.shape[1]])), out
         parts = 2 if np.iscomplexobj(S) else 1
         node = _points(self.p)
         apart = node[:, None] - node + np.eye(self.p)
@@ -229,6 +236,8 @@ class Lattice:
             grid = (self.matrix @ grid[0])[None]
         library.fmmgen_spread(self.p, node, weight, self.centre[1], self.half[1], targets, len(targets),
                               np.ascontiguousarray(grid), parts, out.shape[1], out.view(np.float64))
+        if self.dim == 2:
+            wanted += out[:, :wanted.shape[1]]
 
 
 def check_lattice(period, copies, dim):

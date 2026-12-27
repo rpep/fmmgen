@@ -6,6 +6,7 @@ Created on Sat Feb  9 08:41:10 2019
 @author: ryan
 """
 import sympy as sp
+from fmmgen.bessel import needed
 from fmmgen.printers import FunctionPrinter
 from fmmgen.utils import Nterms, check_planar, source_size
 from fmmgen import vulkan
@@ -148,7 +149,7 @@ def _write_fortran(p, body, name, order, start, orders, source_order, potential,
     public = list(dict.fromkeys(public))
     for k in range(0, len(public), 8):
         out.append("  public :: " + ", ".join(public[k:k + 8]))
-    out.append("contains")
+    out += ["contains", "", needed(body, "fortran")]
     out.append("")
     out.append(body)
 
@@ -664,6 +665,7 @@ def _write_sources(path_for, name, hext, fext, language, chunks, wrappers, split
     if prelude is None:
         prelude = f'#include "{name}.{hext}"\n'
         prelude += '#include "math.h"\n' if language == "c" else "#include<cmath>\n"
+    prelude += needed("".join(code for _, code in chunks), language)
     _remove_split_files(path_for(name)[: -len(f".{fext}")], fext, prefix)
     if not split:
         with open(path_for(name), "w") as f:

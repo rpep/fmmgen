@@ -226,7 +226,7 @@ fmmgen.generate_code(8, "operators", CSE=True, minpow=11, harmonic_derivs=True, 
 This writes `operators.{h,cpp}` exactly as without the option, plus `operators_*.comp` and
 `operators_vulkan.h`. [the examples](https://github.com/rpep/fmmgen/tree/master/examples) shows how to build and run the example FMM with them, on macOS
 (through MoltenVK) or elsewhere. The shaders are single precision. They work for any
-three-dimensional kernel with one channel, in any units.
+kernel of two or three dimensions with one channel, in any units.
 
 `targets="cuda"` writes the same operators as CUDA `__device__` functions instead, to call from kernels of your own.
 There is no CUDA driver yet (see `TODO.md`).

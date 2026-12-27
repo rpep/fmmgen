@@ -51,6 +51,8 @@
 .. autofunction:: ewald_real
 .. autofunction:: gaussian_screened_coulomb
 .. autofunction:: softened_power
+.. autofunction:: laplace_2d
+.. autofunction:: yukawa_2d
 ```
 
 ## Generating code

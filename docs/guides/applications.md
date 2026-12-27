@@ -135,6 +135,28 @@ fx, fy, fz = (tree(w[:, i]) for i in range(3))
 velocity = np.stack([fy[:, 2] - fz[:, 1], fz[:, 0] - fx[:, 2], fx[:, 1] - fy[:, 0]], axis=1) / (4 * np.pi)
 ```
 
+In two dimensions, vortices are points, each with a circulation `gamma`, and one solve is enough:
+
+```python
+from fmmgen.kernel import laplace_2d
+
+field = fmmgen.FMM(8, laplace_2d(), potential=False)(x, gamma)      # x is (n, 2)
+velocity = np.stack([-field[:, 1], field[:, 0]], axis=1) / (2 * np.pi)
+```
+
+Parallel wires with currents `gamma` are the same sum: times $\mu_0$ it is their magnetic field.
+
+Vortices in a superconductor act on each other over the penetration depth `depth`. In units where the energy of a pair is $K_0$,
+the force on each is
+
+```python
+from fmmgen.kernel import yukawa_2d
+
+force = fmmgen.FMM(8, yukawa_2d(1 / depth), potential=False)(x, np.ones(len(x)))
+```
+
+`domain=fmmgen.Plane(period=(Lx, Ly))` repeats them without end.
+
 ## Boundary elements
 
 In a boundary element method, a layer of charge on a surface becomes charges at its quadrature points, and a double layer becomes
@@ -145,4 +167,4 @@ nearly do, need a correction of your own, as they are not sums over points.
 
 - Kernels that are matrices, for viscous flow (`stokeslet()`) and elastic solids (`kelvin(nu)`): these can be generated as code, but
   not run with `FMM`.
-- Problems that are two-dimensional themselves, with $\log r$, such as point vortices or infinitely long parallel wires.
+- Two-dimensional kernels with the backends other than the Cartesian one.

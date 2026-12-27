@@ -40,7 +40,7 @@ import numpy as np
 import sympy as sp
 
 from .accuracy import at, errors_of, pick
-from .domain import Domain, Space
+from .domain import Domain, Plane, Space
 from .kernel import shell_indices
 from .periodic import Lattice, _function, check_lattice
 
@@ -386,7 +386,8 @@ def _library(kernel, near, options, vulkan):
 class FMM:
     """A compiled FMM for one kernel and expansion order.
 
-    kernel: a scalar, three-dimensional `fmmgen.Kernel`. Default: Laplace, 1/r.
+    kernel: a scalar `fmmgen.Kernel` of three dimensions, by default Laplace, 1/r, or of two, such as
+        `fmmgen.kernel.laplace_2d`.
     far_kernel: another kernel for whatever goes through expansions, while particles that are close are added up with
         `kernel`. By default, None, there is only `kernel`. It is for kernels that become a simpler one with distance,
         as softened gravity becomes 1/r: the backend then has to support only `far_kernel`. Where it starts depends on
@@ -395,8 +396,9 @@ class FMM:
     source_order: 0 for charges, 1 for dipoles, 2 for quadrupoles, ...
     potential, field: what to compute; the field is minus the gradient of the potential. Leaving one out saves time,
         most of all the field.
-    domain: `fmmgen.Space()`, or `fmmgen.Plane()` for points in the plane z = 0, which is faster. Either can repeat the
-        particles, `Plane(period=(Lx, Ly))`. See `fmmgen.domain`. The kernel is the same in both, three-dimensional.
+    domain: by default that of the kernel, `fmmgen.Space()` for a three-dimensional one and `fmmgen.Plane()` for a
+        two-dimensional one. A three-dimensional kernel can also have its points in a `Plane()`, z = 0, which is faster.
+        Either can repeat the particles, `Plane(period=(Lx, Ly))`. See `fmmgen.domain`.
     target: "cpu", or "vulkan" to run the expensive stages on a GPU in single precision.
     accurate: with target="vulkan", reduce the single precision error, at some cost in speed. It matters most for the
         field of particles that are much closer to each other than a leaf is wide, as on a surface.
@@ -414,21 +416,28 @@ class FMM:
     minutes, growing quickly with the order; after that they are loaded from `cache_directory()`.
     """
 
-    def __init__(self, order=6, kernel=None, *, source_order=0, potential=True, field=True, domain=Space(),
+    def __init__(self, order=6, kernel=None, *, source_order=0, potential=True, field=True, domain=None,
                  target="cpu", accurate=False, backend="cartesian", far_kernel=None):
         from .backend import Problem, _is_laplace, backends
         from .kernel import Kernel
 
         for name, k in (("kernel", kernel), ("far_kernel", far_kernel)):
-            if k is not None and not (isinstance(k, Kernel) and k.dim == 3):
-                raise TypeError(f"{name} must be a scalar, three-dimensional fmmgen.Kernel")
+            if k is not None and not (isinstance(k, Kernel) and k.dim in (2, 3)):
+                raise TypeError(f"{name} must be a scalar fmmgen.Kernel of two or three dimensions")
         near, self.far_kernel = None, far_kernel
         if far_kernel is not None:
             near, kernel = kernel or _laplace(), far_kernel   # from here on, `kernel` is that of the expansions
+            if near.dim != kernel.dim:
+                raise ValueError("kernel and far_kernel must have the same dimension")
             if near.expr.has(sp.I) or kernel.expr.has(sp.I):
                 raise ValueError("far_kernel is for real kernels")
+        self._dim = 3 if kernel is None else kernel.dim   # of the kernel, and so of the sources and the field
+        if domain is None:
+            domain = Space() if self._dim == 3 else Plane()
         if not isinstance(domain, Domain):
             raise TypeError("domain must be fmmgen.Space(...) or fmmgen.Plane(...)")
+        if domain.dim > self._dim:
+            raise ValueError("a two-dimensional kernel is for points in a Plane: it is not defined in Space")
         if not (potential or field):
             raise ValueError("at least one of potential and field is needed")
         if order < source_order + 1:
@@ -462,14 +471,14 @@ class FMM:
         self.potential, self.field, self.target, self.accurate = potential, field, target, accurate
         # The trace-free operators are the faster ones, where they exist.
         self._compress = domain.dim == 3 and self._method.compressed(problem)
-        self._columns = int(computed[0]) + 3 * int(computed[1])
+        self._columns = int(computed[0]) + self._dim * int(computed[1])
         self.backend, self._complex = backend, kernel is not None and kernel.expr.has(sp.I)
         # A solver on a grid can leave out what is not wanted, and gives zeros for it.
         wanted = (potential, field) if self._grid else computed
         # The trees of the solvers on a grid are three-dimensional, and take points in the plane as they are.
         # Charges have no part out of the plane, so they need no more than sources that lie in it.
         self._in_plane = domain.dim == 2 and source_order == 0
-        planar = not self._grid and domain.dim == 2 and ("in-plane" if self._in_plane else True)
+        planar = not self._grid and domain.dim < self._dim and ("in-plane" if self._in_plane else True)
         options = dict(order=order, source_order=source_order, potential=wanted[0], field=wanted[1],
                        planar=planar, compress=self._compress, backend=backend)
         self._library = _library(kernel, near, options, target == "vulkan")
@@ -478,12 +487,15 @@ class FMM:
 
     @property
     def source_size(self):
-        """Numbers per source: 1 for charges, 3 for dipoles, 6 for quadrupoles, ..."""
+        """Numbers per source: 1 for charges, 3 for dipoles, 6 for quadrupoles, ... For a two-dimensional kernel
+        1, 2, 3, ..."""
+        if self._dim == 2:
+            return self.source_order + 1
         return (self.source_order + 1) * (self.source_order + 2) // 2
 
     def _lie_flat(self, sources):
         """Whether these are sources without components out of the plane."""
-        return (self.domain.dim == 2 and self.source_order > 0
+        return (self.domain.dim < self._dim and self.source_order > 0
                 and np.ndim(sources) == 2 and np.shape(sources)[1] == self.source_order + 1)
 
     def _for(self, sources):
@@ -574,6 +586,7 @@ class Tree:
             return
         # Along some directions, as a kernel may depend on them, and out to twice as far, as one may cross 0.
         u = np.random.default_rng(0).normal(size=(8, 3))
+        u[:, self.fmm._dim:] = 0.0
         x = (u / np.linalg.norm(u, axis=1)[:, None])[:, None] * (r * np.linspace(1, 2, 9))[:, None]
         near, far = (_function(k)(*np.moveaxis(x, -1, 0)) for k in (self.fmm.kernel, self.fmm._expanded))
         difference = np.abs(near - far).max() / np.abs(near).max()
@@ -588,7 +601,8 @@ class Tree:
 
         method: "fmm", "barnes-hut", or "direct" for the exact sum. The last two always run on the CPU.
         Of periodic copies, it adds up the closest exactly.
-        Returns the potential (n,), the field (n, 3), or both as a tuple, as chosen in `FMM`.
+        Returns the potential (n,), the field (n, 3), or (n, 2) for a two-dimensional kernel, or both
+        as a tuple, as chosen in `FMM`.
         """
         if method not in _METHODS:
             raise ValueError(f"method must be one of {sorted(_METHODS)}")
@@ -606,7 +620,7 @@ class Tree:
         if s.shape != (self.size, size) and not (size == 1 and s.shape == (self.size,)) and not (
                 flat and len(s) == self.size):
             also = f", or ({self.size}, {fmm.source_order + 1}) if they lie in the plane" * (
-                fmm.domain.dim == 2 and size > 1)
+                fmm.domain.dim < fmm._dim and size > 1)
             raise ValueError(f"sources must have shape ({self.size}, {size}){also}, not {s.shape}")
         s = full = s.reshape(self.size, -1)
         if flat:   # with the components out of the plane, which are 0
@@ -623,7 +637,7 @@ class Tree:
         if not self.fmm.field:
             return out[:, 0]
         if not self.fmm.potential:
-            return out[:, -3:]
+            return out[:, -self.fmm._dim:]
         return out[:, 0], out[:, 1:]
 
     def errors(self, sources, method="fmm", *, samples=1000, seed=0):

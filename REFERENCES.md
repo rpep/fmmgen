@@ -22,6 +22,7 @@ Trace-free expansions, `compress=True`:
 - Applequist, J. (1989). Traceless cartesian tensor forms for spherical harmonic functions: new theorems and applications to electrostatics of dielectric media. *Journal of Physics A*, 22(20), 4303-4330. https://doi.org/10.1088/0305-4470/22/20/011
 - Hinsen, K., & Felderhof, B. U. (1992). Reduced description of electric multipole potential in Cartesian coordinates. *Journal of Mathematical Physics*, 33(11), 3731-3735. https://doi.org/10.1063/1.529869
 - Dehnen, W. (2014). A fast multipole method for stellar dynamics. *Computational Astrophysics and Cosmology*, 1, 1. https://doi.org/10.1186/s40668-014-0001-7
+- NIST Digital Library of Mathematical Functions, chapter 10, Bessel functions. https://dlmf.nist.gov/10 - K0 and K1, for `yukawa_2d`.
 
 ## Spherical harmonics: `backend="spherical"`
 

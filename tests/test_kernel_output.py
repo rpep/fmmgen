@@ -5,10 +5,13 @@ import re
 import shutil
 import subprocess
 
+import numpy as np
 import pytest
+import sympy as sp
 
-from fmmgen.kernel import (gaussian_screened_coulomb, generate_kernel_code, nterms, power_law, shell_indices,
+from fmmgen.kernel import (Kernel, gaussian_screened_coulomb, generate_kernel_code, nterms, power_law, shell_indices,
                            source_indices, yukawa)
+from kernel_util import Lib
 from test_kernel_library import LIB
 
 gfortran = shutil.which("gfortran")
@@ -143,3 +146,29 @@ def test_header_macros_agree_with_generate_code(tmp_path):
 
     assert macros("old") == macros("new") == {"MINORDER": "1", "MAXORDER": "4", "SOURCEORDER": "0",
                                               "SOURCESIZE": "1", "OUTPUTSIZE": "4"}
+
+
+@pytest.mark.parametrize("language", ["c", "c++", "glsl", "fortran"])
+def test_powers_of_sums_keep_their_parentheses(language):
+    """(a + b)^2 was once printed as a + b*a + b, for bases that common subexpressions had not replaced by a name."""
+    from fmmgen.printers import FunctionPrinter
+
+    x, y = sp.symbols("x y")
+    printer = FunctionPrinter(language=language, debug=True, minpow=8).printer
+    functions = {"sqrt": np.sqrt}
+    for e in ((x + y / 2)**2, (x - 1)**-3, (x * y)**2, (-x)**3, (x + y)**sp.Rational(3, 2), 3 * (x + 1)**4 - y):
+        text = printer.doprint(e).replace("d0", "").replace("std::", "").replace("&\n", "")
+        assert eval(text, functions, dict(x=1.3, y=0.7)) == pytest.approx(float(e.subs({x: 1.3, y: 0.7}))), text
+
+
+def test_a_kernel_that_is_shifted(tmp_path):
+    """Its second derivatives, for dipoles, have powers of sums."""
+    x, y, z = sp.symbols("x y z")
+    r = sp.sqrt((x - sp.Rational(1, 4))**2 + y**2 + z**2)
+    kernel = Kernel(z * sp.atanh(y / r) + 1 / r, (x, y, z))
+    lib = Lib(kernel, tmp_path, [2], source_order=1, CSE=True)
+    point, s, out = (0.9, -0.4, 1.2), np.array([0.3, -0.8, 0.5]), np.zeros(4)
+    lib.call("P2P", point, s, out)
+    phi = sum(c * sp.diff(kernel.expr, v) for c, v in zip(s, (x, y, z)))
+    exact = [float(e.subs(dict(zip((x, y, z), point)))) for e in (phi, *(-sp.diff(phi, v) for v in (x, y, z)))]
+    np.testing.assert_allclose(out, exact, rtol=1e-11)
