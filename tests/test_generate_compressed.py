@@ -110,11 +110,13 @@ def test_source_orders_zero_and_one(tmp_path, s):
     assert f"#define FMMGEN_SOURCEORDER {s}" in h
 
 
-def test_quadrupole_sources_rejected(tmp_path):
-    """At degree 2 the source shell compresses 6 -> 5, so S2M would have to
-    project the caller's moment array. Refused rather than guessed."""
-    with pytest.raises(NotImplementedError, match="source_order"):
-        fmmgen.generate_code(
-            6, "quad", include_dir=str(tmp_path), src_dir=str(tmp_path),
-            **{**COMMON, "source_order": 2}, compress=True,
-        )
+def test_quadrupole_sources(tmp_path):
+    """At degree 2 the source shell compresses 6 -> 5: the sizes must say so, and S2M still takes all six."""
+    fmmgen.generate_code(
+        6, "quad", include_dir=str(tmp_path), src_dir=str(tmp_path),
+        **{**COMMON, "source_order": 2}, compress=True,
+    )
+    header = (tmp_path / "quad.h").read_text()
+    sizes = header.split("FMMGEN_MULTIPOLESIZE[] = {")[1].split("}")[0].split(",")
+    assert int(sizes[5]) == 6**2 - 2**2
+    assert "S2Mc_5" in header

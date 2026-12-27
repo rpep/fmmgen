@@ -881,11 +881,11 @@ def _planar_ops(ops, rows, inputs, z):
     return [sp.sympify(ops[r]).xreplace(rep) for r in rows]
 
 
-def _planar_arrays(arrays, ops, z):
-    """Set z = 0 in the internal derivative arrays, drop the entries that vanish or are never used, and
+def _planar_arrays(arrays, ops, z=None):
+    """Set z = 0, if given, in the internal derivative arrays, drop the entries that vanish or are never used, and
     renumber the rest. Returns (arrays, ops)."""
     zero = sp.Integer(0)
-    rep = {z: zero}
+    rep = {} if z is None else {z: zero}
     sym = {name: sp.MatrixSymbol(name, len(mat), 1) for name, mat in arrays}
     exprs = {}
     for name, mat in arrays:
@@ -916,6 +916,124 @@ def _planar_arrays(arrays, ops, z):
     out = [(name, sp.Matrix([exprs[name][i].xreplace(remap) for i in keep[name]])) for name, _ in arrays
            if keep[name]]
     return out, [e.xreplace(remap) for e in ops]
+
+
+# ----------------------------------------------------------------------------
+# Compressed variants: a pde of the kernel gives all derivatives D_n with n_last >= z, the highest derivative along
+# the last variable in it, from those with fewer:  D_n = sum_r P[n, r] D_r.  So a potential sum_n M_n D_n needs only
+# (P^T M)_r, and a local expansion obeys the same pde, L_n = sum_r P[n, r] L_r. For Laplace this is harmonic.py. The
+# terms of lower order that others have, such as k^2 G for Yukawa, mix the degrees of an expansion. Where one is cut
+# off, that adds errors of the size of those of cutting it off. The idea is that of Fernando and Kloeckner (2023).
+# ----------------------------------------------------------------------------
+class _Compression:
+    """What the compressed arrays keep at order p for sources of order s, the lowest of them."""
+
+    def __init__(self, kernel, p, s, nch):
+        self.pivot, self.cpivot, self.rest, self.zdeg = _pde_split(kernel)
+        self.dim, self.p, self.s, self.nch, self._known = kernel.dim, p, s, nch, {}
+        self.source, everything = source_indices(self.dim, p, s), multi_indices(self.dim, p)
+        reached = {r for n in self.source for r in self.expand(n)}
+        self.lowest = min(sum(r) for r in reached)   # can be below s, as a pde may have terms of lower order
+        self.multipole = [n for n in sorted(everything, key=everything.get) if n in reached]
+        local = multi_indices(self.dim, p - s)
+        self.local = [n for n in sorted(local, key=local.get) if self._kept(n)]
+
+    def _kept(self, n):
+        return n[-1] < self.zdeg or min(_sub(n, self.pivot)) < 0
+
+    def expand(self, n):
+        """{r: P[n, r]}."""
+        if n not in self._known:
+            if self._kept(n):
+                out = {n: sp.Integer(1)}
+            else:
+                out, k = {}, _sub(n, self.pivot)
+                for a, c in self.rest.items():
+                    for r, v in self.expand(_add(k, a)).items():
+                        out[r] = out.get(r, 0) - c / self.cpivot * v
+            self._known[n] = {r: v for r, v in out.items() if v != 0}
+        return self._known[n]
+
+    def sizes(self):
+        return len(self.multipole) * self.nch, len(self.local) * self.nch
+
+    def degrees(self):
+        return [[sum(n) for n in kept] for kept in (self.multipole, self.local)]
+
+    def _project(self, ops, idx):
+        """P^T applied to one multipole array for each channel, which is ordered as idx."""
+        out = []
+        for c in range(self.nch):
+            sums = {r: [] for r in self.multipole}
+            for n, i in idx.items():
+                e = ops[c * len(idx) + i]
+                if e != 0:
+                    for r, v in self.expand(n).items():
+                        sums[r].append(v * e)
+            out += [sp.Add(*sums[r]) for r in self.multipole]
+        return out
+
+    def _multipole_arrays(self, name="M"):
+        """(a full array from the lowest degree up, {its entries: those of the compressed one, or 0})"""
+        idx = source_indices(self.dim, self.p, self.lowest)
+        full = sp.MatrixSymbol(name, len(idx) * self.nch, 1)
+        kept = sp.MatrixSymbol(name, len(self.multipole) * self.nch, 1)
+        rep = {full[i]: sp.Integer(0) for i in range(len(idx) * self.nch)}
+        for c in range(self.nch):
+            for j, r in enumerate(self.multipole):
+                rep[full[c * len(idx) + idx[r]]] = kept[c * len(self.multipole) + j]
+        return idx, rep
+
+    def _local_entries(self):
+        idx = multi_indices(self.dim, self.p - self.s)
+        full = sp.MatrixSymbol("L", len(idx) * self.nch, 1)
+        kept = sp.MatrixSymbol("L", len(self.local) * self.nch, 1)
+        at = {r: j for j, r in enumerate(self.local)}
+        return idx, {full[c * len(idx) + i]: sum((v * kept[c * len(self.local) + at[r]]
+                                                  for r, v in self.expand(n).items()), sp.Integer(0))
+                     for c in range(self.nch) for n, i in idx.items()}
+
+    def _local_rows(self, idx):
+        return [c * len(idx) + idx[r] for c in range(self.nch) for r in self.local]
+
+    def S2M(self, ops):
+        return self._project(ops, self.source)
+
+    def M2M(self, vars_):
+        idx, rep = self._multipole_arrays()
+        ops = _ops_M2M(self.dim, vars_, self.p, self.lowest, self.nch)
+        return self._project([sp.sympify(e).xreplace(rep) for e in ops], idx)
+
+    def M2L(self, D):
+        M = sp.MatrixSymbol("M", len(self.multipole) * self.nch, 1)
+        return [sp.Add(*[M[c * len(self.multipole) + j] * D[_add(n, m)] for j, m in enumerate(self.multipole)
+                         if sum(n) + sum(m) <= self.p], evaluate=False) for c in range(self.nch) for n in self.local]
+
+    def L2L(self, ops):
+        idx, rep = self._local_entries()
+        return [sp.sympify(ops[i]).xreplace(rep) for i in self._local_rows(idx)]
+
+    def L2P(self, ops):
+        rep = self._local_entries()[1]
+        return [sp.sympify(e).xreplace(rep) for e in ops]
+
+    def M2P(self, D, potential, field, gradient=False):
+        idx, rep = self._multipole_arrays()
+        ops = _ops_M2P(self.dim, self.p, D, potential, field, self.lowest, self.nch, gradient)
+        return [sp.sympify(e).xreplace(rep) for e in ops]
+
+
+def compressible(kernel):
+    """Whether the kernel has a pde that expansions can be compressed with."""
+    try:
+        return bool(kernel.pde) and _pde_split(kernel) is not None
+    except NotImplementedError:
+        return False
+
+
+def compressed_sizes(kernel, p, s, nch=1):
+    """(multipole, local) array lengths of the compressed variants at order p, for sources whose lowest order is s."""
+    return _Compression(kernel, p, s, nch).sizes()
 
 
 def _wrappers_c(headers, orders):
@@ -963,6 +1081,7 @@ def generate_kernel_code(
     split=False,
     near_kernel=None,
     vectors=1,
+    compress=False,
 ):
     """Write {name}.h/.c (or .cpp) -- or {name}.f90 -- for `kernel`.
 
@@ -1005,6 +1124,11 @@ def generate_kernel_code(
     function takes sources without z components, two numbers for a dipole: see FMMGEN_PLANAR_MULTIPOLESIZE and
     FMMGEN_PLANAR_LOCALSIZE, indexed by order.
 
+    compress: also emit the compressed variants S2Mc_p ... M2Pc_p, for a kernel with a `pde`. They take the same
+    arguments but smaller multipole and local arrays, which leave out what the pde gives: (p+1)^2 instead of
+    (p+1)(p+2)(p+3)/6 numbers for one of second order. See FMMGEN_MULTIPOLESIZE and FMMGEN_LOCALSIZE, indexed by
+    order. The errors are much the same.
+
     targets: as in `generate_code`. "vulkan" needs three dimensions and one channel, and functions that GLSL
     has or `fmmgen.vulkan` adds.
 
@@ -1022,6 +1146,8 @@ def generate_kernel_code(
     if planar and kernel.dim != 3:
         raise ValueError("planar variants need a three-dimensional kernel")
     in_plane = check_planar(planar)
+    if compress and not kernel.pde:
+        raise ValueError("compressed variants need a kernel with a pde")
     if prefix and language == "fortran":
         raise ValueError("prefix is not supported for fortran output (its module name is the namespace)")
     if prefix and not prefix.replace("_", "a").isalnum():
@@ -1087,6 +1213,10 @@ def generate_kernel_code(
             all_rows = None  # outputs F keep every row
             in_m, in_l = {"M": (nm * nch, keep_m)}, {"L": (nl * nch, keep_l)}
 
+        if compress:
+            small = _Compression(kernel, q, s, nch)
+            Mc, Lc = sp.MatrixSymbol("M", small.sizes()[0], 1), sp.MatrixSymbol("L", small.sizes()[1], 1)
+
         def planar_emit(opname, lhs, ops, rows, inputs_map, inputs, Dt=None):
             ops_xy = _planar_ops(ops, range(len(ops)) if rows is None else rows, inputs_map, zsym)
             if Dt is None:
@@ -1102,11 +1232,15 @@ def generate_kernel_code(
             emit(f"S2M_{q}", "M", ops, coords + [Ssym])
             if planar:
                 planar_emit("S2M", "M", ops, keep_m, {}, coords + [Ssym])
+            if compress:
+                emit(f"S2Mc_{q}", "M", small.S2M(ops), coords + [Ssym])
         if "M2M" in operators:
             ops = _ops_M2M(dim, vars_, q, s, nch)
             emit(f"M2M_{q}", "Ms", ops, coords + [Mq])
             if planar:
                 planar_emit("M2M", "Ms", ops, keep_m, in_m, coords + [Mxy])
+            if compress:
+                emit(f"M2Mc_{q}", "Ms", small.M2M(vars_), coords + [Mc])
         if "M2L" in operators:
             t0 = time.time()
             Dt = _DTensor(kernel, q)
@@ -1116,10 +1250,16 @@ def generate_kernel_code(
             report[("D-derivation", str(q))] = (0, tD)
             if planar:
                 planar_emit("M2L", "L", ops, keep_l, in_m, coords + [Mxy], Dt)
+            if compress:
+                small_M2L = small.M2L(Dt)
+                arrays, few = _planar_arrays(Dt.arrays, small_M2L)
+                emit(f"M2Lc_{q}", "L", few, coords + [Mc], internal=arrays)
             if shaders:
                 arrays = vulkan._scaled_tensor(Dt, coords)
                 degrees = [[sum(n) for n in source_indices(dim, q, s)], [sum(n) for n in multi_indices(dim, q - s)]]
                 shaders.add_m2l(q, "full", arrays, ops, degrees)
+                if compress:
+                    shaders.add_m2l(q, "compressed", *_planar_arrays(arrays, small_M2L), small.degrees())
                 if planar:
                     kept = [[d[i] for i in keep] for d, keep in zip(degrees, (keep_m, keep_l))]
                     arrays, ops = _planar_arrays(arrays, _planar_ops(ops, keep_l, in_m, zsym), zsym)
@@ -1129,17 +1269,24 @@ def generate_kernel_code(
             emit(f"L2L_{q}", "Ls", ops, coords + [Lq])
             if planar:
                 planar_emit("L2L", "Ls", ops, keep_l, in_l, coords + [Lxy])
+            if compress:
+                emit(f"L2Lc_{q}", "Ls", small.L2L(ops), coords + [Lc])
         if "L2P" in operators:
             ops = _ops_L2P(dim, vars_, q, potential, field, s, nch, gradient)
             emit(f"L2P_{q}", "F", ops, coords + [Lq])
             if planar:
                 planar_emit("L2P", "F", ops, all_rows, in_l, coords + [Lxy])
+            if compress:
+                emit(f"L2Pc_{q}", "F", small.L2P(ops), coords + [Lc])
         if "M2P" in operators:
             Dt = _DTensor(kernel, q + (2 if gradient else 1 if field else 0))
             ops = _ops_M2P(dim, q, Dt, potential, field, s, nch, gradient)
             emit(f"M2P_{q}", "F", ops, coords + [Mq], internal=Dt.arrays)
             if planar:
                 planar_emit("M2P", "F", ops, all_rows, in_m, coords + [Mxy], Dt)
+            if compress:
+                arrays, few = _planar_arrays(Dt.arrays, small.M2P(Dt, potential, field, gradient))
+                emit(f"M2Pc_{q}", "F", few, coords + [Mc], internal=arrays)
 
     if "P2P" in operators:
         P2P_orders = _ops_P2P_orders(near, potential, field, all_s, nch, vars_, gradient)
@@ -1187,10 +1334,15 @@ def generate_kernel_code(
                  for o in range(order + 1)]
         planar_tables = ([a for a, _ in sizes], [b for _, b in sizes])
 
+    small_tables = None
+    if compress:
+        sizes = [compressed_sizes(kernel, o, s, nch) if o >= highest else (0, 0) for o in range(order + 1)]
+        small_tables = ([a for a, _ in sizes], [b for _, b in sizes])
+
     if language == "fortran":
         body = "".join(code for _, code in chunks)
         _write_fortran_kernel(p, body, name, orders, kernel, shell * nch * vectors, osize * vectors,
-                              src_dir or include_dir, planar_sizes=planar_tables if planar else None)
+                              src_dir or include_dir, planar_tables, small_tables)
         return report
 
     decls, defs = _wrappers_c(header.split(";\n"), orders)
@@ -1215,6 +1367,11 @@ def generate_kernel_code(
         f.write(f"#define {m}SOURCESIZE {shell * nch * vectors}\n#define {m}OUTPUTSIZE {osize * vectors}\n")
         if vectors > 1:
             f.write(p.vector_declaration())
+        if compress:
+            f.write(f"#define {m}COMPRESSED 1\n")
+            f.write("/* Array sizes of the c-suffixed operators only, indexed by order. */\n")
+            for which, sizes in zip(("MULTIPOLESIZE", "LOCALSIZE"), small_tables):
+                f.write(f"static const size_t {m}{which}[] = {{{', '.join(map(str, sizes))}}};\n")
         if planar:
             f.write(f"#define {m}PLANAR 1\n")
             f.write("/* Array sizes of the xy-suffixed operators only, indexed by order. */\n")
@@ -1228,7 +1385,7 @@ def generate_kernel_code(
     return report
 
 
-def _write_fortran_kernel(p, body, name, orders, kernel, ssize, osize, out_dir, planar_sizes=None):
+def _write_fortran_kernel(p, body, name, orders, kernel, ssize, osize, out_dir, planar_sizes=None, small_sizes=None):
     order, start = max(orders), min(orders)
     out = [f"module {name}", "  implicit none", "  private", "  integer, parameter, public :: wp = kind(1.0d0)"]
     out += [
@@ -1239,10 +1396,11 @@ def _write_fortran_kernel(p, body, name, orders, kernel, ssize, osize, out_dir, 
         f"  integer, parameter, public :: FMMGEN_OUTPUTSIZE = {osize}",
         *[f"  integer, parameter, public :: FMMGEN_VECTORS = {p.vectors}"] * (p.vectors > 1),
         f"  logical, parameter, public :: FMMGEN_PLANAR = {'.true.' if planar_sizes else '.false.'}",
+        f"  logical, parameter, public :: FMMGEN_COMPRESSED = {'.true.' if small_sizes else '.false.'}",
     ]
-    if planar_sizes:
-        for label, values in zip(("MULTIPOLE", "LOCAL"), planar_sizes):
-            out.append(f"  integer, parameter, public :: FMMGEN_PLANAR_{label}SIZE(0:{order}) = (/ "
+    for prefix, sizes in (("", small_sizes), ("PLANAR_", planar_sizes)):
+        for label, values in zip(("MULTIPOLE", "LOCAL"), sizes or ()):
+            out.append(f"  integer, parameter, public :: FMMGEN_{prefix}{label}SIZE(0:{order}) = (/ "
                        + ", ".join(map(str, values)) + " /)")
     suffix = f"_{start}"
     stems = [n[: -len(suffix)] for n in p.signatures if n.endswith(suffix)]

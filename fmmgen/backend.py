@@ -182,8 +182,8 @@ class CartesianBackend(Backend):
 
     Variants, emitted alongside the full operators when asked for: `planar=True` (any kernel): sources and
     targets confined to z = 0, operators `S2Mxy_p` ... with smaller arrays; `compress=True` (the Laplace
-    kernel only): trace-free operators `S2Mc_p` ... with (p+1)^2 coefficients. The manifest lists their
-    layouts under `variants`.
+    kernel, and those with a `pde`): operators `S2Mc_p` ... without what the pde gives, so with (p+1)^2
+    coefficients if it is of second order. The manifest lists their layouts under `variants`.
     """
 
     name = "cartesian"
@@ -204,7 +204,9 @@ class CartesianBackend(Backend):
         return True, ""
 
     def compressed(self, problem):
-        return self.engine(problem) == "laplace" and problem.source_orders[0] <= 1
+        from .kernel import compressible
+
+        return self.engine(problem) == "laplace" or compressible(problem.kernel)
 
     def layout(self, problem, p, variant="full"):
         from .kernel import nterms, planar_sizes, source_indices
@@ -223,10 +225,13 @@ class CartesianBackend(Backend):
                                         k.profile is not None, problem.gradient), source, out)
         if variant == "compressed":
             from .harmonic import Nkeep
+            from .kernel import compressed_sizes
 
-            if self.engine(problem) != "laplace" or s > 1:
-                raise ValueError("compressed variants need the Laplace kernel, and charges or dipoles")
-            return Layout(Nkeep(p, s), Nkeep(p - s), source, out)
+            if self.engine(problem) == "laplace":
+                return Layout(Nkeep(p, s), Nkeep(p - s), source, out)
+            if not k.pde:
+                raise ValueError("compressed variants need the Laplace kernel, or one with a pde")
+            return Layout(*compressed_sizes(k, p, s, nch), source, out)
         raise ValueError(f"unknown variant {variant!r}")
 
     def generate(self, problem, order, name, orders=None, language="c", prefix="", compress=False, planar=False,
@@ -254,7 +259,7 @@ class CartesianBackend(Backend):
             generate_kernel_code(problem.kernel, order, name, orders=orders, language=language,
                                  source_order=problem.source_order, nchannels=problem.nchannels,
                                  potential=problem.potential, field=problem.field, gradient=problem.gradient,
-                                 prefix=prefix, planar=planar,
+                                 prefix=prefix, planar=planar, compress=compress,
                                  targets=targets, **options)
         ext = {"c": ("h", "c"), "c++": ("h", "cpp"), "fortran": (None, "f90")}[language]
         files = [f"{name}.{e}" for e in ext if e]

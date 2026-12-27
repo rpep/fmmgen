@@ -91,7 +91,7 @@ These work with the Cartesian backend, and those marked * with the spherical one
 | `targets` | `("cpu",)` | with `"vulkan"` as well, also GPU shaders. This one the kernel-independent and interpolation backends have too. `"cuda"` on its own writes CUDA functions |
 | `planar`* | `False` | also write operators for points in the plane z = 0. `"in-plane"`: the same for dipoles in it, which are then two numbers in every function |
 | `vectors` | 1 | [sets of sources that every function does at once](guides/generating-code.md#several-sets-of-sources-at-once), a power of two (C, C++ and Fortran, and up to 8 for shaders). The kernel-independent backend has it too |
-| `compress` | `False` | also write trace-free operators, with (p+1)² coefficients (1/r only, charges and dipoles) |
+| `compress` | `False` | also write [compressed](methods/cartesian.md#compressed-expansions) operators, with (p+1)² coefficients for 1/r and Yukawa. Needs 1/r or a kernel with a `pde` |
 | `include_dir`*, `src_dir`* | here | folders for the header and the sources. All backends |
 | `prefix`* | none | put before the name of every function, to use several sets in one program (C and C++) |
 | `split`* | `False` | one file for each operator, which can then be compiled at the same time |
