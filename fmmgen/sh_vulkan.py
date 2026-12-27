@@ -38,7 +38,8 @@ def swap_matrices(p):
     out = []
     for n in range(p + 1):
         s = slice(n * n, (n + 1)**2)
-        B = np.linalg.lstsq(here[:, s], there[:, s], rcond=None)[0].T
+        # The last digits depend on the maths library: rounded, the shader is the same on every machine.
+        B = np.linalg.lstsq(here[:, s], there[:, s], rcond=None)[0].T.round(10) + 0.0
         out.append(np.where(abs(B) < 1e-9, 0.0, B))
     return out
 
