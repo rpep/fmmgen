@@ -37,6 +37,7 @@ from pathlib import Path
 import numpy as np
 import sympy as sp
 
+from .accuracy import at, errors_of, pick
 from .periodic import Lattice, check_lattice
 
 __all__ = ["FMM", "Tree", "Target", "available_targets", "cache_directory"]
@@ -483,7 +484,7 @@ class Tree:
 
     _handle = None
 
-    def __init__(self, fmm, positions, theta, ncrit, targets=None, period=None, copies=None):
+    def __init__(self, fmm, positions, theta, ncrit, targets=None, period=None, copies=None, lattice_order=None):
         def points(values, name):
             x = np.ascontiguousarray(values, dtype=np.float64)
             if x.ndim != 2 or x.shape[1] != fmm.dim:
@@ -498,12 +499,13 @@ class Tree:
         if copies is not None and period is None:
             raise ValueError("copies needs a period")
         self.fmm, self.size, self.targets = fmm, len(x), len(x if y is None else y)
+        self._built_from = x.copy(), None if y is None else y.copy(), theta, ncrit, period, copies   # for `errors`
         self._lattice = None
         if period is not None:
             period, copies = check_lattice(period, copies, fmm.dim)
             self._ends = [np.pad(p.copy(), ((0, 0), (0, 3 - fmm.dim))) for p in (x, x if y is None else y)]
             self._lattice = Lattice(fmm.kernel, fmm.source_order, *self._ends, period, copies,
-                                    min(max(fmm.order + 4, 8), 14))
+                                    lattice_order or min(max(fmm.order + 4, 8), 14))
             y = x if y is None else y
             x = self._lattice.tile(x)
         # The tree splits a cell until it holds fewer than ncrit particles, which never happens if that
@@ -547,6 +549,21 @@ class Tree:
         if not self.fmm.potential:
             return out[:, -3:]
         return out[:, 0], out[:, 1:]
+
+    def errors(self, sources, method="fmm", *, samples=1000, seed=0):
+        """How far a solve is from direct sums, which are done at some of the points only, picked at random.
+
+        samples: how many. None for all of them, which takes a time that grows as the square of their number.
+        Returns {"potential": errors, "field": errors}, of those chosen in `FMM`; see `fmmgen.accuracy.Errors`.
+        """
+        sample = pick(self.targets, samples, seed)
+        return errors_of(self.fmm, at(self(sources, method), sample), self._direct(sample, sources))
+
+    def _direct(self, sample, sources):
+        """Direct sums at some of the points."""
+        x, y, theta, ncrit, period, copies = self._built_from
+        points = (x if y is None else y)[sample]
+        return Tree(self.fmm, x, theta, ncrit, points, period, copies, 14)(sources, method="direct")
 
     def __del__(self):
         if self._handle:
