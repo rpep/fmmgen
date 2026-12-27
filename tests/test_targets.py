@@ -134,7 +134,18 @@ def test_spherical_backend(dim):
     assert only.shape == (3000, 3)
 
 
-@pytest.mark.parametrize("kw", [dict(kernel=yukawa(1.0)), dict(source_order=1), dict(target="vulkan")])
+def test_spherical_dipoles():
+    need("cpu")
+    x, p = np.random.default_rng(0).uniform(-1, 1, (3000, 3)), np.random.default_rng(1).normal(size=(3000, 3))
+    tree = fmmgen.FMM(order=10, source_order=1, backend="spherical").build(x)
+    exact = tree(p, method="direct")
+    for got, e in zip(tree(p), exact):
+        assert error(got, e) < 1e-8
+    for got, e in zip(fmmgen.FMM(order=3, source_order=1).build(x)(p, method="direct"), exact):
+        assert error(got, e) < 1e-12
+
+
+@pytest.mark.parametrize("kw", [dict(kernel=yukawa(1.0)), dict(source_order=2), dict(target="vulkan")])
 def test_spherical_restrictions(kw):
     with pytest.raises(ValueError, match="spherical"):
         fmmgen.FMM(order=4, backend="spherical", **kw)

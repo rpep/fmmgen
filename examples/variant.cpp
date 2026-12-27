@@ -3,7 +3,8 @@
 #include "utils.hpp"
 #include <stdexcept>
 
-#ifdef FMMGEN_SPHERICAL
+// Set by operators that are not Taylor expansions, which have tables of their sizes.
+#if defined FMMGEN_SPHERICAL || defined FMMGEN_OWN_SIZES
 static size_t full_msize(size_t order) { return FMMGEN_MULTIPOLESIZE[order]; }
 static size_t full_lsize(size_t order) { return FMMGEN_LOCALSIZE[order]; }
 #else

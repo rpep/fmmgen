@@ -80,27 +80,56 @@ class Manifest:
 
 
 class Backend:
-    """Protocol. Subclasses set `name`, `tiers` and implement the four methods."""
+    """One way to represent a cell, for example by Taylor coefficients: what it can do, and the code for it.
+
+    A method of your own is a subclass with at least `name`, `layout` and `generate`. After `register_backend`,
+    `fmmgen.generate` and `fmmgen.FMM` take its name as they do those of the built-in ones. The rest has defaults.
+    """
 
     name = "backend"
     tiers = ("operator",)
     dependencies = ()
     supports_prefix = False  # can emit functions under a prefix, so it can coexist with other backends
 
-    def supports(self, problem):
-        """(bool, reason)."""
-        raise NotImplementedError
+    # What `FMM` runs it with. "free": examples/tree.cpp, which pairs cells at any offset by an opening angle and calls
+    # the generated S2M, M2M, M2L, L2L, L2P, M2P and P2P_batch. "grid": a solver of its own in `sources`, with the
+    # C interface of cpp/kifmm_capi.cpp, on an octree whose cells are on a grid. It always gives four columns.
+    driver = "free"
+    loops = False      # is the generated code loops, which are worth compiling with more optimisation?
+    sources = ()       # C++ files to compile with the driver, for "grid": in the package, or absolute paths
+    gpu_sources = ()   # more of them, for target="vulkan"
+
+    def supports(self, problem, order=None, target=None):
+        """(bool, reason why not). order, target: None if it is not known yet, or does not matter."""
+        return True, ""
 
     def cost(self, problem, order):
         """Relative cost estimate used by backend="auto" (lower is better), or None if unknown."""
         return None
 
     def layout(self, problem, p, variant="full"):
+        """The `Layout` at order p."""
         raise NotImplementedError
 
     def generate(self, problem, order, name, orders=None, language="c", **options):
         """Write the sources; return a Manifest."""
         raise NotImplementedError
+
+    def compressed(self, problem):
+        """Whether there are S2Mc, M2Mc, ... with shorter expansions, which `FMM` should use."""
+        return False
+
+    def outputs(self, potential, field):
+        """(potential, field) that the code computes when these are wanted: some need one for the other."""
+        return potential, field
+
+    def leaf_size(self, order, target):
+        """Most particles in a leaf by default, or 0 if the solver decides."""
+        return 64
+
+    def compile_flags(self):
+        """More flags for the C++ compiler. Raise RuntimeError if something that it needs is missing."""
+        return ()
 
 
 def _is_laplace(kernel):
@@ -137,13 +166,16 @@ class CartesianBackend(Backend):
     def engine(self, problem):
         return "laplace" if _is_laplace(problem.kernel) and problem.nchannels == 1 else "generic"
 
-    def supports(self, problem):
+    def supports(self, problem, order=None, target=None):
         k = problem.kernel
         if not 1 <= k.dim <= 3:
             return False, "dimension must be 1, 2 or 3"
         if k.expr.has(sp.I):
             return False, "complex kernels need the kernel-independent backend, or separate real and imaginary parts"
         return True, ""
+
+    def compressed(self, problem):
+        return self.engine(problem) == "laplace" and problem.source_order <= 1
 
     def layout(self, problem, p, variant="full"):
         from .kernel import nterms, planar_sizes, shell_indices, source_indices
@@ -232,16 +264,22 @@ class SphericalBackend(Backend):
     name = "spherical"
     supports_prefix = True
     dependencies = ("libm",)
+    loops = True
     _IGNORED = ("CSE", "minpow", "horner", "report")
 
-    def supports(self, problem):
+    def supports(self, problem, order=None, target=None):
         if not _is_laplace(problem.kernel):
             return False, "only the three-dimensional Laplace kernel 1/r"
         if problem.source_order not in (0, 1) or problem.nchannels != 1:
             return False, "charges or dipoles only (source_order 0 or 1, one channel)"
         if not problem.potential:
             return False, "always computes the potential"
+        if target == "vulkan":
+            return False, "runs on the CPU only"
         return True, ""
+
+    def outputs(self, potential, field):
+        return True, field   # the potential comes on the way to the field
 
     def layout(self, problem, p, variant="full"):
         if p < 1:
@@ -294,8 +332,26 @@ class KernelIndependentBackend(Backend):
     name = "kernel-independent"
     tiers = ("pass",)
     dependencies = ("eigen",)
+    driver = "grid"
+    sources = ("kifmm/kifmm.cpp", "kifmm/kifmm_tree.cpp", "kifmm/kifmm_operators.cpp", "kifmm_capi.cpp")
+    gpu_sources = ("kifmm/vulkan_kifmm.cpp",)
 
-    def supports(self, problem):
+    def compile_flags(self):
+        from .runtime import _find_eigen
+
+        flags = _find_eigen()
+        if flags is None:
+            raise RuntimeError("backend='kernel-independent' needs Eigen: run git submodule update --init, or set "
+                               "EIGEN3_INCLUDE_DIR")
+        return flags
+
+    def outputs(self, potential, field):
+        return True, True
+
+    def leaf_size(self, order, target):
+        return 0 if target == "vulkan" else 128 if order <= 8 else 256
+
+    def supports(self, problem, order=None, target=None):
         from .kifmm import helmholtz_constant
 
         if problem.nchannels != 1:
@@ -354,8 +410,20 @@ class InterpolationBackend(Backend):
 
     name = "interpolation"
     tiers = ("pass",)
+    driver = "grid"
+    sources = ("kifmm/interpolation.cpp", "kifmm/kifmm_tree.cpp", "kifmm_capi.cpp")
+    gpu_sources = ("kifmm/vulkan_interpolation.cpp",)
 
-    def supports(self, problem):
+    def compile_flags(self):
+        return ("-DFMMGEN_INTERPOLATION",)
+
+    def outputs(self, potential, field):
+        return True, True
+
+    def leaf_size(self, order, target):
+        return 0 if target == "vulkan" else 128 if order <= 8 else 256
+
+    def supports(self, problem, order=None, target=None):
         if problem.kernel.dim != 3 or problem.kernel.expr.has(sp.I):
             return False, "the kernel must be real and three-dimensional"
         if problem.nchannels != 1:

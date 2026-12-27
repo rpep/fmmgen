@@ -45,16 +45,11 @@ _PACKAGE = Path(__file__).resolve().parent
 _SOURCES = ("tree.cpp", "calculate.cpp", "utils.cpp", "variant.cpp")
 _HEADERS = ("tree.hpp", "calculate.hpp", "utils.hpp", "variant.hpp")
 _VULKAN = ("vulkan/vulkan_fmm.cpp", "vulkan/vulkan_fmm.hpp", "vulkan/vulkan_context.hpp")
-_KIFMM = ("kifmm/kifmm.cpp", "kifmm/kifmm_tree.cpp", "kifmm/kifmm_operators.cpp")
 _KIFMM_HEADERS = ("kifmm/kifmm.hpp", "kifmm/kifmm_tree.hpp", "kifmm/kifmm_operators.hpp", "kifmm/vulkan_kifmm.hpp",
                   "kifmm/fft_factors.hpp", "kifmm/fft_m2l.hpp", "kifmm/interpolation.hpp",
                   "kifmm/vulkan_solver.hpp", "kifmm/vulkan_interpolation.hpp")
-_KIFMM_VULKAN = "kifmm/vulkan_kifmm.cpp"
-_INTERPOLATION_VULKAN = "kifmm/vulkan_interpolation.cpp"
-_INTERPOLATION = ("kifmm/interpolation.cpp", "kifmm/kifmm_tree.cpp")
 # Let the compiler vectorise loops over particles; unlike -ffast-math these change no results.
 _VECTOR = ("-O3", "-fopenmp-simd", "-fno-math-errno", "-fno-trapping-math")
-_OWN_TREE = ("kernel-independent", "interpolation")   # backends with a tree of their own, from examples/kifmm
 _METHODS = {"fmm": 0, "barnes-hut": 1, "direct": 2}
 
 _VULKAN_PROBE = r"""
@@ -247,12 +242,14 @@ def _machine():
 
 
 def _cache_key(kernel, options, cc, extra):
+    from .backend import get_backend
+
+    backend = get_backend(options["backend"])
     h = hashlib.sha256()
     for f in sorted(_PACKAGE.glob("*.py")):
         h.update(f.read_bytes())
-    for name in dict.fromkeys((*_SOURCES, *_HEADERS, *_VULKAN, *_KIFMM, *_KIFMM_HEADERS, _KIFMM_VULKAN,
-                               *_INTERPOLATION, _INTERPOLATION_VULKAN, "capi.cpp", "kifmm_capi.cpp", "guarded.hpp",
-                               "lattice.hpp", "serial/omp.h")):
+    for name in dict.fromkeys((*_SOURCES, *_HEADERS, *_VULKAN, *_KIFMM_HEADERS, *backend.sources, *backend.gpu_sources,
+                               "capi.cpp", "guarded.hpp", "lattice.hpp", "serial/omp.h")):
         h.update(_cpp(name).read_bytes())
     described = None
     if kernel is not None:
@@ -264,42 +261,33 @@ def _cache_key(kernel, options, cc, extra):
 
 def _compile(d, kernel, options, cc, vulkan):
     """Generate the operators in d and build library.so there."""
-    from .backend import generate
-    from .kernel import Kernel
+    from .backend import generate, get_backend
 
-    if kernel is None:
-        x, y, z = sp.symbols("x y z")
-        kernel = Kernel(1 / sp.sqrt(x**2 + y**2 + z**2), (x, y, z), name="laplace")
-    kifmm = options["backend"] == "kernel-independent"
-    own_tree = kifmm or options["backend"] == "interpolation"
+    backend = get_backend(options["backend"])
+    grid = backend.driver == "grid"
     kw = dict(compress=options["compress"]) if options["compress"] else {}
     if vulkan:
-        kw["targets"] = ("vulkan",) if own_tree else ("cpu", "vulkan")
-    if not own_tree:
-        # The spherical operators compute the potential on the way to the field.
-        kw.update(potential=options["potential"] or options["backend"] == "spherical", field=options["field"])
+        kw["targets"] = ("vulkan",) if grid else ("cpu", "vulkan")
+    if not grid:
+        kw.update(potential=options["potential"], field=options["field"])
     with open(os.devnull, "w") as quiet, redirect_stdout(quiet):
-        generate(kernel, options["order"], "operators", backend=options["backend"], orders=[options["order"]],
-                 language="c++", source_order=options["source_order"], planar=options["dim"] == 2, src_dir=str(d),
-                 include_dir=str(d), manifest=False, **kw)
+        generate(kernel or _laplace(), options["order"], "operators", backend=options["backend"],
+                 orders=[options["order"]], language="c++", source_order=options["source_order"],
+                 planar=options["dim"] == 2, src_dir=str(d), include_dir=str(d), manifest=False, **kw)
 
-    sources = [_cpp(n) for n in (
-        (*(_KIFMM if kifmm else _INTERPOLATION), "kifmm_capi.cpp") if own_tree else (*_SOURCES, "capi.cpp"))]
-    flags = [*cc.flags, f"-I{d}", f"-I{_cpp('tree.hpp').parent}", f"-I{_cpp('guarded.hpp').parent}"]
+    sources = [_cpp(n) for n in (backend.sources if grid else (*_SOURCES, "capi.cpp"))]
+    flags = [*cc.flags, *backend.compile_flags(), f"-I{d}", f"-I{_cpp('tree.hpp').parent}",
+             f"-I{_cpp('guarded.hpp').parent}"]
     link = list(cc.link)
     if vulkan:
         _, vk_flags, vk_link = _find_vulkan()
         flags += ["-DFMMGEN_VULKAN", *vk_flags]
         link += vk_link
-    if kifmm:
-        flags += _find_eigen()
-    elif own_tree:
-        flags.append("-DFMMGEN_INTERPOLATION")
     wanted = [(name.upper(), int(options[name])) for name in ("potential", "field")]
-    if own_tree:
+    if grid:
         flags += [f"-DFMMGEN_{name}={value}" for name, value in wanted]
     if vulkan:
-        sources.append(_cpp(_KIFMM_VULKAN if kifmm else _INTERPOLATION_VULKAN if own_tree else "vulkan/vulkan_fmm.cpp"))
+        sources += [_cpp(n) for n in (backend.gpu_sources if grid else ("vulkan/vulkan_fmm.cpp",))]
 
     def run(command):
         r = subprocess.run([str(c) for c in command], cwd=d, capture_output=True, text=True)
@@ -312,12 +300,10 @@ def _compile(d, kernel, options, cc, vulkan):
             defines = [f"-DWANT_{name}={value}" for name, value in wanted]
             list(pool.map(lambda f: run([glslc, "-O", "-mfmt=c", *defines, f, "-o", f"{f}.inc"]),
                           sorted(d.glob("*.comp"))))
-        jobs = [(_VECTOR if own_tree else ("-O3",), s, d / f"{s.stem}.o") for s in sources]
-        if not own_tree:
-            # As in examples/Makefile: long straight-line code gains nothing from -O3, but the spherical
-            # operators are loops.
-            loops = options["backend"] == "spherical"
-            jobs.append((_VECTOR if loops else ("-O1",), d / "operators.cpp", d / "operators.o"))
+        jobs = [(_VECTOR if grid else ("-O3",), s, d / f"{s.stem}.o") for s in sources]
+        if not grid:
+            # As in examples/Makefile: long straight-line code gains nothing from -O3.
+            jobs.append((_VECTOR if backend.loops else ("-O1",), d / "operators.cpp", d / "operators.o"))
         list(pool.map(lambda j: run([cc.path, *flags, *j[0], "-c", j[1], "-o", j[2]]), jobs))
     run([cc.path, *cc.flags, "-shared", *(j[2] for j in jobs), "-o", "library.so", *link])
 
@@ -350,17 +336,25 @@ _LIBRARIES = {}
 _BUILDING = threading.Lock()
 
 
+def _laplace():
+    from .kernel import Kernel
+
+    x, y, z = sp.symbols("x y z")
+    return Kernel(1 / sp.sqrt(x**2 + y**2 + z**2), (x, y, z), name="laplace")
+
+
 def _library(kernel, options, vulkan):
+    from .backend import get_backend
+
+    backend = get_backend(options["backend"])
     cc = _find_compiler()
     if cc is None:
         raise RuntimeError(f"cannot compile the operators: {available_targets()['cpu'].detail}")
-    if kernel is not None and (kernel.derivs or kernel._radial_derivs_fn):
-        key = None   # Python hooks cannot be hashed reliably: build afresh
+    hooks = kernel is not None and (kernel.derivs or kernel._radial_derivs_fn)
+    if hooks or type(backend).__module__ != f"{__package__}.backend":
+        key = None   # Python hooks, and backends from elsewhere, cannot be hashed reliably: build afresh
     else:
-        extra = [_find_vulkan()[1:] if vulkan else None]
-        if options["backend"] == "kernel-independent":
-            extra.append(_find_eigen())
-        key = _cache_key(kernel, options, cc, extra)
+        key = _cache_key(kernel, options, cc, [_find_vulkan()[1:] if vulkan else None, backend.compile_flags()])
     with _BUILDING:
         if key in _LIBRARIES:
             return _LIBRARIES[key]
@@ -392,12 +386,13 @@ class FMM:
         field of particles that are much closer to each other than a leaf is wide, as on a surface.
     backend: how a cell is represented.
         "cartesian": Taylor expansions, for any kernel and source order.
-        "spherical": spherical harmonics, for Laplace with charges on the CPU. Better at high accuracy.
+        "spherical": spherical harmonics, for Laplace with charges or dipoles on the CPU. Better at high accuracy.
         "kernel-independent": densities on a surface, for Laplace, `fmmgen.kernel.yukawa` and
         `fmmgen.kernel.helmholtz`, with any source order. Its order means something else: it runs from 2 to 16,
         or to 10 with target="vulkan", and 6 gives about 1e-6. With `helmholtz`, which is complex, so are the results.
         "interpolation": values on a grid, for any real kernel and source order. Its order, from 2 to 12, or to 8 with
         target="vulkan", is the number of grid points along an edge: 8 gives about 1e-6 and 12 about 1e-8.
+        Or the name of a `fmmgen.Backend` of your own, after `register_backend`.
 
     The first use of a combination generates and compiles the operators, which takes from seconds to
     minutes, growing quickly with the order; after that they are loaded from `cache_directory()`.
@@ -405,7 +400,7 @@ class FMM:
 
     def __init__(self, order=6, kernel=None, *, source_order=0, potential=True, field=True, dim=3, target="cpu",
                  accurate=False, backend="cartesian"):
-        from .backend import _is_laplace
+        from .backend import Problem, _is_laplace, backends
         from .kernel import Kernel
 
         if kernel is not None and not (isinstance(kernel, Kernel) and kernel.dim == 3):
@@ -420,31 +415,35 @@ class FMM:
             raise ValueError("target must be 'cpu' or 'vulkan'")
         if accurate and target != "vulkan":
             raise ValueError("accurate applies to target='vulkan': the CPU is already double precision")
-        if backend not in ("cartesian", "spherical", *_OWN_TREE):
-            raise ValueError("backend must be 'cartesian', 'spherical', 'kernel-independent' or 'interpolation'")
+        if backend not in backends():
+            raise ValueError(f"backend must be one of {sorted(backends())}")
         if kernel is not None and _is_laplace(kernel):
             kernel = None
-        kifmm = backend == "kernel-independent"
-        if backend in _OWN_TREE and dim != 3:
+        self._method = backends()[backend]
+        self._grid = self._method.driver == "grid"
+        if self._grid and dim != 3:
             raise ValueError(f"backend='{backend}' needs dim=3")
-        if backend == "spherical" and (kernel is not None or source_order or target != "cpu"):
-            raise ValueError("backend='spherical' needs the Laplace kernel, source_order=0 and target='cpu'")
+        # What the generated code computes, which can be more than what is wanted
+        computed = self._method.outputs(potential, field)
+        problem = Problem(kernel or _laplace(), source_order, 1, *computed)
+        ok, why = self._method.supports(problem, order, target)
+        if not ok:
+            raise ValueError(f"backend='{backend}': {why}")
         if target == "vulkan":
             status = _find_vulkan()[0]
             if not status:
                 raise RuntimeError(f"target='vulkan' is not available: {status.detail}")
-        if kifmm and _find_eigen() is None:
-            raise RuntimeError("backend='kernel-independent' needs Eigen: run git submodule update --init, or set "
-                               "EIGEN3_INCLUDE_DIR")
+        self._method.compile_flags()   # raises if something is missing
         self.order, self.kernel, self.source_order, self.dim = order, kernel, source_order, dim
         self.potential, self.field, self.target, self.accurate = potential, field, target, accurate
         # The trace-free operators are the faster ones, where they exist.
-        self._compress = kernel is None and source_order <= 1 and dim == 3 and backend == "cartesian"
+        self._compress = dim == 3 and self._method.compressed(problem)
+        self._columns = int(computed[0]) + 3 * int(computed[1])
         self.backend, self._complex = backend, kernel is not None and kernel.expr.has(sp.I)
-        options = dict(order=order, source_order=source_order, potential=potential, field=field, dim=dim,
+        # A solver on a grid can leave out what is not wanted, and gives zeros for it.
+        wanted = (potential, field) if self._grid else computed
+        options = dict(order=order, source_order=source_order, potential=wanted[0], field=wanted[1], dim=dim,
                        compress=self._compress, backend=backend)
-        if backend == "spherical" and field:   # the same operators either way: `Tree` picks
-            options["potential"] = True
         self._library = _library(kernel, options, target == "vulkan")
 
     @property
@@ -469,17 +468,10 @@ class FMM:
         use 128 or 256 on the CPU, depending on the order, and on the GPU whatever should be fastest for these
         positions.
         """
-        if self.backend in _OWN_TREE and theta is not None:
+        if self._grid and theta is not None:
             raise ValueError(f"the {self.backend} backend has no opening angle: change the order instead")
-        return Tree(self, positions, 0.4 if theta is None else theta, ncrit or self._default_ncrit(), targets, period,
-                    copies)
-
-    def _default_ncrit(self):
-        if self.backend not in _OWN_TREE:
-            return 64
-        if self.target == "vulkan":
-            return 0   # the solver picks one
-        return 128 if self.order <= 8 else 256
+        return Tree(self, positions, 0.4 if theta is None else theta,
+                    ncrit or self._method.leaf_size(self.order, self.target), targets, period, copies)
 
     def __call__(self, positions, sources, **options):
         """Build a tree and solve once. See `build` and `Tree`."""
@@ -516,7 +508,7 @@ class Tree:
             x = self._lattice.tile(x)
         # The tree splits a cell until it holds fewer than ncrit particles, which never happens if that
         # many coincide.
-        if fmm.backend not in _OWN_TREE and np.unique(
+        if not fmm._grid and np.unique(
                 x if y is None else np.concatenate([x, y]), axis=0, return_counts=True)[1].max() >= ncrit:
             raise ValueError("ncrit must exceed the number of particles at any one position")
         y = np.empty((0, fmm.dim)) if y is None else y
@@ -536,18 +528,15 @@ class Tree:
         """
         if method not in _METHODS:
             raise ValueError(f"method must be one of {sorted(_METHODS)}")
-        if method == "barnes-hut" and self.fmm.backend in _OWN_TREE:
+        if method == "barnes-hut" and self.fmm._grid:
             raise ValueError(f"the {self.fmm.backend} backend has no Barnes-Hut method")
         number = np.complex128 if self.fmm._complex else np.float64
         s = np.ascontiguousarray(sources, dtype=number)
         size = self.fmm.source_size
         if s.shape != (self.size, size) and not (size == 1 and s.shape == (self.size,)):
             raise ValueError(f"sources must have shape ({self.size}, {size}), not {s.shape}")
-        columns = int(self.fmm.potential) + 3 * int(self.fmm.field)
-        if self.fmm.field and self.fmm.backend != "cartesian" or self.fmm.backend in _OWN_TREE:
-            columns = 4   # with zeros for what was not asked for
         s = s.reshape(self.size, -1)
-        out = np.zeros((self.targets, columns), dtype=number)
+        out = np.zeros((self.targets, self.fmm._columns), dtype=number)
         near = s if self._lattice is None else np.tile(s, (len(self._lattice.near_shifts), 1))
         self.fmm._library.call("fmmgen_solve", self._handle, near.view(np.float64),
                                out.view(np.float64), _METHODS[method])
