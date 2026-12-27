@@ -79,6 +79,7 @@ uint32_t narrow(size_t v) {
 template <int D>
 struct VulkanFMM<D>::Impl {
   Tree<D> &tree;
+  const bool accurate;
   std::shared_ptr<Context> vk = shared_context();
   Timers timers{*vk};
   const FmmgenVulkanM2L *op = nullptr;
@@ -89,13 +90,14 @@ struct VulkanFMM<D>::Impl {
   double factor = 1.0;           // the shaders compute this times the kernel
   std::vector<Buffer> owned;
   Buffer M, L, S;
+  Buffer cell, body, low, target, target_low;   // where the cells are, and the particles in them
   Pipeline m2l;
   // One for all sources, or one for each kind (see SourceKinds) with results of its own.
   std::vector<Pipeline> p2p;
   std::vector<Buffer> F;
 
-  Impl(Tree<D> &t, bool accurate) : tree(t) {
-    try { create(accurate); } catch (...) { release(); throw; }
+  Impl(Tree<D> &t, bool accurate) : tree(t), accurate(accurate) {
+    try { create(); } catch (...) { release(); throw; }
   }
   ~Impl() { release(); }
 
@@ -112,7 +114,32 @@ struct VulkanFMM<D>::Impl {
     return owned.back();
   }
 
-  void create(bool accurate) {
+  // Of all particles, from the centres of their leaves.
+  void place() {
+    const auto offsets = [&](const std::array<std::vector<double>, D> &from, size_t m, const float *q, Buffer &high,
+                             Buffer &rest) {
+      float *b = high.template as<float>() + 4 * m;
+      b[2] = b[3] = 0.0f;
+      for (int d = 0; d < D; d++) {
+        const double offset = (from[d][m] - tree.cells[0].centre[d]) / H - (double)q[d];
+        b[d] = (float)offset;
+        if (accurate) rest.template as<float>()[4*m + d] = (float)(offset - (double)b[d]);
+      }
+      if (accurate) for (int d = D; d < 4; d++) rest.template as<float>()[4*m + d] = 0.0f;
+    };
+    #pragma omp parallel for schedule(static)
+    for (size_t c = 0; c < tree.cells.size(); c++) {
+      const Cell<D> &k = tree.cells[c];
+      const float *q = cell.as<float>() + 4 * c;
+      if (k.nchild) continue;
+      for (size_t m = k.body_offset; m < k.body_offset + k.nsource; m++) offsets(tree.body, m, q, body, low);
+      if (tree.separate)
+        for (size_t m = k.target_offset; m < k.target_offset + k.ntarget; m++)
+          offsets(tree.target(), m, q, target, target_low);
+    }
+  }
+
+  void create() {
     const size_t nc = tree.cells.size(), np = tree.particles.size(), nt = tree.ntargets();
     narrow(std::max(np * FMMGEN_SOURCESIZE, nt * FMMGEN_OUTPUTSIZE));
     const int flat = kernel_dim == 2 ? FMMGEN_VK_FULL : FMMGEN_VK_PLANAR;
@@ -139,10 +166,12 @@ struct VulkanFMM<D>::Impl {
     h.resize(nc);
     if (near->size) factor = kernel_factor(H, near->size);
 
-    Buffer cell = buffer(16 * nc), body = buffer(16 * np), leaf = buffer(4 * nt);
-    Buffer low = accurate ? buffer(16 * np) : Buffer();
-    Buffer target = tree.separate ? buffer(16 * nt) : body;
-    Buffer target_low = tree.separate && accurate ? buffer(16 * nt) : low;
+    cell = buffer(16 * nc);
+    body = buffer(16 * np);
+    Buffer leaf = buffer(4 * nt);
+    low = accurate ? buffer(16 * np) : Buffer();
+    target = tree.separate ? buffer(16 * nt) : body;
+    target_low = tree.separate && accurate ? buffer(16 * nt) : low;
     M = buffer(4 * nc * SETS * op->msize);
     L = buffer(4 * nc * SETS * op->lsize, Memory::ReadBack);
     S = buffer(4 * np * FMMGEN_SOURCESIZE);
@@ -172,22 +201,9 @@ struct VulkanFMM<D>::Impl {
         range[pass].template as<uint32_t>()[2*c + 1] = is_leaf ? narrow(end - begin) : 0;
       }
       if (!is_leaf) continue;
-      const auto place = [&](const std::array<std::vector<double>, D> &from, size_t m, Buffer &high, Buffer &rest) {
-        float *b = high.template as<float>() + 4 * m;
-        b[2] = b[3] = 0.0f;
-        for (int d = 0; d < D; d++) {
-          const double offset = (from[d][m] - tree.cells[0].centre[d]) / H - (double)q[d];
-          b[d] = (float)offset;
-          if (accurate) rest.template as<float>()[4*m + d] = (float)(offset - (double)b[d]);
-        }
-        if (accurate) for (int d = D; d < 4; d++) rest.template as<float>()[4*m + d] = 0.0f;
-      };
-      for (size_t m = k.body_offset; m < k.body_offset + k.nsource; m++) place(tree.body, m, body, low);
-      for (size_t m = k.target_offset; m < k.target_offset + k.ntarget; m++) {
-        if (tree.separate) place(tree.target(), m, target, target_low);
-        leaf.as<uint32_t>()[m] = (uint32_t)c;
-      }
+      for (size_t m = k.target_offset; m < k.target_offset + k.ntarget; m++) leaf.as<uint32_t>()[m] = (uint32_t)c;
     }
+    place();
 
     auto groups = [&](const std::vector<size_t> &offsets) {
       Buffer b = buffer(4 * offsets.size());
@@ -252,8 +268,11 @@ struct VulkanFMM<D>::Impl {
     const double pair = 1.0 + (double)(SETS - 1) / 8;   // more sets take less than that many times longer
     for (size_t k = 0; k < passes; k++) {
       std::vector<double> targets(nc, 0.0);   // sources seen by each particle of a leaf
-      for (const Interaction &i : tree.P2P_list)
-        targets[i.target] += (double)range[k].template as<uint32_t>()[2 * i.source + 1];
+      const uint32_t *const many = range[k].template as<uint32_t>();
+      #pragma omp parallel for schedule(static)
+      for (size_t c = 0; c < nc; c++)
+        for (size_t i = tree.P2P_group[c]; i < tree.P2P_group[c + 1]; i++)
+          targets[c] += (double)many[2 * tree.P2P_list[i].source + 1];
       vk->record(p2p[k], split(nt, P2P_PER_SUBMIT, most, [&](size_t m) { return pair * targets[leaf_of[m]]; }), timers, "P2P");
     }
   }
@@ -344,6 +363,7 @@ struct VulkanFMM<D>::Impl {
 
 template <int D> VulkanFMM<D>::VulkanFMM(Tree<D> &tree, bool accurate) : impl(new Impl(tree, accurate)) {}
 template <int D> VulkanFMM<D>::~VulkanFMM() = default;
+template <int D> void VulkanFMM<D>::move() { impl->place(); }
 template <int D> void VulkanFMM<D>::compute_field_fmm(double *F) { impl->solve(F); }
 template <int D> std::string VulkanFMM<D>::device_name() const { return impl->vk->properties.deviceName; }
 

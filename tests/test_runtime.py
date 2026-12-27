@@ -384,6 +384,51 @@ def test_kd_tree(backend, target):
     assert max(map(error, tree(q), tree(q, method="direct"))) < 3e-5
 
 
+@pytest.mark.parametrize("tree", ["octree", "kd"])
+@pytest.mark.parametrize("backend, target", TARGETS)
+def test_update(backend, target, tree):
+    if tree == "kd" and backend in ("kernel-independent", "interpolation"):
+        pytest.skip("needs an octree")
+    status = fmmgen.available_targets()[target]
+    if not status:
+        pytest.skip(status.detail)
+    rng = np.random.default_rng(8)
+    x, y, v = rng.uniform(-1, 1, (4000, 3)), rng.uniform(-1, 1, (300, 3)), rng.normal(size=(4000, 3))
+    q, p = rng.normal(size=4000), rng.normal(size=(500, 3))
+    fmm = fmmgen.FMM(order=6, backend=backend, target=target)
+    limit = 1e-3 if backend == "interpolation" else 1e-4
+    trees = [fmm.build(x, tree=tree), fmm.build(charges=x, dipoles=x[:500], targets=y, tree=tree)]
+    s = [dict(charges=q), dict(charges=q, dipoles=p)]
+    kept = []
+    for step in (0.0, 1e-4, 1e-3, 0.3):   # the last one is much larger than a cell
+        x = x + step * v + [3 * step, 0, 0]
+        y = y + [3 * step, 0, 0]
+        kept.append(trees[0].update(x))
+        trees[1].update(charges=x, dipoles=x[:500], targets=y)
+        for t, new, sources in zip(trees, (fmm.build(x, tree=tree), fmm.build(
+                charges=x, dipoles=x[:500], targets=y, tree=tree)), s):
+            for method in ("fmm", "direct"):
+                for got, want in zip(t(**sources, method=method), new(**sources, method="direct")):
+                    assert error(got, want) < (limit if method == "fmm" else 1e-12)
+    own = backend in ("kernel-independent", "interpolation")
+    assert kept == ([False] * 4 if own else [True, True, True, False])
+    for wrong in (dict(positions=x[1:]), dict(positions=x, targets=y), dict(charges=x)):
+        with pytest.raises(ValueError):
+            trees[0].update(**wrong)
+    if tree == "octree" and not own:
+        with pytest.raises(ValueError, match="any one position"):
+            trees[0].update(np.where(np.arange(4000)[:, None] < 200, 5.0, x))
+        assert error(trees[0](q)[1], fmm.build(x)(q)[1]) < 1e-5
+
+
+def test_update_of_periodic_copies():
+    x = points(n=500)
+    fmm, q = fmmgen.FMM(order=6, domain=fmmgen.Space(period=(4.0, 4.0), copies=(3, 3))), sources(n=500)
+    tree = fmm.build(x)
+    assert not tree.update(x[::-1])
+    assert error(tree(q)[1], fmm.build(x[::-1])(q)[1]) < 1e-12
+
+
 def test_kd_tree_options():
     x = points()
     with pytest.raises(ValueError, match="'kd'"):

@@ -24,6 +24,8 @@ public:
 
   //! Same result as Tree::compute_field_fmm, to single precision.
   void compute_field_fmm(double *F);
+  //! After Tree::move.
+  void move();
   std::string device_name() const;
 
 private:

@@ -32,6 +32,21 @@ Pro, in ms, with each tree's default `theta` and `ncrit`:
 
 The spherical backend gains in the cube because the octree's leaves happen to be too small there, which `ncrit=128` also cures.
 
+## Moving points
+
+`tree.update(x)` moves the points of a tree. Give what was given to `build`, targets included, as many points in the same order:
+
+```python
+for step in range(1000):
+    x += dt * v
+    tree.update(x)
+    phi, field = tree(q)
+```
+
+After small steps it keeps the cells, which takes about 3 ms for 100,000 points on an M2 Pro, against 13 to 18 ms for a new tree.
+When the cells no longer suit the points it builds the tree again, so the accuracy stays that of a new one. It returns
+whether the cells were kept. The kernel-independent and interpolation backends, and periodic systems, always build again.
+
 ## The opening angle of each
 
 Two cells act on each other as a whole if they are further apart than their sizes divided by `theta`. A box that fits its points is

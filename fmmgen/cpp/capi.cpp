@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -31,12 +32,16 @@ struct Solver {
   virtual ~Solver() {}
   virtual void solve(const double *sources, double *out, int method) = 0;
   virtual double shortest_far() const = 0;
+  virtual bool move(const double *x, const double *y) = 0;
+  virtual void rebuild() = 0;
 };
 
 template <int D>
 struct TreeSolver : Solver {
   std::vector<double> positions, targets, sources;   // the tree keeps pointers into the first and last
   FMMVariantKind kind;
+  std::function<Tree<D>()> build;
+  bool accurate;
   Tree<D> tree;
 #ifdef FMMGEN_VULKAN
   std::unique_ptr<VulkanFMM<D>> gpu;
@@ -46,12 +51,37 @@ struct TreeSolver : Solver {
              const double *y, size_t m, const std::vector<size_t> &counts, bool fitted)
       : positions(x, x + D * n), targets(y, y + D * m), sources(FMMGEN_SOURCESIZE * n, 0.0), kind(k) {
     fmm_select(kind);
-    tree = build_tree<D>(positions.data(), sources.data(), n, ncrit, order, theta, m ? targets.data() : nullptr, m,
-                         counts, fitted);
+    build = [=] {
+      return build_tree<D>(positions.data(), sources.data(), n, ncrit, order, theta, m ? targets.data() : nullptr, m,
+                           counts, fitted);
+    };
+    accurate = use_gpu == 2;
+    tree = build();
 #ifdef FMMGEN_VULKAN
     if (use_gpu) gpu.reset(new VulkanFMM<D>(tree, use_gpu == 2));
 #else
     if (use_gpu) throw std::runtime_error("built without Vulkan");
+#endif
+  }
+
+  bool move(const double *x, const double *y) override {
+    std::copy(x, x + positions.size(), positions.begin());
+    std::copy(y, y + targets.size(), targets.begin());
+    if (!tree.move(targets.data(), 1.05)) return false;
+#ifdef FMMGEN_VULKAN
+    if (gpu) gpu->move();
+#endif
+    return true;
+  }
+
+  void rebuild() override {
+    fmm_select(kind);
+#ifdef FMMGEN_VULKAN
+    const auto before = std::move(gpu);   // until there is another one, to keep the device
+#endif
+    tree = build();
+#ifdef FMMGEN_VULKAN
+    if (before) gpu.reset(new VulkanFMM<D>(tree, accurate));
 #endif
   }
 
@@ -100,6 +130,16 @@ int fmmgen_create(void **handle, int dim, const double *x, size_t n, size_t ncri
           x, n, ncrit, order, theta, compressed ? FMMVariantKind::Compressed : FMMVariantKind::Full, gpu, targets, m,
           each, fitted != 0));
   });
+}
+
+// New positions for the same particles, and targets if it was made with some. kept: whether the cells can stay. If not
+// call fmmgen_rebuild before anything else.
+int fmmgen_move(void *handle, const double *x, const double *targets, int *kept, char *error, size_t length) {
+  return guarded(error, length, [&] { *kept = static_cast<Solver *>(handle)->move(x, targets); });
+}
+
+int fmmgen_rebuild(void *handle, char *error, size_t length) {
+  return guarded(error, length, [&] { static_cast<Solver *>(handle)->rebuild(); });
 }
 
 // method: 0 FMM, 1 Barnes-Hut, 2 direct summation.
