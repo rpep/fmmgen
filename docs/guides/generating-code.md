@@ -196,7 +196,7 @@ for, and listed with their layouts under `variants` in the manifest:
 
 - `planar=True` (any three-dimensional kernel): sources and targets confined to the z = 0 plane, with
   moments still full 3D. Operators `S2Mxy_p`, `M2Lxy_p`, ... , `P2Pxy`, `P2P_batchxy` take smaller arrays
-  (n_z <= source order for the multipole array, n_z <= 1 for the local array, or 0 without the field). It is
+  (n_z <= source order for the multipole array, n_z <= 1 for the local array, or 0 without the field, or 2 with its gradient). It is
   also an option of `generate_code` and `generate_kernel_code`, and so of vector and separable kernels.
 - `planar="in-plane"`: the same for moments in the plane too, so that n_z = 0 is enough. Every function, also the ones
   not for the plane, takes sources without components out of it: two numbers for a dipole.

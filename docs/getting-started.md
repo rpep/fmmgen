@@ -77,6 +77,19 @@ phi, field = fmmgen.FMM(order=6, source_order=1)(x, p)
 A dipole's potential here is `p · ∇G`, with the gradient taken at the point where the potential is wanted. For G = 1/r that is
 minus the usual potential of a dipole, so pass `-p` for that.
 
+(the-gradient-of-the-field)=
+## The gradient of the field
+
+`gradient=True` adds the derivatives of the field, a symmetric matrix for each particle:
+
+```python
+phi, field, gradient = fmmgen.FMM(order=6, gradient=True)(x, q)      # gradient is (n, 3, 3)
+```
+
+`gradient[i, a, b]` is the derivative along axis `a` of component `b` of `field[i]`. It is what the
+[force on a dipole](guides/applications.md#magnetism) takes. A solve with it takes about twice as long, or 1.6 times on a GPU. With
+`potential=False` and `field=False` it comes alone.
+
 Any other kernel goes in as `kernel=`. [Many are built in](guides/kernels.md):
 
 ```python

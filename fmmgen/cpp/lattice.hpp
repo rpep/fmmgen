@@ -70,32 +70,46 @@ inline void gather(const Grid &g, const double *x, size_t n, const double *s, si
   }
 }
 
-/*! Add the potential of C grids, and minus its gradient, at n targets y to out: [target][column][C]. The columns are
-    the potential, the field, or both in this order, going by how many there are: 1, 3 or 4. */
+/*! Add the potential of C grids, minus its gradient, and the gradient of that, at n targets y to out:
+    [target][column][C]. The columns are the potential (1), the field (3) and its gradient (6: xx, xy, xz, yy, yz, zz),
+    or some of these in this order, going by how many there are. */
 inline void spread(const Grid &g, const double *y, size_t n, const double *grid, size_t C, size_t columns, double *out) {
   const size_t p = g.p, p3 = p * p * p;
+  const bool second = columns >= 6;
+  const size_t D = second ? 3 : 2, rest = columns - (second ? 6 : 0);
+  size_t wanted[10], count = 0;
+  if (rest % 3) wanted[count++] = 0;
+  for (size_t k = 1; k < 4 && rest >= 3; k++) wanted[count++] = k;
+  for (size_t k = 4; k < 10 && second; k++) wanted[count++] = k;
   #pragma omp parallel
   {
-    std::vector<double> l(6 * p), scratch(2 * (p + 1));
+    std::vector<double> l(3 * D * p), scratch(D * (p + 1));
     #pragma omp for schedule(static)
     for (size_t i = 0; i < n; i++) {
-      for (int d = 0; d < 3; d++) g.evaluate(d, y[3 * i + d], 2, scratch.data(), &l[2 * d * p]);
-      const double *lx = &l[0], *ly = &l[2 * p], *lz = &l[4 * p];
+      for (int d = 0; d < 3; d++) g.evaluate(d, y[3 * i + d], D, scratch.data(), &l[d * D * p]);
+      const double *lx = &l[0], *ly = &l[D * p], *lz = &l[2 * D * p];
       for (size_t c = 0; c < C; c++) {
         const double *line = grid + c * p3;
-        double sum[4] = {};
+        double sum[10] = {};
         for (size_t u = 0; u < p; u++) {
-          double value = 0.0, dy = 0.0, dz = 0.0;
+          double value = 0.0, dy = 0.0, dz = 0.0, dyy = 0.0, dyz = 0.0, dzz = 0.0;
           for (size_t v = 0; v < p; v++, line += p) {
             double a = 0.0, b = 0.0;
             #pragma omp simd reduction(+:a, b)
             for (size_t j = 0; j < p; j++) { a += lz[j] * line[j]; b += lz[p + j] * line[j]; }
             value += ly[v] * a; dy += ly[p + v] * a; dz += ly[v] * b;
+            if (!second) continue;
+            double e = 0.0;
+            #pragma omp simd reduction(+:e)
+            for (size_t j = 0; j < p; j++) e += lz[2 * p + j] * line[j];
+            dyy += ly[2 * p + v] * a; dyz += ly[p + v] * b; dzz += ly[v] * e;
           }
           sum[0] += lx[u] * value; sum[1] -= lx[p + u] * value; sum[2] -= lx[u] * dy; sum[3] -= lx[u] * dz;
+          if (!second) continue;
+          sum[4] -= lx[2 * p + u] * value; sum[5] -= lx[p + u] * dy; sum[6] -= lx[p + u] * dz;
+          sum[7] -= lx[u] * dyy; sum[8] -= lx[u] * dyz; sum[9] -= lx[u] * dzz;
         }
-        const size_t first = columns == 3 ? 1 : 0;
-        for (size_t k = 0; k < columns; k++) out[(i * columns + k) * C + c] += sum[first + k];
+        for (size_t k = 0; k < count; k++) out[(i * columns + k) * C + c] += sum[wanted[k]];
       }
     }
   }

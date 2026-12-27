@@ -137,6 +137,16 @@ def check_planar(planar):
     return planar == "in-plane"
 
 
+def output_derivatives(dim, potential=True, field=True, gradient=False):
+    """Which derivative of the potential each of these numbers is: 0, 1 or 2."""
+    return [0] * bool(potential) + [1] * (dim * bool(field)) + [2] * (dim * (dim + 1) // 2 * bool(gradient))
+
+
+def output_size(dim, potential=True, field=True, gradient=False):
+    """Numbers per target and channel. The gradient of the field is symmetric, and only one of each pair is there."""
+    return len(output_derivatives(dim, potential, field, gradient))
+
+
 def source_size(source_order, planar=False):
     """Numbers per source and channel."""
     return source_order + 1 if planar == "in-plane" else (source_order + 1) * (source_order + 2) // 2

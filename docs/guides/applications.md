@@ -46,6 +46,9 @@ opposite sign to the usual one, so with moments `p`:
 phi, field = fmmgen.FMM(6, source_order=1)(x, -p)
 ```
 
+The force on a dipole takes the [gradient of the field](../getting-started.md#the-gradient-of-the-field), as for
+[magnetic moments](#magnetism).
+
 A periodic cell can repeat in one or two directions, for a chain or a slab. That is a [domain](periodic.md), such as
 `fmmgen.Space(period=(Lx, Ly))`. In all three, the sum of $1/r$ depends on the shape
 of the whole crystal, so there it needs a number of `copies`. All pairs are added up, so subtract those that a force field
@@ -87,6 +90,14 @@ The stray field of magnetic moments `m`, as in a micromagnetic or atomistic simu
 phi, field = fmmgen.FMM(6, source_order=1)(x, m)
 H = -field / (4 * np.pi)
 energy = -0.5 * mu_0 * np.sum(m * H)
+```
+
+The force on each moment comes from the gradient of the field, which is `(n, 3, 3)`:
+
+```python
+phi, field, gradient = fmmgen.FMM(6, source_order=1, gradient=True)(x, m)
+force = -mu_0 / (4 * np.pi) * np.einsum("nij,nj->ni", gradient, m)
+torque = mu_0 * np.cross(m, -field / (4 * np.pi))
 ```
 
 Spins on a flat lattice take `domain=fmmgen.Plane()`. They are `(n, 3)` if they can point anywhere, as in a Heisenberg model, and

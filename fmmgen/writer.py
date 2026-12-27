@@ -8,7 +8,7 @@ Created on Sat Feb  9 08:41:10 2019
 import sympy as sp
 from fmmgen.bessel import needed
 from fmmgen.printers import FunctionPrinter
-from fmmgen.utils import Nterms, check_planar, source_size
+from fmmgen.utils import Nterms, check_planar, output_size, source_size
 from fmmgen import vulkan
 import textwrap
 from fmmgen.harmonic import Nkeep
@@ -102,21 +102,26 @@ def _wrapper_declaration(decl, first):
     return head + ", int order)" + tail
 
 
-def _planar_tables(order, source_order, field, planar):
+def _planar_tables(order, source_order, field, planar, gradient=False):
     """Sizes of the planar multipole and local arrays, for each order up to this one."""
     in_plane = planar == "in-plane"
+    if gradient:
+        counted = [(2, 1), (1, -1), (0, 1)] if in_plane else [(2, 1)]   # n_z of 0 and 2, or 0 to 2
+    else:
+        counted = [(1 if field and not in_plane else 0, 1)]
     return ([Nterms_planar_M(o, source_order, 0 if in_plane else None) for o in range(order + 1)],
-            [Nterms_planar(o - source_order, 1 if field and not in_plane else 0) for o in range(order + 1)])
+            [sum(Nterms_planar(o - source_order, n) * sign for n, sign in counted) for o in range(order + 1)])
 
 
-def _write_fortran(p, body, name, order, start, orders, source_order, potential, field, compress, planar, out_dir):
+def _write_fortran(p, body, name, order, start, orders, source_order, potential, field, gradient, compress, planar,
+                   out_dir):
     """Write {name}.f90: one module holding every operator and its wrappers.
 
     Free-form Fortran 90, `implicit none` throughout. The FMMGEN_* constants
     are module parameters rather than preprocessor defines, so no cpp pass is
     needed. Wrappers mirror the C ones: M2M(..., order) selects M2M_<order>.
     """
-    osize = 1 if (potential and not field) else 3 if (field and not potential) else 4
+    osize = output_size(3, potential, field, gradient)
 
     out = [f"module {name}", "  implicit none", "  private", "  integer, parameter, public :: wp = kind(1.0d0)"]
     out += [
@@ -140,7 +145,8 @@ def _write_fortran(p, body, name, order, start, orders, source_order, potential,
         out.append(table("FMMGEN_MULTIPOLESIZE", [Nkeep(o, source_order) for o in range(order + 1)]))
         out.append(table("FMMGEN_LOCALSIZE", [Nkeep(o - source_order) for o in range(order + 1)]))
     if planar:
-        for label, values in zip(("MULTIPOLE", "LOCAL"), _planar_tables(order, source_order, field, planar)):
+        for label, values in zip(("MULTIPOLE", "LOCAL"), _planar_tables(order, source_order, field, planar,
+                                                                       gradient)):
             out.append(table(f"FMMGEN_PLANAR_{label}SIZE", values))
 
     suffix = f"_{start}"
@@ -190,6 +196,7 @@ def _order_specs(i, cfg):
     start = cfg["start"]
     potential = cfg["potential"]
     field = cfg["field"]
+    gradient = cfg["gradient"]
     atomic = cfg["atomic"]
     harmonic_derivs = cfg["harmonic_derivs"]
     compress = cfg["compress"]
@@ -260,7 +267,7 @@ def _order_specs(i, cfg):
         atomic=atomic,
     )
 
-    L2P = generate_L2P_operators(i, symbols, L_dict, potential=potential, field=field)
+    L2P = generate_L2P_operators(i, symbols, L_dict, potential=potential, field=field, gradient=gradient)
 
     Fs = sp.Matrix(L2P)
     emit(
@@ -280,6 +287,7 @@ def _order_specs(i, cfg):
         field=field,
         source_order=source_order,
         harmonic_derivs=harmonic_derivs,
+        gradient=gradient,
     )
     Fs = sp.Matrix(M2P)
     emit(
@@ -365,7 +373,8 @@ def _order_specs(i, cfg):
     # freely combinable with, compress (see the planar docstring). Same
     # "hand in the already-built uncompressed lists" pattern.
     if planar:
-        keep_M, keep_L = _keep_sets_planar(i, symbols, source_order, field=field, in_plane=planar == "in-plane")
+        keep_M, keep_L = _keep_sets_planar(i, symbols, source_order, field=field, in_plane=planar == "in-plane",
+                                           gradient=gradient)
         Mxy = sp.MatrixSymbol("M", len(keep_M), 1)
         Lxy = sp.MatrixSymbol("L", len(keep_L), 1)
 
@@ -422,6 +431,7 @@ def _order_specs(i, cfg):
                 potential=potential,
                 field=field,
                 source_order=source_order,
+                gradient=gradient,
             )
         )
         if planar == "in-plane":
@@ -708,6 +718,7 @@ def generate_code(
     src_dir=None,
     potential=True,
     field=True,
+    gradient=False,
     source_order=0,
     atomic=False,
     minpow=0,
@@ -827,6 +838,11 @@ def generate_code(
         With planar=False nothing above is altered, so the output is
         byte-identical to that of a build without this option.
 
+    potential, field, gradient, bool:
+        What L2P, M2P and P2P compute: the potential, the field, which is minus its gradient (3
+        numbers), and the gradient of the field, which is symmetric (6 numbers: xx, xy, xz, yy, yz,
+        zz). The output array holds those that are wanted in this order.
+
     source_order, int:
         If source_order > 0 then we set certain multipole terms to zero
         in the local expansion, and hence they are not used. This is useful if,
@@ -930,6 +946,7 @@ def generate_code(
         from fmmgen.kernel import generate_kernel_code
 
         generate_kernel_code(kernel, order - 1, name, language=language, CSE=CSE, potential=potential, field=field,
+                             gradient=gradient,
                              minpow=minpow or None, include_dir=include_dir, src_dir=src_dir, targets=targets,
                              near_kernel=near_kernel)
         return
@@ -1004,6 +1021,8 @@ def generate_code(
         # and the order of the approximation. For now, we
         # leave it as a simple symbolic derivative.
         start += 1
+    if gradient:   # likewise, for second derivatives
+        start = source_order + 2
 
     check_planar(planar)
     near = None
@@ -1012,7 +1031,7 @@ def generate_code(
 
         if near_kernel.dim != 3 or near_kernel.expr.has(sp.I):
             raise ValueError("near_kernel must be real and three-dimensional")
-        near = _ops_P2P(near_kernel, potential, field, source_order, variables=symbols)
+        near = _ops_P2P(near_kernel, potential, field, source_order, variables=symbols, gradient=gradient)
 
     cfg = dict(
         near=near,
@@ -1021,6 +1040,7 @@ def generate_code(
         start=start,
         potential=potential,
         field=field,
+        gradient=gradient,
         atomic=atomic,
         harmonic_derivs=harmonic_derivs,
         compress=compress,
@@ -1076,7 +1096,7 @@ def generate_code(
                 f.write(f"{stem}_{i},{counts[f'{prefix}{stem}_{i}']}\n")
     body = "".join(code for _, code in chunks)
     if language == "fortran":
-        _write_fortran(p, body, name, order, start, orders, source_order, potential, field,
+        _write_fortran(p, body, name, order, start, orders, source_order, potential, field, gradient,
                        compress, planar, src_dir or include_dir)
         return
 
@@ -1140,13 +1160,7 @@ def generate_code(
     f.write(f"#define {m}MAXORDER {order}\n")
     f.write(f"#define {m}SOURCEORDER {source_order}\n")
     f.write(f"#define {m}SOURCESIZE {source_size(source_order, planar)}\n")
-    if potential and not field:
-        osize = 1
-    elif field and not potential:
-        osize = 3
-    elif field and potential:
-        osize = 4
-    f.write(f"#define {m}OUTPUTSIZE {osize}\n")
+    f.write(f"#define {m}OUTPUTSIZE {output_size(3, potential, field, gradient)}\n")
     if compress:
         # Only emitted when compressed. Uncompressed, the sizes are Nterms(order)
         # and callers already derive them that way -- adding these defines
@@ -1174,11 +1188,13 @@ def generate_code(
         # same at every source_order and must be computed per source_order,
         # not assumed to equal FMMGEN_MULTIPOLESIZE even when compress is
         # also set.
-        pmsizes, plsizes = (", ".join(map(str, v)) for v in _planar_tables(order, source_order, field, planar))
+        pmsizes, plsizes = (", ".join(map(str, v))
+                            for v in _planar_tables(order, source_order, field, planar, gradient))
         f.write(f"#define {m}PLANAR 1\n")
         f.write(
             "/* Array sizes for the *xy-suffixed* operators only. Retained set is\n"
-            "   n_z <= source_order for the multipole array, n_z <= 1 (field) or\n"
+            "   n_z <= source_order for the multipole array, "
+            + ("n_z <= 2 (gradient), <= 1 (field) or\n" if gradient else "n_z <= 1 (field) or\n") +
             "   <= 0 (potential only) for the local array. Index by order. */\n"
         )
         f.write(f"static const size_t {m}PLANAR_MULTIPOLESIZE[] = {{{pmsizes}}};\n")

@@ -70,12 +70,13 @@ def decay_rate(c):
 def _scaled(kernel):
     """The kernel s G(s r), and minus its radial derivative over r, split into real and imaginary parts.
 
-    Returns [value] and [slope], with two entries each for a complex kernel. slope times the displacement
-    is the field."""
+    Returns [value], [slope] and [bend], with two entries each for a complex kernel. slope times the displacement
+    is the field, and with the direction n of the displacement slope delta_ij + bend n_i n_j is its gradient."""
     g = kernel.profile.subs(sp.Symbol("R", positive=True), _s * _r)
     value = sp.powsimp(sp.expand(_s * g))
     slope = sp.expand(-sp.diff(value, _r) / _r)
-    parts = [e.as_real_imag() for e in (value, slope)]
+    bend = sp.expand(sp.diff(slope, _r) * _r)
+    parts = [e.as_real_imag() for e in (value, slope, bend)]
     if all(sp.simplify(im) == 0 for _, im in parts):
         return [[sp.powsimp(sp.expand(re_))] for re_, _ in parts]
     return [[sp.powsimp(sp.expand(e)) for e in p] for p in parts]
@@ -99,9 +100,10 @@ def _statements(exprs, names, printer, kind):
     return lines + [f"  {n} = {printer.doprint(e)};" for n, e in zip(names, reduced)]
 
 
-def _source_exprs(kernel, source_order):
+def _source_exprs(kernel, source_order, gradient=False):
     """Potential and field of one source, for the kernel s G(s r): four expressions, or eight with every real
-    part followed by its imaginary part for a complex kernel.
+    part followed by its imaginary part for a complex kernel. With `gradient` that of the field follows: xx, xy,
+    xz, yy, yz and zz.
 
     The numbers S[i] of a source multiply the derivatives D_m G, |m| = source_order, as in the Cartesian
     operators. With f_0 = G and f_(k+1) = f_k' / r, those are sums of polynomials P_k(x) f_k. To stay within
@@ -125,25 +127,28 @@ def _source_exprs(kernel, source_order):
                 for _ in range(m[d]):
                     term = differentiate(term, d)
             total = [a + b for a, b in zip(total, term)]
-        potential = total + [sp.Integer(0)]
-        return [potential] + [[-p for p in differentiate(total, d)] for d in range(3)]
+        out = [total] + [[-p for p in differentiate(total, d)] for d in range(3)]
+        if gradient:
+            out += [differentiate(out[1 + i], j) for i in range(3) for j in range(i, 3)]
+        return out
 
     f = _s * kernel.profile.subs(sp.Symbol("R", positive=True), _s * _r)
     h = []
-    for k in range(source_order + 2):
+    for k in range(source_order + 2 + gradient):
         re_, im = sp.expand(_r ** (2 * k) * f).as_real_imag()
         h.append([sp.powsimp(sp.expand(v)) for v in ((re_, im) if parts == 2 else (re_,))])
         f = sp.expand(sp.diff(f, _r) / _r)
     q = [contract(part) for part in range(parts)]
     out = []
-    for row in range(4):
-        power = _u ** (source_order + (row > 0))
-        re_ = sum(q[0][row][k] * h[k][0] for k in range(source_order + 2))
+    for row in range(10 if gradient else 4):
+        power = _u ** (source_order + (row > 0) + (row > 3))
+        terms = range(len(q[0][row]))
+        re_ = sum(q[0][row][k] * h[k][0] for k in terms)
         if parts == 1:
             out.append(power * re_)
         else:
-            out.append(power * (re_ - sum(q[1][row][k] * h[k][1] for k in range(source_order + 2))))
-            out.append(power * sum(q[0][row][k] * h[k][1] + q[1][row][k] * h[k][0] for k in range(source_order + 2)))
+            out.append(power * (re_ - sum(q[1][row][k] * h[k][1] for k in terms)))
+            out.append(power * sum(q[0][row][k] * h[k][1] + q[1][row][k] * h[k][0] for k in terms))
     return out
 
 
@@ -157,26 +162,26 @@ def _with_phases(exprs, printer):
     return lines, exprs
 
 
-def _glsl_sources(kernel, source_order):
+def _glsl_sources(kernel, source_order, gradient=False):
     if source_order == 0:
         return _CHARGES
     printer = GLSLCodePrinter(minpow=64)
-    lines, exprs = _with_phases([_reciprocal(e) for e in _source_exprs(kernel, source_order)], printer)
-    parts = len(exprs) // 4
+    lines, exprs = _with_phases([_reciprocal(e) for e in _source_exprs(kernel, source_order, gradient)], printer)
+    parts = len(_scaled(kernel)[0])
     names = [f"total[{i}]" for i in range(len(exprs))]
     return (_MULTIPOLES.replace("@NUMBERS@", str(len(shell_indices(3, source_order)) * parts))
             .replace("@POTENTIAL@", "\n".join(lines + _statements(exprs[:parts], names, printer, "float")))
             .replace("@FIELD@", "\n".join(lines + _statements(exprs, names, printer, "float"))))
 
 
-def _glsl_kernel(kernel):
-    value, slope = _scaled(kernel)
+def _glsl_kernel(kernel, gradient=False):
+    value, slope, bend = _scaled(kernel)
     printer, n = GLSLCodePrinter(minpow=64), len(value)
-    lines, exprs = _with_phases([_reciprocal(sp.expand(e)) for e in value + slope], printer)
-    names = ["value", "slope"] if n == 1 else ["value.x", "value.y", "slope.x", "slope.y"]
+    lines, exprs = _with_phases([_reciprocal(sp.expand(e)) for e in value + slope + bend * gradient], printer)
+    names = ["value", "slope", "bend"] if n == 1 else [f"{v}.{c}" for v in ("value", "slope", "bend") for c in "xy"]
     only_value = lines + _statements(exprs[:n], names[:n], printer, "float")
-    return _KERNEL.replace("@VALUE@", "\n".join(only_value)).replace(
-        "@BOTH@", "\n".join(lines + _statements(exprs, names, printer, "float")))
+    return (_KERNEL.replace("@VALUE@", "\n".join(only_value)).replace("@BEND@", ", out VALUE bend" * gradient)
+            .replace("@BOTH@", "\n".join(lines + _statements(exprs, names, printer, "float"))))
 
 
 def vectorisable(code):
@@ -185,23 +190,29 @@ def vectorisable(code):
     return code, _C_MATH if uses else ""
 
 
-def _c_sources(kernel, source_order):
-    exprs = _source_exprs(kernel, source_order)
+def _c_sources(kernel, source_order, gradient=False):
+    exprs = _source_exprs(kernel, source_order, gradient)
     body = "\n".join(_statements([_reciprocal(e) for e in exprs], [f"out[{i}]" for i in range(len(exprs))],
                                  CCodePrinter(minpow=64), "double"))
-    return ("/* Potential and field at (x, y, z), r from a source, for the kernel s G(s r). */\n"
+    what = "Potential, field and its gradient" if gradient else "Potential and field"
+    return (f"/* {what} at (x, y, z), r from a source, for the kernel s G(s r). */\n"
             "static inline void fmmgen_kifmm_source(double x, double y, double z, double r, double s,\n"
             "                                       const double *S, double *out) {\n"
             f"  const double u = 1.0 / r, ex = x*u, ey = y*u, ez = z*u;\n{body}\n"
             "  (void)s; (void)ex; (void)ey; (void)ez;\n}\n")
 
 
-def _c_kernel(kernel, source_order):
-    value, slope = _scaled(kernel)
+def _c_kernel(kernel, source_order, gradient=False):
+    value, slope, bend = _scaled(kernel)
     names = [f"value[{i}]" for i in range(len(value))] + [f"slope[{i}]" for i in range(len(value))]
     body = "\n".join(_statements(value + slope, names, CCodePrinter(minpow=64), "double"))
     body, helpers = vectorisable(body)
-    sources, more = vectorisable(_c_sources(kernel, source_order))
+    if gradient:
+        names = [f"bend[{i}]" for i in range(len(bend))]
+        extra = "\n".join(_statements(bend, names, CCodePrinter(minpow=64), "double"))
+        body += ("\n  (void)s;\n}\n\n/* r times the derivative of that slope. */\n"
+                 "static inline void fmmgen_kifmm_bend(double r, double s, double *bend) {\n" + vectorisable(extra)[0])
+    sources, more = vectorisable(_c_sources(kernel, source_order, gradient))
     helpers = helpers or more
     return (helpers +
             "/* s G(s r), and minus its derivative over r: real part, then the imaginary part if there is one. */\n"
@@ -213,19 +224,19 @@ def surface_points(p):
     return 6 * (p - 1) ** 2 + 2
 
 
-def _shaders(kernel, p, source_order):
+def _shaders(kernel, p, source_order, gradient=False):
     """{shader: GLSL} for order p, or for P2P if p is None."""
     components = len(_scaled(kernel)[0])
     n = surface_points(p) if p else 0
     head = ["#version 450", f"// Generated by fmmgen: kernel-independent FMM, {f'order {p}' if p else 'P2P'}.",
-            f"#define COMPLEX {int(components == 2)}"]
+            f"#define COMPLEX {int(components == 2)}", f"#define GRADIENT {int(gradient)}"]
     if p:
         head += [f"const uint ORDER = {p}u;      // surface points along an edge of the cube",
                  f"const uint SURFACE = {n}u;  // surface points in total",
                  f"const uint STRIDE = {(n + 3) // 4 * 4}u;   // rounded up, for vec4 access"]
     head = "\n".join(head) + "\n" + _COMMON
-    particles, m2l = head + _glsl_kernel(kernel), head + _M2L_COMMON
-    sources = particles + _glsl_sources(kernel, source_order)
+    particles, m2l = head + _glsl_kernel(kernel, gradient), head + _M2L_COMMON
+    sources = particles + _glsl_sources(kernel, source_order, gradient)
     if not p:
         return {"P2P": sources + _P2P}
     return {"P2S": sources + _P2S, "S2P": particles + _S2P, "translate": head + _TRANSLATE,
@@ -237,29 +248,31 @@ def output_files(name, orders, targets):
     return shaders * ("vulkan" in targets) + [f"{name}_kifmm.h"]
 
 
-def _near(kernel, source_order, vulkan, has_helpers):
+def _near(kernel, source_order, vulkan, has_helpers, gradient=False):
     """(lines for the header, GLSL for P2P) for direct sums with a kernel of any form."""
     from . import interpolation
 
     names = [str(v) for v in kernel.variables]
     x = ", ".join(f"double {v}" for v in names)
     body = interpolation._function(f"void fmmgen_kifmm_near({x}, const double *S, double *out)",
-                                   _ops_P2P(kernel, True, True, source_order),
-                                   [f"out[{i}] = " for i in range(4)], names)
+                                   _ops_P2P(kernel, True, True, source_order, gradient=gradient),
+                                   [f"out[{i}] = " for i in range(10)], names)
     body, helpers = vectorisable(body)
     out = [helpers * (not has_helpers) + "/* Potential and field of one source at the origin, for direct sums. */",
            "#define FMMGEN_KIFMM_NEAR 1", body]
     if not vulkan:
         return out, None
-    head = "#version 450\n// Generated by fmmgen: kernel-independent FMM, P2P.\n#define COMPLEX 0\n" + _COMMON
-    text, constants, n = interpolation.direct_shader(kernel, source_order, head, "fmmgen_kifmm_near_constants")
+    head = ("#version 450\n// Generated by fmmgen: kernel-independent FMM, P2P.\n#define COMPLEX 0\n"
+            f"#define GRADIENT {int(gradient)}\n" + _COMMON)
+    text, constants, n = interpolation.direct_shader(kernel, source_order, head, "fmmgen_kifmm_near_constants",
+                                                       gradient)
     return [*out, f"#define FMMGEN_KIFMM_NEAR_CONSTANTS {n}", constants, ""], text
 
 
-def write_kifmm(kernel, name, orders, out_dir, targets=("cpu",), source_order=0, near_kernel=None):
+def write_kifmm(kernel, name, orders, out_dir, targets=("cpu",), source_order=0, near_kernel=None, gradient=False):
     """Write the header for `kernel`, and the shaders if targets has "vulkan". Returns the file names.
 
-    near_kernel: another one for direct sums."""
+    near_kernel: another one for direct sums. gradient: whether to compute that of the field."""
     near_field(kernel, near_kernel)
     c = helmholtz_constant(kernel)
     most = min(MAX_ORDER[t] for t in targets)
@@ -267,13 +280,13 @@ def write_kifmm(kernel, name, orders, out_dir, targets=("cpu",), source_order=0,
         raise ValueError(f"kernel-independent orders run from {MIN_ORDER} to {most} for {', '.join(targets)}: "
                          "pass orders=[...]")
     remove_shaders(name, "KI", out_dir)
-    texts, near, functions = {}, [], _c_kernel(kernel, source_order)
+    texts, near, functions = {}, [], _c_kernel(kernel, source_order, gradient)
     if near_kernel is not None:
-        near, near_shader = _near(near_kernel, source_order, "vulkan" in targets, _C_MATH in functions)
+        near, near_shader = _near(near_kernel, source_order, "vulkan" in targets, _C_MATH in functions, gradient)
     if "vulkan" in targets:
-        texts[f"{name}_KI_P2P"] = near_shader if near else _shaders(kernel, None, source_order)["P2P"]
+        texts[f"{name}_KI_P2P"] = near_shader if near else _shaders(kernel, None, source_order, gradient)["P2P"]
         for p in orders:
-            texts.update({f"{name}_KI_{s}_{p}": t for s, t in _shaders(kernel, p, source_order).items()})
+            texts.update({f"{name}_KI_{s}_{p}": t for s, t in _shaders(kernel, p, source_order, gradient).items()})
     for stem, text in texts.items():
         with open(os.path.join(out_dir, f"{stem}.comp"), "w") as fh:
             fh.write(text)
@@ -284,6 +297,7 @@ def write_kifmm(kernel, name, orders, out_dir, targets=("cpu",), source_order=0,
            f"#define FMMGEN_KIFMM_COMPONENTS {len(_scaled(kernel)[0])}  /* 1 for a real kernel, 2 for a complex one */",
            f"#define FMMGEN_KIFMM_SOURCES {len(shell_indices(3, source_order))}  /* values per source */",
            f"#define FMMGEN_KIFMM_SOURCE_ORDER {source_order}",
+           f"#define FMMGEN_KIFMM_OUTPUTS {10 if gradient else 4}  /* potential, field, and maybe its gradient */",
            f"#define FMMGEN_KIFMM_HOMOGENEOUS {int(is_homogeneous(kernel))}",
            f"#define FMMGEN_KIFMM_DECAY {decay_rate(c)!r}  /* a, where the kernel falls off as exp(-a r) */", "",
            functions, *near]
@@ -409,15 +423,42 @@ vec2 complexMul(vec2 a, vec2 b) {
 vec4 wanted(vec4 v) { return vec4(WANT_POTENTIAL != 0 ? v.x : 0.0, WANT_FIELD != 0 ? v.yzw : vec3(0.0)); }
 mat2x4 wanted(mat2x4 v) { return mat2x4(wanted(v[0]), wanted(v[1])); }
 
+// What each particle gets is a FIELD: the potential, the field and, with GRADIENT, the xx, xy, xz, yy, yz and zz
+// components of the gradient of the field. PART is one, or its real or imaginary part.
+#if GRADIENT
+#define PART mat3x4
+mat3x4 wanted(mat3x4 v) { return mat3x4(wanted(v[0]), v[1], v[2]); }
+#else
+#define PART vec4
+#endif
+#if COMPLEX && GRADIENT
+struct FIELD { PART re; PART im; };
+FIELD wanted(FIELD v) { return FIELD(wanted(v.re), wanted(v.im)); }
+void add(inout FIELD a, FIELD b) { a.re += b.re; a.im += b.im; }
+#define ADD(a, b) add(a, b)
+#define NO_FIELD FIELD(PART(0.0), PART(0.0))
+#else
+#if COMPLEX
+#define FIELD mat2x4
+#else
+#define FIELD PART
+#endif
+#define ADD(a, b) a += b
+#define NO_FIELD FIELD(0.0)
+#endif
+
 """
 
 _KERNEL = """\
 layout(constant_id = 0) const float s = 1.0;  // the root cell's half-width
 
-#if COMPLEX
-#define FIELD mat2x4  // real and imaginary parts of (potential, field)
-#else
-#define FIELD vec4    // potential, field
+// value: the potential. slope and bend: see fmmgen_kifmm_kernel and fmmgen_kifmm_bend. n: the direction of d.
+#if GRADIENT
+PART outputs(vec3 d, vec3 n, float value, float slope, float bend) {
+  vec3 e = bend * n;
+  return PART(value, d * slope, e.x * n.x + slope, e.x * n.y, e.x * n.z, e.y * n.y + slope, e.y * n.z,
+              e.z * n.z + slope, 0.0, 0.0);
+}
 #endif
 
 // cos and sin. Vulkan only promises an absolute error of 2^-11 for its own; these polynomials
@@ -442,7 +483,7 @@ VALUE kernelValue(float r, float u) {
 }
 
 // Also minus its derivative over r.
-void kernelBoth(float r, float u, out VALUE value, out VALUE slope) {
+void kernelBoth(float r, float u, out VALUE value, out VALUE slope@BEND@) {
 @BOTH@
 }
 
@@ -467,10 +508,20 @@ FIELD field(vec3 d, VALUE q) {
   float r2 = dot(d, d);
   float u = r2 == 0.0 ? 0.0 : inversesqrt(r2);  // a branch would make P2P 15% slower
   VALUE value, slope;
+#if GRADIENT
+  VALUE bend;
+  kernelBoth(r2 * u, u, value, slope, bend);
+  bend = times(bend, q);
+#else
   kernelBoth(r2 * u, u, value, slope);
+#endif
   value = times(value, q);
   slope = times(slope, q);
-#if COMPLEX
+#if COMPLEX && GRADIENT
+  return FIELD(outputs(d, d * u, value.x, slope.x, bend.x), outputs(d, d * u, value.y, slope.y, bend.y));
+#elif GRADIENT
+  return outputs(d, d * u, value, slope, bend);
+#elif COMPLEX
   return mat2x4(vec4(value.x, d * slope.x), vec4(value.y, d * slope.y));
 #else
   return vec4(value, d * slope);
@@ -522,13 +573,17 @@ FIELD sourceField(vec3 d, Source q) {
   float r2 = dot(d, d);
   float u = r2 == 0.0 ? 0.0 : inversesqrt(r2), r = r2 * u, ex = d.x * u, ey = d.y * u, ez = d.z * u;
   float S[NUMBERS] = q.moments;
-#if COMPLEX
-  float total[8];
-#else
-  float total[4];
-#endif
+  float total[(GRADIENT != 0 ? 10 : 4) * (1 + COMPLEX)];
 @FIELD@
-#if COMPLEX
+#if COMPLEX && GRADIENT
+  return FIELD(PART(total[0], total[2], total[4], total[6], total[8], total[10], total[12], total[14], total[16],
+                    total[18], 0.0, 0.0),
+               PART(total[1], total[3], total[5], total[7], total[9], total[11], total[13], total[15], total[17],
+                    total[19], 0.0, 0.0));
+#elif GRADIENT
+  return PART(total[0], total[1], total[2], total[3], total[4], total[5], total[6], total[7], total[8], total[9],
+              0.0, 0.0);
+#elif COMPLEX
   return mat2x4(total[0], total[2], total[4], total[6], total[1], total[3], total[5], total[7]);
 #else
   return vec4(total[0], total[1], total[2], total[3]);
@@ -562,7 +617,7 @@ void main() {
   vec3 x = uintBitsToFloat(targets[t].xyz);
   uint leaf = targets[t].w;
   uint last = offsets[leaf + 1u];
-  FIELD sum = FIELD(0.0);
+  FIELD sum = NO_FIELD;
   for (uint b = offsets[leaf]; b < last; ++b) {
     Block block = blocks[b];
     vec3 shift = vec3(block.shiftX, block.shiftY, block.shiftZ);
@@ -572,16 +627,16 @@ void main() {
       vec3 e = opaque(local - shift);
       error = opaque(opaque(shift - opaque(local - e)) + opaque(x - e) + targetLow[t].xyz);
     }
-    FIELD part = FIELD(0.0);  // adding up each leaf first loses fewer digits
+    FIELD part = NO_FIELD;  // adding up each leaf first loses fewer digits
     for (uint s = block.begin; s < block.end; ++s) {
       Source source = sources[s];
       vec3 d = local - position(source);
       if (ACCURATE) d = opaque(d) + (error - sourceLow[s].xyz);
-      part += sourceField(d, source);
+      ADD(part, sourceField(d, source));
     }
-    sum += part;
+    ADD(sum, part);
   }
-  results[t] += wanted(sum);
+  ADD(results[t], wanted(sum));
 }
 """
 
@@ -637,17 +692,17 @@ void main() {
   vec3 x = uintBitsToFloat(targets[t].xyz);
   uint leaf = targets[t].w;
   uint last = offsets[leaf + 1u];
-  FIELD sum = FIELD(0.0);
+  FIELD sum = NO_FIELD;
   for (uint e = offsets[leaf]; e < last; ++e) {
     Entry entry = entries[e];
     vec3 local = x + vec3(entry.shiftX, entry.shiftY, entry.shiftZ);
     float scale = pc.alpha * entry.halfWidth;
     uint base = entry.row * STRIDE;
     for (uint k = 0u; k < SURFACE; ++k) {
-      sum += field(local - scale * surface[k].xyz, density[base + k]);
+      ADD(sum, field(local - scale * surface[k].xyz, density[base + k]));
     }
   }
-  results[t] += wanted(sum);
+  ADD(results[t], wanted(sum));
 }
 """
 

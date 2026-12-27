@@ -106,7 +106,7 @@ struct VulkanFMM<D>::Impl {
 
     H = tree.cells[0].r;
     if (!(H > 0)) H = 1.0;
-    for (size_t k = 0; k <= tree.order + FMMGEN_SOURCEORDER + 2; k++) H_pow.push_back(std::pow(H, (double)k));
+    for (size_t k = 0; k <= tree.order + FMMGEN_SOURCEORDER + 3; k++) H_pow.push_back(std::pow(H, (double)k));
     h.resize(nc);
     if (near->size) factor = kernel_factor(H, near->size);
 
@@ -246,8 +246,9 @@ struct VulkanFMM<D>::Impl {
     vk->wait(m2l);
     timers.cpu("wait for the GPU");
 
-    // Without a field the output is the potential alone, and without a potential it is the field alone.
-    const double unscaled = Smax / factor, potential = unscaled / H_pow[s + 1], field = unscaled / H_pow[s + 2];
+    const double unscaled = Smax / factor;
+    double output[FMMGEN_OUTPUTSIZE];
+    for (int k = 0; k < FMMGEN_OUTPUTSIZE; k++) output[k] = unscaled / H_pow[s + 1 + fmmgen_vulkan_outputs[k]];
     #pragma omp parallel
     {
       #pragma omp for
@@ -261,8 +262,7 @@ struct VulkanFMM<D>::Impl {
       #pragma omp for
       for (size_t m = 0; m < t.ntargets(); m++)
         for (int k = 0; k < FMMGEN_OUTPUTSIZE; k++)
-          t.Fm[FMMGEN_OUTPUTSIZE*m + k] = F.as<float>()[FMMGEN_OUTPUTSIZE*m + k]
-                                          * (FMMGEN_OUTPUTSIZE % kernel_dim == 1 && k == 0 ? potential : field);
+          t.Fm[FMMGEN_OUTPUTSIZE*m + k] = F.as<float>()[FMMGEN_OUTPUTSIZE*m + k] * output[k];
       evaluate_L2P<D>(t.cells, tx, ty, tz, t.Fm.data(), t.ncrit, t.order);
     }
     t.scatter_output(t.Fm.data(), out);

@@ -25,7 +25,8 @@ In addition to M2L_p the file always provides both M2L variants:
 
 `source_order=1` takes dipoles instead of charges: only S2M, P2P and P2P_batch differ. The dipole potential is
 S . grad 1/r = -S . r / r^3, r = target - source, as in the Cartesian operators. `field=False` makes L2P, M2P,
-P2P and P2P_batch compute the potential alone (FMMGEN_OUTPUTSIZE 1).
+P2P and P2P_batch compute the potential alone (FMMGEN_OUTPUTSIZE 1), and `gradient=True` adds the gradient of the field
+(FMMGEN_OUTPUTSIZE 10: the potential, the field, and xx, xy, xz, yy, yz, zz).
 
 `m2l="plain"|"rotation"` selects what M2L_p calls (default plain: with the rotation built on the
 fly it only wins above p of about 20, use the setup/apply pair). `trunc="box"` keeps all
@@ -46,7 +47,7 @@ import numpy as np
 
 from . import sh_math as sm
 from .generator import in_plane_sources
-from .utils import check_planar, source_size
+from .utils import check_planar, output_size, source_size
 
 logger = logging.getLogger(name="fmmgen")
 
@@ -847,14 +848,18 @@ _P2P_BATCH = """void P2P_batch(double tx, double ty, double tz,
 """
 
 
-def _p2p_lines(source_order, field, s, in_plane=False):
-    """(declarations, [potential, fx, fy, fz]) of one source of strength s(i) at displacement (x, y, z)."""
+def _p2p_lines(source_order, field, s, in_plane=False, gradient=False):
+    """(declarations, [potential, fx, fy, fz], and those of `_PAIRS` with the gradient) of one source of
+    strength s(i) at displacement (x, y, z)."""
     lines = ["double Rinv = 1.0 / sqrt(x*x + y*y + z*z);"]
     if source_order == 0:
         out = [f"Rinv*{s(0)}"]
         if field:
             lines.append(f"double Ftmp0 = Rinv*Rinv*Rinv*{s(0)};")
             out += [f"Ftmp0*{v}" for v in "xyz"]
+        if gradient:
+            lines.append("double Ftmp1 = 3.0*Rinv*Rinv*Ftmp0;")
+            out += [("Ftmp0 - " if a == b else "-") + f"Ftmp1*{a}*{b}" for a, b in _PAIRS]
         return lines, out
     dot = f"x*{s(0)} + y*{s(1)}" + ("" if in_plane else f" + z*{s(2)}")
     lines += ["double Ftmp0 = Rinv*Rinv*Rinv;", f"double Ftmp1 = {dot};"]
@@ -864,14 +869,23 @@ def _p2p_lines(source_order, field, s, in_plane=False):
         out += [f"Ftmp0*({s(i)} - Ftmp2*{v})" for i, v in enumerate("xyz")]
         if in_plane:
             out[-1] = "-Ftmp0*Ftmp2*z"
+    if gradient:
+        lines += ["double Ftmp3 = 3.0*Rinv*Rinv*Ftmp0;", "double Ftmp4 = 5.0*Rinv*Rinv*Ftmp1;"]
+        S = {v: s(i) for i, v in enumerate("xyz") if not (in_plane and v == "z")}
+        for a, b in _PAIRS:
+            term = f"Ftmp4*{a}*{b}" + (f" - {a}*{S[b]}" if b in S else "") + (f" - {S[a]}*{b}" if a in S else "")
+            out.append(f"Ftmp3*({term}" + (" - Ftmp1)" if a == b else ")"))
     return lines, out
 
 
-def _p2p_batch(source_order, field, in_plane=False):
+_PAIRS = ("xx", "xy", "xz", "yy", "yz", "zz")   # the components of the gradient of the field
+
+
+def _p2p_batch(source_order, field, in_plane=False, gradient=False):
     """Text of P2P_batch for any source but charges with a field (_P2P_BATCH). S holds the components of a
     source together, S[3*u + i], or S[2*u + i] in the plane."""
     lines, out = _p2p_lines(source_order, field, (lambda i: "S[u]") if source_order == 0 else
-                            (lambda i: f"S[{3 - in_plane}*u + {i}]"), in_plane)
+                            (lambda i: f"S[{3 - in_plane}*u + {i}]"), in_plane, gradient)
     acc = [f"facc{i}" for i in range(len(out))]
     head = _P2P_BATCH[:_P2P_BATCH.index("    double facc0")]
     return (head + "    double " + ", ".join(f"{a} = 0.0" for a in acc) + ";\n"
@@ -884,6 +898,86 @@ def _p2p_batch(source_order, field, in_plane=False):
 
 
 # In-plane derivatives of a harmonic change m by one along with n, so those of an in-plane dipole have the same zeros.
+_GRADIENT_CODE = """
+/* Coefficients of the derivative along x (axis 0) or z (axis 2) of a local expansion of degree p, of degree
+   p - 1, or a multipole expansion, of degree p + 1. */
+static void sh_derivative(int p, int isL, int axis, const double *c, double *d) {
+    const int P = isL ? p - 1 : p + 1;
+    for (int n = 0; n <= P; n++) {
+        const int from = isL ? n + 1 : n - 1;
+        for (int m = 0; m <= n; m++) {
+            double re = 0.0, im = 0.0;
+            if (axis == 2) {
+                if (m <= from) {
+                    re = isL ? c[SH_IRE(from, m)] : -c[SH_IRE(from, m)];
+                    if (m > 0) im = isL ? c[SH_IIM(from, m)] : -c[SH_IIM(from, m)];
+                }
+            } else { /* (c^(m-1) - c^(m+1)) / 2, where c^(-1) = -conj(c^1) */
+                if (m > 0 && m - 1 <= from) {
+                    re = 0.5 * c[SH_IRE(from, m - 1)];
+                    if (m > 1) im = 0.5 * c[SH_IIM(from, m - 1)];
+                } else if (m == 0 && from >= 1) {
+                    re = -0.5 * c[SH_IRE(from, 1)];
+                }
+                if (m + 1 <= from) {
+                    re -= 0.5 * c[SH_IRE(from, m + 1)];
+                    if (m > 0) im -= 0.5 * c[SH_IIM(from, m + 1)];
+                }
+            }
+            d[SH_IRE(n, m)] = re;
+            if (m > 0) d[SH_IIM(n, m)] = im;
+        }
+    }
+}
+
+/* Potential, field and gradient of the field: the last is the field of the derivatives of the expansion, and has
+   no trace. A: solid harmonics to degree p (local) or p + 2 (multipole). */
+static void sh_eval_gradient(int p, int isL, const double *c, const double *A, double *F) {
+    double d[(SH_PMAX + 2) * (SH_PMAX + 2)], x[4] = {0.0}, z[4] = {0.0};
+    const int P = isL ? p - 1 : p + 1;
+    sh_eval(p, isL, c, A, F);
+    if (P < 0) return;
+    sh_derivative(p, isL, 0, c, d);
+    sh_eval(P, isL, d, A, x);
+    sh_derivative(p, isL, 2, c, d);
+    sh_eval(P, isL, d, A, z);
+    F[4] += x[1];
+    F[5] += x[2];
+    F[6] += x[3];
+    F[7] -= x[1] + z[3];
+    F[8] += z[2];
+    F[9] += z[3];
+}
+
+static void sh_l2p_gradient(int p, double x, double y, double z, const double *L, double *F) {
+    double R[SH_NS];
+    sh_solid(p, 0, x, y, z, R);
+    sh_eval_gradient(p, 1, L, R, F);
+}
+
+static void sh_m2p_gradient(int p, double x, double y, double z, const double *M, double *F) {
+    double I[(SH_PMAX + 3) * (SH_PMAX + 3)];
+    sh_solid(p + 2, 1, x, y, z, I);
+    sh_eval_gradient(p, 0, M, I, F);
+}
+
+"""
+
+_PLANAR_GRADIENT = """
+static void sh_l2p_planar_gradient(int p, double x, double y, const double *Lc, double *F) {
+    double L[SH_NS];
+    shp_scatter(p, Lc, L);
+    sh_l2p_gradient(p, x, y, 0.0, L, F);
+}
+
+static void sh_m2p_planar_gradient(int p, double x, double y, const double *Mc, double *F) {
+    double M[SH_NS];
+    shp_scatter(p, Mc, M);
+    sh_m2p_gradient(p, x, y, 0.0, M, F);
+}
+
+"""
+
 _PLANAR_DIPOLE = """
 static void sh_s2m_dipole_planar(int p, double x, double y, const double *S, double *Mc) {
     double M[SH_NS] = {0}, D[3] = {S[0], S[1], 0.0};
@@ -893,7 +987,7 @@ static void sh_s2m_dipole_planar(int p, double x, double y, const double *S, dou
 """
 
 
-def _any_p2p(kernel, language, source_order, field, suffixes, in_plane, prefix):
+def _any_p2p(kernel, language, source_order, field, gradient, suffixes, in_plane, prefix):
     """The functions for direct sums with any kernel. suffixes: "" for space, and "xy" for the plane."""
     import sympy as sp
 
@@ -906,7 +1000,7 @@ def _any_p2p(kernel, language, source_order, field, suffixes, in_plane, prefix):
     printer = FunctionPrinter(language=language, debug=False, minpow=64)
     out = []
     for suffix in suffixes:
-        ops = _ops_P2P(kernel, True, field, source_order, variables=xyz)
+        ops = _ops_P2P(kernel, True, field, source_order, variables=xyz, gradient=gradient)
         if in_plane:
             ops = in_plane_sources(ops, source_order)
         if suffix:
@@ -919,7 +1013,8 @@ def _any_p2p(kernel, language, source_order, field, suffixes, in_plane, prefix):
 
 def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", language="c",
                      include_dir=None, src_dir=None, pmin=1, max_unroll=DEFAULT_MAX_UNROLL, orders=None,
-                     prefix="", planar=False, source_order=0, field=True, split=False, near_kernel=None):
+                     prefix="", planar=False, source_order=0, field=True, gradient=False, split=False,
+                     near_kernel=None):
     """Write <name>.h and <name>.c (or .cpp) with the SH operators for p = pmin..order-1
     (the same convention as fmmgen.generate_code: FMMGEN_MAXORDER = order is exclusive).
 
@@ -938,7 +1033,8 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
     planar="in-plane": the same for dipoles in the plane, of which every function takes two numbers. With planar=True
     for dipoles in any direction, or without the field, the planar operators are the full ones at z = 0.
 
-    source_order: 0 for charges, 1 for dipoles. field: False for the potential only.
+    source_order: 0 for charges, 1 for dipoles. field: False for the potential only. gradient: also compute the
+    gradient of the field. L2P and M2P are then loops whatever `unroll` is.
 
     near_kernel: a `Kernel` for P2P and P2P_batch, for one that is close to 1/r at the distances where a tree code uses
     expansions. The others keep 1/r.
@@ -958,6 +1054,8 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
         raise ValueError("prefix must be a valid C identifier fragment")
     if source_order not in (0, 1):
         raise ValueError("source_order must be 0 (charges) or 1 (dipoles)")
+    if gradient and not field:
+        raise ValueError("the gradient of the field comes with the field")
     in_plane = check_planar(planar)
     half = planar and field and (source_order == 0 or in_plane)   # whether half of the entries are 0, and left out
     if orders is not None:
@@ -983,16 +1081,18 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
     orders = list(range(pmin, pmax + 1)) if orders is None else orders
     pf = prefix
     total = 1 if trunc == "total" else 0
-    ev = "" if field else "_potential"
+    ev = "_gradient" if gradient else "" if field else "_potential"
 
     macros, body, rot_setup, rot_apply = _split_code()
     cmath = ["#include <cmath>"] if (near_kernel is not None or planar) and language == "c++" else []
     src = [f'#include "{name}.h"', "#include <math.h>", *cmath, "#include <stddef.h>",
            f"#define SH_PMAX {pmax}", _tables(pmax, full=not unroll), macros]
-    if not unroll or half:
+    if not unroll or half or gradient:
         src.append(body)
+    if gradient:
+        src.append(_GRADIENT_CODE)
     if half:
-        src.append(_PLANAR_CODE + (_PLANAR_DIPOLE if source_order else ""))
+        src.append(_PLANAR_CODE + (_PLANAR_DIPOLE if source_order else "") + (_PLANAR_GRADIENT if gradient else ""))
     src.append(rot_setup)
     if not unroll:
         src.append(rot_apply)
@@ -1002,7 +1102,7 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
     hdr = ["#pragma once", "#include <stddef.h>", _RESTRICT.rstrip(),
            f"#define {m}MINORDER {pmin}", f"#define {m}MAXORDER {order}",
            f"#define {m}SOURCEORDER {source_order}", f"#define {m}SOURCESIZE {source_size(source_order, planar)}",
-           f"#define {m}OUTPUTSIZE {4 if field else 1}",
+           f"#define {m}OUTPUTSIZE {output_size(3, True, field, gradient)}",
            f"#define {m}SPHERICAL 1",
            f"/* (p+1)^2 reals per expansion; index by order p. {m}ROTSIZE: doubles per rotation table. */",
            f"static const size_t {m}MULTIPOLESIZE[] = {{{sizes_list}}};",
@@ -1056,6 +1156,8 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
         if unroll:
             for fname, lines in unrolled_function_bodies(p, trunc, source_order, field).items():
                 a, b = _ARGS[fname.rsplit("_", 1)[0]]
+                if gradient and b == "F":
+                    continue   # loops, below
                 if in_plane and a == "S":
                     lines = [line.replace("S[2]", "0.0") for line in lines]
                 add_unrolled(pf + fname, _fn(pf + fname, a, b, lines))
@@ -1074,6 +1176,9 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
             src.append(_fn(f"{pf}M2Lplain_{p}", "M", "L", [f"sh_m2l_plain({p}, {total}, x, y, z, M, L);"]))
             src.append(setup_fn.format(p=p, P=pf))
             src.append(apply_sig.format(p=p, P=pf) + f"sh_m2l_rot_apply({p}, {total}, Dt, M, L);\n}}\n")
+        if unroll and gradient:
+            src.append(_fn(f"{pf}L2P_{p}", "L", "F", [f"sh_l2p{ev}({p}, x, y, z, L, F);"]))
+            src.append(_fn(f"{pf}M2P_{p}", "M", "F", [f"sh_m2p{ev}({p}, x, y, z, M, F);"]))
         src.append(_fn(f"{pf}M2Lrot_{p}", "M", "L",
                        [f"double Dt[{rot_size(p)}];", f"{pf}M2Lrot_setup_{p}(x, y, z, Dt);",
                         f"{pf}M2Lrot_apply_{p}(Dt, M, L);"]))
@@ -1088,21 +1193,23 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
                                    ("M2Mxy", "M", "Ms", f"sh_m2m_planar({p}, x, y, M, Ms);"),
                                    ("M2Lxy", "M", "L", f"sh_m2l_plain_planar({p}, {total}, x, y, M, L);"),
                                    ("L2Lxy", "L", "Ls", f"sh_l2l_planar({p}, x, y, L, Ls);"),
-                                   ("L2Pxy", "L", "F", f"sh_l2p_planar({p}, x, y, L, F);"),
-                                   ("M2Pxy", "M", "F", f"sh_m2p_planar({p}, x, y, M, F);")):
+                                   ("L2Pxy", "L", "F", f"sh_l2p_planar{ev}({p}, x, y, L, F);"),
+                                   ("M2Pxy", "M", "F", f"sh_m2p_planar{ev}({p}, x, y, M, F);")):
                 src.append(_fn(f"{pf}{nm}_{p}", a, b, ["(void)z;", call]))
 
-    lines, out = _p2p_lines(source_order, field, lambda i: f"S[{i}]", in_plane)
+    lines, out = _p2p_lines(source_order, field, lambda i: f"S[{i}]", in_plane, gradient)
     if near_kernel is not None:
-        src += _any_p2p(near_kernel, language, source_order, field, ["", "xy"][:1 + bool(planar)], in_plane, pf)
+        src += _any_p2p(near_kernel, language, source_order, field, gradient, ["", "xy"][:1 + bool(planar)], in_plane,
+                        pf)
     else:
         src.append(_fn(f"{pf}P2P", "S", "F", lines + [f"F[{i}] += {e};" for i, e in enumerate(out)]))
-        batch = _P2P_BATCH if source_order == 0 and field else _p2p_batch(source_order, field, in_plane)
+        batch = (_P2P_BATCH if source_order == 0 and field and not gradient else
+                 _p2p_batch(source_order, field, in_plane, gradient))
         src.append(batch.replace("void P2P_batch(", f"void {pf}P2P_batch(", 1))
-        if planar and (source_order or not field):
+        if planar and (source_order or not field or gradient):
             from .kernel import power_law
 
-            src += _any_p2p(power_law(1), language, source_order, field, ["xy"], in_plane, pf)
+            src += _any_p2p(power_law(1), language, source_order, field, gradient, ["xy"], in_plane, pf)
         elif planar:
             src.append(_fn(f"{pf}P2Pxy", "S", "F", ["(void)z;"] + _P2P_PLANAR.split("\n    ")))
             src.append(_P2P_BATCH_PLANAR.replace("void P2P_batchxy(", f"void {pf}P2P_batchxy(", 1))

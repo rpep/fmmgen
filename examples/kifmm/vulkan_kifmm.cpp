@@ -8,7 +8,7 @@ using namespace kifmm;
 namespace {
 
 constexpr Shape SHAPE{FMMGEN_KIFMM_COMPONENTS, FMMGEN_KIFMM_SOURCES, FMMGEN_KIFMM_SOURCE_ORDER,
-                      FMMGEN_KIFMM_HOMOGENEOUS};
+                      FMMGEN_KIFMM_HOMOGENEOUS, FMMGEN_KIFMM_OUTPUTS};
 
 struct Term { uint32_t target, source, matrix; float scale; };   // as the shader declares it
 

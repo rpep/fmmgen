@@ -6,12 +6,12 @@ from dataclasses import dataclass, field
 import numpy as np
 
 _BUILD = ("theta", "ncrit", "targets")
-_EXACT = ("kernel", "source_order", "domain", "potential", "field", "targets")   # change the result
+_EXACT = ("kernel", "source_order", "domain", "potential", "field", "gradient", "targets")   # change the result
 
 
 @dataclass(frozen=True)
 class Errors:
-    """Of the potential, or of the field as a vector.
+    """Of the potential, of the field as a vector, or of its gradient as a matrix.
 
     whole: root mean square of the error, relative to that of the exact values.
     mean, median, p99, max: of the error at each point relative to the exact value there. p99 is what 99% of the points
@@ -41,8 +41,8 @@ class Errors:
 
 
 def errors_of(fmm, got, exact):
-    """{"potential": Errors, "field": Errors}, of those that `fmm` gives."""
-    names = [name for name in ("potential", "field") if getattr(fmm, name)]
+    """{"potential": Errors, "field": Errors, "gradient": Errors}, of those that `fmm` gives."""
+    names = [name for name in ("potential", "field", "gradient") if getattr(fmm, name)]
     if len(names) == 1:
         got, exact = (got,), (exact,)
     return {name: Errors.between(g, e) for name, g, e in zip(names, got, exact)}

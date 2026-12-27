@@ -33,9 +33,9 @@ inline uint32_t count32(size_t n) {
   return (uint32_t)n;
 }
 
-/*! Numbers per value (1 or 2) and per source; the order of the derivatives in the sources; and whether
-    one set of operators serves all levels. */
-struct Shape { uint32_t components, source_size, source_order; bool one_set; };
+/*! Numbers per value (1 or 2) and per source; the order of the derivatives in the sources; whether
+    one set of operators serves all levels; and values per target. */
+struct Shape { uint32_t components, source_size, source_order; bool one_set; uint32_t outputs; };
 
 //! What M2L depends on, besides the tree.
 struct M2LTables {
@@ -261,7 +261,7 @@ protected:
       }
     }
     sources = buffer(4 * n * (3 + NQ), Memory::Upload);
-    results = buffer(16 * nt * shape.components, Memory::ReadBack);
+    results = buffer(4 * row() * nt * shape.components, Memory::ReadBack);
   }
 
   //! Forget what was only needed to record.
@@ -392,18 +392,21 @@ protected:
     timers.cpu("wait for the GPU");
 
     const double potential = most / factor * std::pow(tree.H, -1 - (int)shape.source_order), field = potential / tree.H;
-    const uint32_t NC = shape.components;
+    const double scale[3] = {potential, field, field / tree.H};
+    const uint32_t NC = shape.components, OUT = shape.outputs;
     const float *const r = results.as<float>();
     #pragma omp parallel for
     for (size_t m = 0; m < tree.target.size(); m++)
-      for (uint32_t k = 0; k < 4; k++)
+      for (uint32_t k = 0; k < OUT; k++)
         for (uint32_t c = 0; c < NC; c++)
-          F[(4 * (size_t)tree.target_original[m] + k) * NC + c] = r[(m * NC + c) * 4 + k] * (k ? field : potential);
+          F[(OUT * (size_t)tree.target_original[m] + k) * NC + c] = r[(m * NC + c) * row() + k] * scale[(k > 0) + (k > 3)];
     timers.cpu("download");
     timers.report();
   }
 
 private:
+  size_t row() const { return (shape.outputs + 3) / 4 * 4; }   // the shaders have rows of vec4
+
   std::vector<Buffer> owned;
   std::vector<std::unique_ptr<Pipeline>> pipelines;
   VkFence fence = VK_NULL_HANDLE;

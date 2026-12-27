@@ -26,7 +26,7 @@ def test_registry_and_explicit_backend():
 class _Cheap(Backend):
     name = "cheap"
 
-    def supports(self, problem):
+    def supports(self, problem, order=None):
         return problem.source_order == 0, "charges only"
 
     def cost(self, problem, order):
@@ -72,7 +72,7 @@ def test_per_order_mapping_and_unsupported_mix(two_more_backends, tmp_path):
     class NoPrefix(Backend):
         name = "noprefix"
 
-        def supports(self, problem):
+        def supports(self, problem, order=None):
             return True, ""
 
     register_backend(NoPrefix())
