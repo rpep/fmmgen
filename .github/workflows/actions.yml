@@ -31,7 +31,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install package and dependencies
-        run: uv sync --all-groups
+        run: uv sync
       - name: Install gfortran and Vulkan
         # Mesa has a software renderer: it shows wrong results, but no trouble with the drivers of real GPUs.
         run: sudo apt-get update && sudo apt-get install -y gfortran libvulkan-dev mesa-vulkan-drivers glslc
@@ -85,7 +85,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install package and dependencies
-        run: uv sync --all-groups
+        run: uv sync
       - name: Install reviewdog
         uses: reviewdog/action-setup@v1
       - name: Ruff

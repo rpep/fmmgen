@@ -1,0 +1,48 @@
+name: Documentation
+# Builds the site for every pull request, and publishes it from master to https://rpep.dev/fmmgen/
+on:
+  pull_request:
+  push:
+    branches: [ master ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: '3.12'
+      - name: Build, with warnings as errors
+        run: uv run --no-dev --group docs sphinx-build -W --keep-going docs docs/_build
+      - name: Keep the site
+        # For a pull request, download "github-pages" from the run's summary to look at the site.
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs/_build
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish
+        id: deployment
+        uses: actions/deploy-pages@v5
