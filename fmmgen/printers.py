@@ -264,6 +264,29 @@ class FortranStatementWriter:
         return "\n".join(lines) + "\n"
 
 
+def lanes(size):
+    """C macros for how many sets of sources, with numbers of `size` bytes, go into one SIMD register."""
+    short, long = 16 // size, 32 // size
+    return f"""\
+/* Sets that one SIMD instruction does. To choose another number, a power of two, define it when compiling:
+   {2 * long} suits AVX-512, which is not used by default as it can slow a processor down. */
+#ifndef FMMGEN_LANES
+#ifdef __AVX__
+#define FMMGEN_LANES {long}
+#else
+#define FMMGEN_LANES {short}
+#endif
+#endif
+#if FMMGEN_LANES > FMMGEN_VECTORS
+#undef FMMGEN_LANES
+#define FMMGEN_LANES FMMGEN_VECTORS
+#endif
+#if FMMGEN_VECTORS % FMMGEN_LANES
+#error "FMMGEN_LANES must be a power of two"
+#endif
+"""
+
+
 class GLSLCodePrinter(CCodePrinter):
     """GLSL expressions, for the single precision compute shaders of fmmgen.vulkan."""
 
@@ -384,9 +407,8 @@ class FunctionPrinter:
     def vector_declaration(self):
         """What a header needs before functions for several sets: a type for as many as SIMD instructions take."""
         size = {"double": 8, "float": 4}[self.precision]
-        wider = f"#if defined __AVX__ && FMMGEN_VECTORS >= {32 // size}\n#define FMMGEN_LANES {32 // size}\n#else\n"
-        return (f"#define FMMGEN_VECTORS {self.vectors}\n{wider}#define FMMGEN_LANES {min(16 // size, self.vectors)}\n"
-                "#endif\n#define FMMGEN_BLOCKS (FMMGEN_VECTORS / FMMGEN_LANES)\n"
+        return (f"#define FMMGEN_VECTORS {self.vectors}\n{lanes(size)}"
+                "#define FMMGEN_BLOCKS (FMMGEN_VECTORS / FMMGEN_LANES)\n"
                 f"typedef {self.precision} fmmgen_vector __attribute__((vector_size({size} * FMMGEN_LANES), "
                 f"aligned({size}), may_alias));\n")
 

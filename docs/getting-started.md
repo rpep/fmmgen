@@ -49,7 +49,7 @@ phi, field = tree(Q)      # (100_000, 4) and (100_000, 4, 3)
 ```
 
 Dipoles are then `(n, sets, 3)`. This gives the same as one set after the other, but
-[faster](guides/accuracy.md#several-sets-of-sources) on the CPU with the default backend. The first use compiles more code.
+[faster](guides/accuracy.md#several-sets-of-sources). The first use compiles more code.
 
 ## Check the error
 

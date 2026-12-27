@@ -100,6 +100,7 @@ class Backend:
     supports_prefix = False  # can emit functions under a prefix, so it can coexist with other backends
 
     # Where does `generate` take vectors=, for that many sets of sources at once? Elsewhere they go one after the other.
+    # -DFMMGEN_LANES=n in `compile_flags` changes how many of them its code does with one SIMD instruction.
     vector_targets = ()
 
     # What `FMM` runs it with. "free": examples/tree.cpp, which pairs cells at any offset by an opening angle and calls
@@ -182,7 +183,7 @@ class CartesianBackend(Backend):
 
     name = "cartesian"
     supports_prefix = supports_near_kernel = True
-    vector_targets = ("cpu",)
+    vector_targets = ("cpu", "vulkan")
 
     def engine(self, problem):
         return "laplace" if _is_laplace(problem.kernel) and problem.nchannels == 1 else "generic"
@@ -368,6 +369,7 @@ class KernelIndependentBackend(Backend):
     supports_near_kernel = True
     dependencies = ("eigen",)
     driver = "grid"
+    vector_targets = ("cpu", "vulkan")
     sources = ("kifmm/kifmm.cpp", "kifmm/kifmm_tree.cpp", "kifmm/kifmm_operators.cpp", "kifmm_capi.cpp")
     gpu_sources = ("kifmm/vulkan_kifmm.cpp",)
 
@@ -412,7 +414,7 @@ class KernelIndependentBackend(Backend):
                       output_size(3, gradient=problem.gradient) * parts)
 
     def generate(self, problem, order, name, orders=None, language="c++", prefix="", src_dir=None, include_dir=None,
-                 targets=("cpu",), compress=False, planar=False, near_kernel=None, **options):
+                 targets=("cpu",), compress=False, planar=False, near_kernel=None, vectors=1, **options):
         from .kifmm import write_kifmm
 
         ok, why = self.supports(problem)
@@ -427,11 +429,12 @@ class KernelIndependentBackend(Backend):
             raise ValueError("targets must be 'cpu', 'vulkan' or both")
         orders = sorted(orders) if orders is not None else [order]
         files = write_kifmm(problem.kernel, name, orders, src_dir or include_dir or ".", targets,
-                            problem.source_order, near_kernel, problem.gradient)
+                            problem.source_order, near_kernel, problem.gradient, vectors)
         return Manifest(self.name, problem.kernel.name, language, orders, problem.source_order, 1, list(self.tiers),
-                        files, [], {p: self.layout(problem, p).__dict__ for p in orders},
+                        files, [], {p: {k: v * vectors for k, v in self.layout(problem, p).__dict__.items()}
+                                    for p in orders},
                         [*self.dependencies, *(["vulkan"] if "vulkan" in targets else [])],
-                        options={"targets": targets})
+                        options={"targets": targets, **({"vectors": vectors} if vectors > 1 else {})})
 
 
 class InterpolationBackend(Backend):

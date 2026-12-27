@@ -501,7 +501,7 @@ def _run_spec(p, spec):
     """CSE and print one operator job built by _order_specs."""
     kind, name, LHS, RHS, inputs, kw = spec
     if kind == "vulkan":
-        text, constants, n = vulkan.print_shader(spec, p.debug)
+        text, constants, n = vulkan.print_shader(spec, p.debug, p.vectors)
         return kind, name, constants, text, n
     if kind == "batch":
         head, code, n = p.generate_batch(name, LHS, RHS, inputs, *kw["args"])
@@ -940,7 +940,7 @@ def generate_code(
         holds the numbers of the sets next to each other: M[vectors*i + v] is what M[i] would be for set v, and
         likewise for S, L and F. FMMGEN_SOURCESIZE and FMMGEN_OUTPUTSIZE are those of all sets together, and the tables
         of array sizes those of one. In C and C++ it takes a compiler with vector types, as GCC and Clang have.
-        In Fortran the arrays are M(vectors, *). Not for CUDA.
+        In Fortran the arrays are M(vectors, *). Not for CUDA, and at most 8 for "vulkan".
 
     kernel, fmmgen.kernel.Kernel:
         Generate operators for a general translation-invariant kernel instead
@@ -951,8 +951,10 @@ def generate_code(
     """
     targets = (targets,) if isinstance(targets, str) else tuple(targets)
     cuda = check_targets(targets, language)
-    if vectors > 1 and ("vulkan" in targets or cython or atomic):
-        raise NotImplementedError("vectors is for C, C++ and Fortran functions, without cython and atomic")
+    if vectors > 1 and (cython or atomic):
+        raise NotImplementedError("vectors does not go with cython and atomic")
+    if "vulkan" in targets:
+        vulkan.check_vectors(vectors)
     if cuda and cython:
         raise NotImplementedError("there is no Cython wrapper for CUDA functions")
 
@@ -1225,7 +1227,7 @@ def generate_code(
 
     _write_sources(_src_path, name, hext, fext, language, chunks, wrappers, split, prefix)
     if shaders:
-        vulkan.write_shaders(name, src_dir or ".", shaders, cfg)
+        vulkan.write_shaders(name, src_dir or ".", shaders, cfg, vectors)
 
     if cython:
         logger.info(f"Generating Cython wrapper: {name}_wrap.pyx")

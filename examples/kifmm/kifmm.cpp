@@ -1,6 +1,7 @@
 #include "kifmm.hpp"
 #include "kifmm_tree.hpp"
 #include "operators_kifmm.h"
+#include "several.hpp"
 #ifndef FMMGEN_VULKAN   // the Vulkan solver has its own stages, and only needs direct()
 #include "fft_m2l.hpp"
 #include "kifmm_operators.hpp"
@@ -13,11 +14,91 @@
 
 namespace {
 
+using kifmm::BLOCK;
+using kifmm::SETS;
+
 constexpr int NC = FMMGEN_KIFMM_COMPONENTS;
 constexpr int NQ = FMMGEN_KIFMM_SOURCES * NC;        // numbers per source
+constexpr int VALUES = NC * (int)kifmm::SETS;           // numbers per density, potential or component of the field
 constexpr int SOURCE_ORDER = FMMGEN_KIFMM_SOURCE_ORDER;
 constexpr int OUT = FMMGEN_KIFMM_OUTPUTS;            // potential, field and maybe the gradient of the field
 constexpr bool WANT_GRADIENT = OUT > 4;
+
+#if FMMGEN_VECTORS > 1
+
+static_assert(!WANT_GRADIENT, "the gradient is for one set of sources at a time");
+
+/*! Several sets of charges or densities at the same points: the values, as real parts and then imaginary parts, of all
+    sets next to each other. The sums below have the same layout. */
+struct Sources { const double *x, *y, *z, *q; };
+
+//! Rows first to last of the potential and three components of the field.
+template <bool Potential, bool Field>
+struct Rows { static constexpr int FIRST = Potential ? 0 : 1, COUNT = (Field ? 4 : 1) - FIRST; };
+
+//! Add the products of n sources with the M complex coefficients of each row, if there are any rows.
+template <int FIRST, int COUNT, int M>
+inline void add_rows(size_t n, const double (*G)[BLOCK], const double *q, double *sum) {
+  if constexpr (COUNT > 0) {
+    const auto at = [G](int k, int m, int c, size_t j) { return G[((FIRST + k) * M + m) * NC + c][j]; };
+    kifmm::add_products<NC, COUNT, M>(n, at, q, sum + FIRST * VALUES);
+  }
+}
+
+//! As for a single set, further down.
+template <bool Potential, bool Field, bool Gradient = false>
+inline void evaluate(const Sources &from, size_t begin, size_t end, double x, double y, double z, double s, double *sum) {
+  double G[4 * NC][BLOCK];
+  for (size_t start = begin; start < end; start += BLOCK) {
+    const size_t n = std::min(BLOCK, end - start);
+    #pragma omp simd
+    for (size_t j = 0; j < n; j++) {
+      const double dx = x - from.x[start + j], dy = y - from.y[start + j], dz = z - from.z[start + j];
+      const double r2 = dx*dx + dy*dy + dz*dz, apart = r2 > 0.0 ? 1.0 : 0.0;
+      double g[2] = {0.0, 0.0}, f[2] = {0.0, 0.0};
+      fmmgen_kifmm_kernel(std::sqrt(r2 + (1.0 - apart)), s, g, f);
+      G[0][j] = apart * g[0]; G[NC][j] = dx * f[0]; G[2 * NC][j] = dy * f[0]; G[3 * NC][j] = dz * f[0];
+      if (NC == 2) {
+        G[1][j] = apart * g[1];
+        G[NC + 1][j] = dx * f[1]; G[2 * NC + 1][j] = dy * f[1]; G[3 * NC + 1][j] = dz * f[1];
+      }
+    }
+    add_rows<Rows<Potential, Field>::FIRST, Rows<Potential, Field>::COUNT, 1>(n, G, from.q + start * VALUES, sum);
+  }
+}
+
+//! Particles, with the numbers of a source next to each other, each as in `Sources`.
+struct Bodies {
+  std::vector<double> x, y, z, q;
+  explicit Bodies(size_t n) : x(n), y(n), z(n), q(n * NQ * SETS) {}
+  //! Take the sources of body m from the layout of KIFMM::solve.
+  void set(size_t m, const double *from) {
+    for (int k = 0; k < NQ / NC; k++) for (int c = 0; c < NC; c++) for (size_t v = 0; v < SETS; v++)
+      q[((m * (NQ / NC) + k) * NC + c) * SETS + v] = from[(k * SETS + v) * NC + c];
+  }
+};
+
+template <bool Potential, bool Field, bool Gradient = false>
+inline void evaluate(const Bodies &from, size_t begin, size_t end, double x, double y, double z, double s, double *sum) {
+  if constexpr (SOURCE_ORDER == 0) {
+    evaluate<Potential, Field>(Sources{from.x.data(), from.y.data(), from.z.data(), from.q.data()}, begin, end, x, y, z, s,
+                               sum);
+  } else {
+    double G[4 * NQ][BLOCK];
+    for (size_t start = begin; start < end; start += BLOCK) {
+      const size_t n = std::min(BLOCK, end - start);
+      #pragma omp simd
+      for (size_t j = 0; j < n; j++) {
+        const double dx = x - from.x[start + j], dy = y - from.y[start + j], dz = z - from.z[start + j];
+        const double r2 = dx*dx + dy*dy + dz*dz, apart = r2 > 0.0 ? 1.0 : 0.0;
+        fmmgen_kifmm_coefficients(dx, dy, dz, std::sqrt(r2 + (1.0 - apart)), s, apart, apart, &G[0][j], BLOCK);
+      }
+      add_rows<Rows<Potential, Field>::FIRST, Rows<Potential, Field>::COUNT, NQ / NC>(n, G, &from.q[start * NQ * SETS], sum);
+    }
+  }
+}
+
+#else
 
 //! Charges at points, or densities on a surface, as separate arrays. q[1] is only used if NC is 2.
 struct Sources { const double *x, *y, *z, *q[2]; };
@@ -85,6 +166,7 @@ inline void evaluate(const Sources &from, size_t begin, size_t end, double x, do
 struct Bodies {
   std::vector<double> x, y, z, q[NQ];
   explicit Bodies(size_t n) : x(n), y(n), z(n) { for (auto &v : q) v.resize(n); }
+  void set(size_t m, const double *from) { for (int c = 0; c < NQ; c++) q[c][m] = from[c]; }
 };
 
 //! The same for particles, which may be multipoles, instead of charges.
@@ -108,12 +190,31 @@ inline void evaluate(const Bodies &from, size_t begin, size_t end, double x, dou
   }
 }
 
+#endif
+
 /*! Direct sum over bodies [begin, end) for a target at (x, y, z), all in units of s. The target is body `self`, or
     another point if that is NONE, on which a source exactly there does not act. */
 inline void direct_sum(const Bodies &from, size_t begin, size_t end, size_t self, double x, double y, double z, double s,
                        double *sum) {
 #ifdef FMMGEN_KIFMM_NEAR
   const bool separate = self == (size_t)-1;
+  // The caller expects the units of the kernel s G(s r).
+  double unit = s;
+  for (int k = 0; k < SOURCE_ORDER; k++) unit *= s;
+#if FMMGEN_VECTORS > 1
+  double G[4 * NQ][BLOCK];
+  for (size_t start = begin; start < end; start += BLOCK) {
+    const size_t n = std::min(BLOCK, end - start);
+    #pragma omp simd
+    for (size_t j = 0; j < n; j++) {
+      const double dx = x - from.x[start + j], dy = y - from.y[start + j], dz = z - from.z[start + j];
+      const bool skip = separate ? dx == 0.0 && dy == 0.0 && dz == 0.0 : start + j == self;
+      const double factor = skip ? 0.0 : unit;
+      fmmgen_kifmm_near_coefficients(s * (skip ? 1.0 : dx), s * dy, s * dz, factor, factor * s, &G[0][j], BLOCK);
+    }
+    add_rows<0, 4, NQ>(n, G, &from.q[start * NQ * SETS], sum);
+  }
+#else
   double total[OUT] = {};
   #pragma omp simd reduction(+:total)
   for (size_t j = begin; j < end; j++) {
@@ -124,15 +225,19 @@ inline void direct_sum(const Bodies &from, size_t begin, size_t end, size_t self
     fmmgen_kifmm_near(s * (skip ? 1.0 : dx), s * dy, s * dz, S, out);
     for (int k = 0; k < OUT; k++) total[k] += skip ? 0.0 : out[k];
   }
-  // The caller expects the units of the kernel s G(s r).
-  double unit = s;
-  for (int k = 0; k < SOURCE_ORDER; k++) unit *= s;
   sum[0] += unit * total[0];
   for (int k = 1; k < OUT; k++) sum[k] += unit * (k < 4 ? s : s * s) * total[k];
+#endif
 #else
   (void)self;
   evaluate<WANT_POTENTIAL, WANT_FIELD, WANT_GRADIENT>(from, begin, end, x, y, z, s, sum);
 #endif
+}
+
+//! Potential, field and its gradient at a target, times a factor each, in the layout of KIFMM::solve.
+inline void store(const double *sum, double potential, double field, double gradient, double *F) {
+  for (int k = 0; k < OUT; k++) for (int c = 0; c < NC; c++) for (size_t v = 0; v < SETS; v++)
+    F[(k * SETS + v) * NC + c] = sum[(k * NC + c) * SETS + v] * (k == 0 ? potential : k < 4 ? field : gradient);
 }
 
 }  // namespace
@@ -143,13 +248,13 @@ void KIFMM::direct(const double *x, size_t n, const double *q, double *F, const 
   Bodies all(n);
   for (size_t i = 0; i < n; i++) {
     all.x[i] = x[3*i]; all.y[i] = x[3*i + 1]; all.z[i] = x[3*i + 2];
-    for (int c = 0; c < NQ; c++) all.q[c][i] = q[NQ*i + c];
+    all.set(i, q + NQ * SETS * i);
   }
   #pragma omp parallel for
   for (size_t i = 0; i < m; i++) {
-    double sum[OUT * NC] = {};
+    double sum[OUT * VALUES] = {};
     direct_sum(all, 0, n, separate ? (size_t)-1 : i, y[3*i], y[3*i + 1], y[3*i + 2], 1.0, sum);
-    std::copy(sum, sum + OUT * NC, F + OUT * NC * i);
+    store(sum, 1.0, 1.0, 1.0, F + OUT * VALUES * i);
   }
 }
 
@@ -160,6 +265,21 @@ using namespace kifmm;
 namespace {
 
 //! y (+)= scale A x, for a row-major A with `stride` columns.
+#if FMMGEN_VECTORS > 1
+template <int K>
+void multiply_rows(const double *A, size_t stride, double scale, const double *x, double *y, bool add) {
+  const auto at = [A, stride](int k, int, int c, size_t j) { return A[(k * stride + j) * NC + c]; };
+  double sum[K * VALUES] = {};
+  add_products<NC, K, 1>(stride, at, x, sum);
+  for (int i = 0; i < K * VALUES; i++) y[i] = scale * sum[i] + (add ? y[i] : 0.0);
+}
+
+void multiply(const double *A, size_t rows, size_t stride, double scale, const double *x, double *y, bool add) {
+  size_t i = 0;
+  for (; i + 4 <= rows; i += 4) multiply_rows<4>(A + i * stride * NC, stride, scale, x, y + i * VALUES, add);
+  for (; i < rows; i++) multiply_rows<1>(A + i * stride * NC, stride, scale, x, y + i * VALUES, add);
+}
+#else
 void multiply(const double *A, size_t rows, size_t stride, double scale, const double *x, double *y, bool add) {
   for (size_t i = 0; i < rows; i++) {
     const double *a = A + i * stride * NC;
@@ -178,6 +298,7 @@ void multiply(const double *A, size_t rows, size_t stride, double scale, const d
     if (NC == 2) y[NC * i + 1] = scale * im + (add ? y[NC * i + 1] : 0.0);
   }
 }
+#endif
 
 }  // namespace
 
@@ -212,7 +333,7 @@ struct KIFMM::Impl {
         xyz[d * stride + k] = (s ? OUTER : INNER) * std::ldexp(op->points[4*k + d], -(int)l);
       surfaces[s].push_back(xyz);
     }
-    up.assign(tree.cells.size() * stride * NC, 0.0);
+    up.assign(tree.cells.size() * stride * VALUES, 0.0);
     down.resize(up.size());
     if (!lists.families.empty())
       m2l.reset(new FftM2L<NC>(order, op->surface_to_lattice, tree, lists.families, std::move(op->factors),
@@ -223,7 +344,7 @@ struct KIFMM::Impl {
   const double *matrix(uint32_t level, uint32_t slot) const {
     return &op->matrices[set_of(level)][(size_t)slot * op->surface * op->stride * NC];
   }
-  double *row(std::vector<double> &v, size_t cell) const { return &v[cell * op->stride * NC]; }
+  double *row(std::vector<double> &v, size_t cell) const { return &v[cell * op->stride * VALUES]; }
 
   //! Position of a body, or point of a surface, seen from the centre of another cell.
   double shift(uint32_t from, uint32_t to, int d) const { return tree.cells[from].centre(d) - tree.cells[to].centre(d); }
@@ -235,7 +356,7 @@ struct KIFMM::Impl {
     const double s[3] = {shift(cell, leaf, 0), shift(cell, leaf, 1), shift(cell, leaf, 2)};
     for (size_t k = 0; k < op->surface; k++)
       evaluate<true, false>(bodies, from.begin, from.end, at[k] + s[0], at[op->stride + k] + s[1],
-                      at[2 * op->stride + k] + s[2], tree.H, check + NC * k);
+                      at[2 * op->stride + k] + s[2], tree.H, check + VALUES * k);
   }
 
   //! Potential and field of densities on a surface of `cell` at the bodies of `leaf`. parts: scratch for them.
@@ -243,22 +364,27 @@ struct KIFMM::Impl {
                  std::vector<double> &out) const {
     const size_t n = op->surface, stride = op->stride;
     const double *at = surfaces[which][tree.cells[cell].level].data();
+#if FMMGEN_VECTORS > 1
+    (void)parts;
+    const Sources from{at, at + stride, at + 2 * stride, density};
+#else
     Sources from{at, at + stride, at + 2 * stride, {density, density}};
     if (NC == 2) for (int c = 0; c < 2; c++) {
       for (size_t k = 0; k < n; k++) parts[c][k] = density[2*k + c];
       from.q[c] = parts[c].data();
     }
+#endif
     const Span to = tree.cells[leaf].targets;
     const double s[3] = {shift(leaf, cell, 0), shift(leaf, cell, 1), shift(leaf, cell, 2)};
     for (uint32_t m = to.begin; m < to.end; m++)
       evaluate<WANT_POTENTIAL, WANT_FIELD, WANT_GRADIENT>(from, 0, n, tree.target[m][0] + s[0], tree.target[m][1] + s[1], tree.target[m][2] + s[2], tree.H,
-                     &out[(size_t)OUT * NC * (m - to.begin)]);
+                     &out[(size_t)OUT * VALUES * (m - to.begin)]);
   }
 
   void upward() {
     #pragma omp parallel
     {
-      std::vector<double> check(op->stride * NC), half(op->stride * NC);
+      std::vector<double> check(op->stride * VALUES), half(op->stride * VALUES);
       #pragma omp for schedule(dynamic, 8)
       for (size_t i = 0; i < lists.sources.size(); i++) {
         const uint32_t c = lists.sources[i], level = tree.cells[c].level;
@@ -273,7 +399,7 @@ struct KIFMM::Impl {
         for (uint32_t c = tree.levels[level]; c < tree.levels[level + 1]; c++) {
           const OctreeCell &cell = tree.cells[c];
           if (cell.leaf() || !cell.bodies.size()) continue;
-          std::fill(row(up, c), row(up, c) + op->stride * NC, 0.0);
+          std::fill(row(up, c), row(up, c) + op->stride * VALUES, 0.0);
           for (uint32_t o = 0; o < 8; o++)
             if (tree.cells[cell.child + o].bodies.size())
               multiply(matrix(level, M2M + o), op->surface, op->stride, 1.0, row(up, cell.child + o), row(up, c), true);
@@ -306,13 +432,13 @@ struct KIFMM::Impl {
     const size_t n = tree.original.size();
     #pragma omp parallel for
     for (size_t m = 0; m < n; m++)
-      for (int c = 0; c < NQ; c++) bodies.q[c][m] = q[NQ * (size_t)tree.original[m] + c];
+      bodies.set(m, q + NQ * SETS * tree.original[m]);
     if (far) {
       #pragma omp parallel for
       for (size_t i = 0; i < down.size(); i++) down[i] = 0.0;
       upward();
       // The matrices are for the kernel s G(s r), where s is the cell's half-width.
-      if (m2l) m2l->run(up, down, op->stride * NC, [](uint32_t level) { return std::ldexp(1.0, (int)level); });
+      if (m2l) m2l->run(up, down, op->stride * VALUES, [](uint32_t level) { return std::ldexp(1.0, (int)level); }, SETS);
       downward();
     }
 
@@ -320,21 +446,22 @@ struct KIFMM::Impl {
     const double potential = std::pow(tree.H, -1 - SOURCE_ORDER), field = potential / tree.H, gradient = field / tree.H;
     #pragma omp parallel
     {
-      const size_t values = far ? op->stride * NC : 0;
+      const size_t values = far ? op->stride * VALUES : 0;
       std::vector<double> half(values), density(values), parts[2], out;
       for (auto &v : parts) v.resize(values);
       #pragma omp for schedule(dynamic, 4)
       for (size_t i = 0; i < lists.leaves.size(); i++) {
         const uint32_t leaf = lists.leaves[i], level = tree.cells[leaf].level;
         const Span to = tree.cells[leaf].targets;
-        out.assign((size_t)OUT * NC * to.size(), 0.0);
+        out.assign((size_t)OUT * VALUES * to.size(), 0.0);
         for (uint32_t j = lists.near.offsets[i]; j < lists.near.offsets[i + 1]; j++) {
           const uint32_t from = lists.near.values[j];
           const Span span = tree.cells[from].bodies;
           const double s[3] = {shift(leaf, from, 0), shift(leaf, from, 1), shift(leaf, from, 2)};
           for (uint32_t m = to.begin; m < to.end; m++)
             direct_sum(bodies, span.begin, span.end, tree.separate ? (size_t)-1 : m, tree.target[m][0] + s[0],
-                       tree.target[m][1] + s[1], tree.target[m][2] + s[2], tree.H, &out[(size_t)OUT * NC * (m - to.begin)]);
+                       tree.target[m][1] + s[1], tree.target[m][2] + s[2], tree.H,
+                       &out[(size_t)OUT * VALUES * (m - to.begin)]);
         }
         for (uint32_t j = lists.far.offsets[i]; far && j < lists.far.offsets[i + 1]; j++)
           to_points(lists.far.values[j], leaf, 0, row(up, lists.far.values[j]), parts, out);
@@ -345,9 +472,8 @@ struct KIFMM::Impl {
           to_points(leaf, leaf, 1, density.data(), parts, out);
         }
         for (uint32_t m = to.begin; m < to.end; m++)
-          for (int k = 0; k < OUT * NC; k++)
-            F[(size_t)OUT * NC * tree.target_original[m] + k] = out[(size_t)OUT * NC * (m - to.begin) + k]
-                                                       * (k < NC ? potential : k < 4 * NC ? field : gradient);
+          store(&out[(size_t)OUT * VALUES * (m - to.begin)], potential, field, gradient,
+                F + (size_t)OUT * VALUES * tree.target_original[m]);
       }
     }
   }

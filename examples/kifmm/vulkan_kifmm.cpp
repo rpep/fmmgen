@@ -62,10 +62,13 @@ struct VulkanKIFMM::Impl : VulkanSolver {
     terms = {};
   }
 
-  std::vector<VkDescriptorSet> bind_translate(Buffer in, Buffer out) {
-    std::vector<VkDescriptorSet> sets;
-    for (const Buffer &m : matrices) sets.push_back(bind(*translate, {term_table, m, in, out}));
-    return sets;
+  //! What the matrices are applied to, one descriptor set per set of operators, and the values between sets of sources.
+  struct Operands { std::vector<VkDescriptorSet> bound; uint32_t from, to; };
+
+  Operands bind_translate(Buffer in, Buffer out, uint32_t from, uint32_t to) {
+    Operands o{{}, from * shape.components / 4, to};
+    for (const Buffer &m : matrices) o.bound.push_back(bind(*translate, {term_table, m, in, out}));
+    return o;
   }
 
   TermRange add_terms(const std::vector<Term> &list, uint32_t per_item, uint32_t set) {
@@ -81,18 +84,21 @@ struct VulkanKIFMM::Impl : VulkanSolver {
     return out;
   }
 
-  void run_terms(VkCommandBuffer c, const std::vector<VkDescriptorSet> &sets, const TermRange &r, bool add) const {
-    use(c, *translate, sets[r.set]);
+  void run_terms(VkCommandBuffer c, const Operands &o, const TermRange &r, bool add) const {
+    use(c, *translate, o.bound[r.set]);
     Push push{};
     push.offset = r.offset;
     push.terms = r.terms;
     push.add = add;
+    push.from = o.from;
+    push.to = o.to;
     dispatch(c, *translate, push, 0, (size_t)r.items * op->surface);
   }
 
   void record_far() {
     row_bytes = 4 * op->stride * shape.components;
-    const size_t bytes = tree.cells.size() * row_bytes;
+    const uint32_t cells = count32(tree.cells.size());   // each set of sources has as many rows as there are cells
+    const size_t bytes = SETS * cells * row_bytes;
     Buffer up = buffer(bytes, Memory::Device), down = buffer(bytes, Memory::Device);   // densities, check potentials
     Buffer points = table(op->points);
     for (const auto &m : op->matrices) matrices.push_back(table(m));
@@ -104,7 +110,9 @@ struct VulkanKIFMM::Impl : VulkanSolver {
     for (uint32_t c : lists.leaves) if (tree.cells[c].level >= FAR_LEVEL) target_leaves.push_back(c);
     const size_t rows = std::max(far_leaves.size(), target_leaves.size());
     // Between densities and check potentials.
-    Buffer scratch_a = buffer(rows * row_bytes, Memory::Device), scratch_b = buffer(rows * row_bytes, Memory::Device);
+    Buffer scratch_a = buffer(SETS * rows * row_bytes, Memory::Device);
+    Buffer scratch_b = buffer(SETS * rows * row_bytes, Memory::Device);
+    const uint32_t between_rows = count32(rows * op->stride), between_cells = count32((size_t)cells * op->stride);
 
     // Particles to surfaces: S2M for each leaf, then P2L for the cells with an X list.
     std::vector<Patch> patches;
@@ -156,8 +164,9 @@ struct VulkanKIFMM::Impl : VulkanSolver {
     term_table = table(terms);
 
     const VkDescriptorSet s2m = bind(to_surface, {patch_table, patch_block_table, sources, points, scratch_a});
-    const auto s2m1_sets = bind_translate(scratch_a, scratch_b), s2m2_sets = bind_translate(scratch_b, up);
-    const auto m2m_sets = bind_translate(up, up);
+    const Operands s2m1_sets = bind_translate(scratch_a, scratch_b, between_rows, between_rows);
+    const Operands s2m2_sets = bind_translate(scratch_b, up, between_rows, between_cells);
+    const Operands m2m_sets = bind_translate(up, up, between_cells, between_cells);
     record("P2M, M2M", [&](VkCommandBuffer c) {
       clear(c, results);
       clear(c, up);
@@ -167,6 +176,7 @@ struct VulkanKIFMM::Impl : VulkanSolver {
       use(c, to_surface, s2m);
       Push push{};
       push.alpha = (float)OUTER;
+      push.terms = between_rows;
       dispatch(c, to_surface, push, 0, far_leaves.size() * op->surface);
       barrier(c);
       for (const TermRange &r : s2m1) run_terms(c, s2m1_sets, r, false);
@@ -183,7 +193,7 @@ struct VulkanKIFMM::Impl : VulkanSolver {
                   std::move(op->factors)};
     // The kernel has units of one over a length.
     record_m2l(code(shaders->forward), code(shaders->product), code(shaders->inverse), m2l, up, down,
-               [](uint32_t level) { return std::ldexp(1.0, (int)level); });
+               [](uint32_t level) { return std::ldexp(1.0, (int)level); }, cells);
 
     if (!lists.cells.empty()) {
       const VkDescriptorSet p2l = bind(to_surface, {patch_table, patch_block_table, sources, points, down});
@@ -191,6 +201,7 @@ struct VulkanKIFMM::Impl : VulkanSolver {
         use(c, to_surface, p2l);
         Push push{};
         push.alpha = (float)INNER;
+        push.terms = between_cells;
         dispatch(c, to_surface, push, far_leaves.size() * op->surface, patches.size() * op->surface);
       });
     }
@@ -202,8 +213,9 @@ struct VulkanKIFMM::Impl : VulkanSolver {
       own.end_row();
     }
     Buffer own_offsets = table(own.offsets), own_entries = table(own.values);
-    const auto l2l_sets = bind_translate(down, down);
-    const auto l2p1_sets = bind_translate(down, scratch_a), l2p2_sets = bind_translate(scratch_a, scratch_b);
+    const Operands l2l_sets = bind_translate(down, down, between_cells, between_cells);
+    const Operands l2p1_sets = bind_translate(down, scratch_a, between_cells, between_rows);
+    const Operands l2p2_sets = bind_translate(scratch_a, scratch_b, between_rows, between_rows);
     const VkDescriptorSet l2p = bind(to_points, {targets, own_offsets, own_entries, points, scratch_b, results});
     record("L2L, L2P", [&](VkCommandBuffer c) {
       for (const TermRange &r : l2l) {
@@ -217,10 +229,11 @@ struct VulkanKIFMM::Impl : VulkanSolver {
       use(c, to_points, l2p);
       Push push{};
       push.alpha = (float)OUTER;
+      push.terms = between_rows;
       dispatch(c, to_points, push, 0, tree.target.size());
     });
 
-    record_m2p(to_points, points, op->surface, up, INNER);
+    record_m2p(to_points, points, op->surface, up, INNER, between_cells);
   }
 
   void solve(const double *q, double *F) { run(q, F); }

@@ -52,7 +52,7 @@ _SOURCES = ("tree.cpp", "calculate.cpp", "utils.cpp", "variant.cpp")
 _HEADERS = ("tree.hpp", "calculate.hpp", "utils.hpp", "variant.hpp")
 _VULKAN = ("vulkan/vulkan_fmm.cpp", "vulkan/vulkan_fmm.hpp", "vulkan/vulkan_context.hpp")
 _KIFMM_HEADERS = ("kifmm/kifmm.hpp", "kifmm/kifmm_tree.hpp", "kifmm/kifmm_operators.hpp", "kifmm/vulkan_kifmm.hpp",
-                  "kifmm/fft_factors.hpp", "kifmm/fft_m2l.hpp", "kifmm/interpolation.hpp",
+                  "kifmm/fft_factors.hpp", "kifmm/several.hpp", "kifmm/fft_m2l.hpp", "kifmm/interpolation.hpp",
                   "kifmm/vulkan_solver.hpp", "kifmm/vulkan_interpolation.hpp")
 # Let the compiler vectorise loops over particles; unlike -ffast-math these change no results.
 _VECTOR = ("-O3", "-fopenmp-simd", "-fno-math-errno", "-fno-trapping-math")
@@ -291,7 +291,7 @@ def _compile(d, kernel, near, options, cc, vulkan):
                  planar=options["planar"], src_dir=str(d), include_dir=str(d), manifest=False, **kw)
 
     sources = [_cpp(n) for n in (backend.sources if grid else (*_SOURCES, "capi.cpp"))]
-    flags = [*cc.flags, *backend.compile_flags(), f"-I{d}", f"-I{_cpp('tree.hpp').parent}",
+    flags = [*backend.compile_flags(), *cc.flags, f"-I{d}", f"-I{_cpp('tree.hpp').parent}",
              f"-I{_cpp('guarded.hpp').parent}"]
     link = list(cc.link)
     if vulkan:
@@ -528,7 +528,7 @@ class FMM:
         several sets of them, two, four or eight at once."""
         flat = self._in_plane or (self._lie_flat(sources) and not self._grid)
         sets, vectors = self._sets(sources) or 1, 1
-        if self.target in self._method.vector_targets:
+        if self.target in self._method.vector_targets and not (self._grid and self.gradient):
             vectors = next((v for v in (1, 2, 4) if sets <= v), 8)
         if (flat, vectors) not in self._variants:
             other = copy.copy(self)
@@ -628,8 +628,8 @@ class Tree:
         or at every target. In a `Plane`, dipoles that lie in it can be (n, 2), and quadrupoles (n, 3), which is faster.
 
         For k sets of sources at the same positions, give charges as (n, k) and others as (n, k, source_size), with
-        results of (n, k) and (n, k, 3). On the CPU, the Cartesian backend does up to eight sets at once, faster than
-        one after the other. Otherwise it takes as long as k solves.
+        results of (n, k) and (n, k, 3). The Cartesian and kernel-independent backends do up to eight sets at once,
+        faster than one after the other. The others take as long as k solves.
 
         method: "fmm", "barnes-hut", or "direct" for the exact sum. The last two always run on the CPU.
         Of periodic copies, it adds up the closest exactly.
@@ -690,7 +690,7 @@ class Tree:
         """One run for as many sets of sources as the library does at once, or fewer, (n, sets, numbers), into `out`."""
         together, sets = self.fmm._vectors, s.shape[1]
         if together > 1:   # the sets go next to each other, and those missing are 0
-            packed = np.zeros((self.size, s.shape[2], together))
+            packed = np.zeros((self.size, s.shape[2], together), dtype=s.dtype)
             packed[:, :, :sets] = s.transpose(0, 2, 1)
             s = packed
         s = np.ascontiguousarray(s.reshape(self.size, -1))

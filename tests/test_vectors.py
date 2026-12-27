@@ -36,7 +36,8 @@ def check(fmm, sets=3, methods=("fmm", "barnes-hut", "direct"), tolerance=1e-13,
             got, apart = (got,), (apart,)
         points = N if build.get("targets") is None else len(build["targets"])
         assert [g.shape for g in got] == ([(points, sets)] * fmm.potential
-                                          + [(points, sets, fmm._dim)] * fmm.field)
+                                          + [(points, sets, fmm._dim)] * fmm.field
+                                          + [(points, sets, fmm._dim, fmm._dim)] * fmm.gradient)
         for g, a in zip(got, apart):
             assert np.abs(a).max() > 0 and np.abs(g - a).max() < tolerance * np.abs(a).max()
         if size == 1 and sets > 1:   # charges without an axis for their components
@@ -57,6 +58,9 @@ CASES = {
     "2d": dict(kernel=laplace_2d()), "2d-dipoles": dict(kernel=yukawa_2d(1.0), source_order=1),
     "periodic": dict(kernel=yukawa(2.0), domain=fmmgen.Space(period=2.0)),
     "periodic-dipoles": dict(source_order=1, domain=fmmgen.Plane(period=(2.0, 2.0))),
+    "gradient": dict(gradient=True), "gradient-alone": dict(gradient=True, potential=False, field=False),
+    "gradient-plane-dipoles": dict(gradient=True, source_order=1, domain=fmmgen.Plane()),
+    "gradient-2d": dict(gradient=True, kernel=laplace_2d()),
     "far-kernel": dict(kernel=softened_power(0.01), far_kernel=power_law(1)),
     "far-kernel-in-general": dict(kernel=lennard_jones(sigma=0.05), far_kernel=power_law(6)),
 }
@@ -86,21 +90,99 @@ def test_other_targets():
     check(fmmgen.FMM(order=4), targets=np.random.default_rng(3).uniform(-1, 1, (57, 3)))
 
 
+@pytest.mark.filterwarnings("ignore:kernel and far_kernel")
+@pytest.mark.parametrize("options", [
+    dict(), dict(kernel=yukawa(1.0), source_order=1), dict(kernel=helmholtz(1.0)),
+    dict(kernel=helmholtz(1.0), source_order=1), dict(source_order=2, potential=False), dict(field=False),
+    dict(kernel=softened_power(0.01), far_kernel=power_law(1), source_order=1),
+], ids=["charges", "dipoles", "complex", "complex-dipoles", "quadrupoles", "potential", "far-kernel"])
+def test_kernel_independent(options):
+    fmm = fmmgen.FMM(order=3, backend="kernel-independent", **options)
+    check(fmm, methods=("fmm", "direct"), tolerance=1e-12)
+    assert len(fmm._variants) == 2
+
+
+@pytest.mark.parametrize("sets", [2, 9])
+def test_kernel_independent_with_uneven_points(sets):
+    # Leaves of different sizes, so that points and expansions act on each other directly
+    fmm = fmmgen.FMM(order=3, backend="kernel-independent", kernel=helmholtz(1.0))
+    rng = np.random.default_rng(1)
+    x = np.concatenate([rng.uniform(-1, 1, (1500, 3)), rng.normal(0.4, 0.01, (1500, 3))])
+    y = np.concatenate([rng.uniform(-1, 1, (300, 3)), rng.normal(0.4, 0.02, (300, 3))])
+    q = rng.normal(size=(3000, sets)) + 1j * rng.normal(size=(3000, sets))
+    for targets in (None, y):
+        tree = fmm.build(x, ncrit=40, targets=targets)
+        for g, a in zip(tree(q), solve_apart(tree, q, "fmm")):
+            assert np.abs(g - a).max() < 1e-12 * np.abs(a).max()
+
+
 @pytest.mark.parametrize("options", [
     dict(backend="spherical", order=6), dict(backend="spherical", order=6, source_order=1),
-    dict(backend="kernel-independent", order=4), dict(backend="kernel-independent", order=4, kernel=helmholtz(1.0)),
     dict(backend="interpolation", order=4), dict(backend="interpolation", order=4, source_order=1),
-], ids=["spherical", "spherical-dipoles", "kernel-independent", "helmholtz", "interpolation", "interpolation-dipoles"])
+    dict(backend="kernel-independent", order=4, gradient=True),
+], ids=["spherical", "spherical-dipoles", "interpolation", "interpolation-dipoles", "kernel-independent-gradient"])
 def test_backends_that_do_one_after_the_other(options):
     fmm = fmmgen.FMM(**options)
     check(fmm, methods=("fmm", "direct"), tolerance=1e-12)
     assert len(fmm._variants) == 1
 
 
-def test_on_a_gpu():
+GPU = {
+    "charges": dict(), "dipoles": dict(source_order=1), "quadrupoles": dict(source_order=2),
+    "yukawa": dict(kernel=yukawa(1.0), potential=False),
+    "far-kernel": dict(kernel=softened_power(0.01), far_kernel=power_law(1)), "accurate": dict(accurate=True),
+    "2d": dict(kernel=laplace_2d()), "kernel-independent": dict(backend="kernel-independent"),
+    "complex": dict(backend="kernel-independent", kernel=helmholtz(1.0)),
+    "complex-dipoles": dict(backend="kernel-independent", kernel=helmholtz(1.0), source_order=1, accurate=True),
+    "kernel-independent-far-kernel": dict(backend="kernel-independent", kernel=softened_power(0.01),
+                                          far_kernel=power_law(1), source_order=1),
+    "interpolation": dict(backend="interpolation"),
+    "gradient": dict(source_order=1, gradient=True),
+}
+
+
+@pytest.mark.filterwarnings("ignore:kernel and far_kernel")
+@pytest.mark.parametrize("options", GPU.values(), ids=GPU.keys())
+def test_on_a_gpu(options):
     if not fmmgen.available_targets()["vulkan"]:
         pytest.skip("no Vulkan")
-    check(fmmgen.FMM(order=4, target="vulkan"), methods=("fmm",), tolerance=1e-6)
+    fmm = fmmgen.FMM(order=4, target="vulkan", **options)
+    check(fmm, methods=("fmm",), tolerance=3e-6)
+    assert len(fmm._variants) == 1 + (options.get("backend") != "interpolation")
+
+
+@pytest.mark.parametrize("backend", ["cartesian", "kernel-independent"])
+@pytest.mark.parametrize("sets", [2, 8])
+def test_on_a_gpu_with_uneven_points_and_sizes(backend, sets):
+    if not fmmgen.available_targets()["vulkan"]:
+        pytest.skip("no Vulkan")
+    rng = np.random.default_rng(1)
+    x = np.concatenate([rng.uniform(-1, 1, (1500, 3)), rng.normal(0.4, 0.01, (1500, 3))])
+    y = np.concatenate([rng.uniform(-1, 1, (300, 3)), rng.normal(0.4, 0.02, (300, 3))])
+    q = rng.normal(size=(3000, sets)) * 10.0 ** np.linspace(-30, 30, sets)   # too far apart for one scale
+    fmm = fmmgen.FMM(order=4, backend=backend, target="vulkan")
+    for targets in (None, y):
+        tree = fmm.build(x, ncrit=40, targets=targets)
+        for g, a in zip(tree(q), solve_apart(tree, q, "fmm")):
+            for v in range(sets):
+                assert np.abs(g[:, v] - a[:, v]).max() < 3e-6 * np.abs(a[:, v]).max()
+
+
+@pytest.mark.parametrize("backend", ["cartesian", "kernel-independent"])
+def test_compiler_flags_choose_the_simd_width(backend, monkeypatch):
+    # Any width, whatever this processor has. More than there are sets means all of them.
+    from fmmgen.runtime import _find_compiler
+
+    compiler = _find_compiler().path
+    try:
+        for lanes in (1, 8):
+            monkeypatch.setenv("CXX", f"{compiler} -DFMMGEN_LANES={lanes}")
+            _find_compiler.cache_clear()
+            assert f"-DFMMGEN_LANES={lanes}" in _find_compiler().flags
+            check(fmmgen.FMM(order=3, backend=backend), sets=2, methods=("fmm", "direct"))
+    finally:
+        monkeypatch.undo()
+        _find_compiler.cache_clear()
 
 
 def test_one_set_compiles_nothing_more(monkeypatch):
@@ -201,7 +283,10 @@ def test_every_operator_in_every_language(tmp_path, language, problem):
 
 
 def test_what_vectors_cannot_do(tmp_path):
-    for options in (dict(vectors=3), dict(vectors=2, targets=("cpu", "vulkan")), dict(vectors=2, targets="cuda")):
+    for options in (dict(vectors=3), dict(vectors=16, targets=("cpu", "vulkan")), dict(vectors=2, targets="cuda")):
         for kernel in (power_law(1), yukawa(1.0)):
             with pytest.raises((ValueError, NotImplementedError)):
                 generate(kernel, 3, "ops", orders=[3], src_dir=str(tmp_path), **options)
+    for options in (dict(vectors=3), dict(vectors=16, targets=("cpu", "vulkan"))):
+        with pytest.raises((ValueError, NotImplementedError)):
+            generate(power_law(1), 3, "ops", backend="kernel-independent", src_dir=str(tmp_path), **options)

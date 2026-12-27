@@ -1008,8 +1008,6 @@ def generate_kernel_code(
     dim, vars_ = kernel.dim, kernel.variables
     if "vulkan" in targets and (dim == 1 or nch != 1):
         raise NotImplementedError("the 'vulkan' target supports two- and three-dimensional kernels with one channel")
-    if "vulkan" in targets and vectors > 1:
-        raise NotImplementedError("vectors is for C, C++ and Fortran functions")
     orders = list(orders) if orders is not None else list(range(s + 1 + gradient, order + 1))
     if min(orders) < s:
         raise ValueError("every order must be >= source_order")
@@ -1024,7 +1022,8 @@ def generate_kernel_code(
     if "vulkan" in targets:
         from . import vulkan
 
-        shaders = vulkan.KernelShaders(near, vars_, s, shell, debug=not CSE)
+        vulkan.check_vectors(vectors)
+        shaders = vulkan.KernelShaders(near, vars_, s, shell, debug=not CSE, vectors=vectors)
     header, chunks = "", []  # chunks: (function name, code)
     if report is None:
         report = {}
