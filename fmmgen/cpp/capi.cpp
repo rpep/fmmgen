@@ -5,6 +5,7 @@
 // overlap; fmmgen.runtime holds a lock.
 #include "guarded.hpp"
 #include "lattice.hpp"
+#include "calculate.hpp"
 #include "tree.hpp"
 #include "variant.hpp"
 #include "operators.h"
@@ -53,7 +54,7 @@ struct TreeSolver : Solver {
     fmm_select(kind);
     build = [=] {
       return build_tree<D>(positions.data(), sources.data(), n, ncrit, order, theta, m ? targets.data() : nullptr, m,
-                           counts, fitted);
+                           counts, fitted, !use_gpu);
     };
     accurate = use_gpu == 2;
     tree = build();
@@ -69,7 +70,7 @@ struct TreeSolver : Solver {
     std::copy(y, y + targets.size(), targets.begin());
     if (!tree.move(targets.data(), 1.05)) return false;
 #ifdef FMMGEN_VULKAN
-    if (gpu) gpu->move();
+    if (gpu) return gpu->move(1.05);
 #endif
     return true;
   }
@@ -98,7 +99,10 @@ struct TreeSolver : Solver {
 
   double shortest_far() const override {
     double shortest = INFINITY;
-    for (const Interaction &i : tree.M2L_list) {
+    Array<Interaction> far, near;
+    std::vector<size_t> far_group, near_group;
+    if (tree.M2L_group.empty()) find_interactions<D>(tree.cells, tree.theta, far, far_group, near, near_group);
+    for (const Interaction &i : tree.M2L_group.empty() ? far : tree.M2L_list) {
       const Cell<D> &a = tree.cells[i.target], &b = tree.cells[i.source];
       double r2 = 0.0;
       for (int d = 0; d < D; d++) r2 += (a.centre[d] - b.centre[d]) * (a.centre[d] - b.centre[d]);

@@ -50,15 +50,15 @@ void evaluate_direct(const double *tx, const double *ty, const double *tz, size_
     all of the entries of a target, which is why they need no atomics. */
 template <int D>
 void find_interactions(const std::vector<Cell<D>> &cells, double theta,
-                       std::vector<Interaction> &M2L_list, std::vector<size_t> &M2L_group,
-                       std::vector<Interaction> &P2P_list, std::vector<size_t> &P2P_group);
+                       Array<Interaction> &M2L_list, std::vector<size_t> &M2L_group,
+                       Array<Interaction> &P2P_list, std::vector<size_t> &P2P_group);
 
 
 
 
 template <int D>
 void evaluate_M2L_lazy(std::vector<Cell<D>> &cells,
-                    std::vector<Interaction> &M2L_list,
+                    Array<Interaction> &M2L_list,
                     std::vector<size_t> &M2L_group, size_t order);
 
 template <int D>
@@ -66,7 +66,7 @@ void evaluate_P2P_lazy(std::vector<Cell<D>> &cells,
                     const double *tx, const double *ty, const double *tz, bool separate,
                     const double *bx, const double *by, const double *bz,
                     const double *body_S, const SourceKinds &kinds,
-                    std::vector<Interaction> &P2P_list,
+                    Array<Interaction> &P2P_list,
                     std::vector<size_t> &P2P_group, double *F);
 
 template <int D>

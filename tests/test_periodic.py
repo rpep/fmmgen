@@ -119,7 +119,7 @@ def test_infinite_film(backend, target, order):
     x, q = rng.uniform(-0.5, 0.5, (500, 3)) * box, strengths(rng, 500, order)
     y = rng.uniform(-0.5, 0.5, (40, 3)) * box + [0, 0, 0.5]
     # Every source is far from the targets, and most of their potential cancels, which takes a small angle.
-    theta = 0.25 if backend in ("cartesian", "spherical") else None
+    theta = 0.15 if backend in ("cartesian", "spherical") else None
     tree = solver(backend, target, source_order=order, domain=fmmgen.Space(period=(1.1, 0.8))).build(
         x, targets=y, theta=theta)
     assert error(tree(q), film_series(x, y, q, 1.1, 0.8)) < 1e-4

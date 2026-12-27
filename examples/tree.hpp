@@ -24,6 +24,22 @@ struct Interaction {
 };
 
 
+/*! \brief A vector whose resize() leaves new numbers unset.
+
+    Threads that fill it are then the first to touch its memory, which for a large tree takes less time than one that
+    clears it first. */
+template <typename T>
+struct Unset : std::allocator<T> {
+  template <typename U> struct rebind { using other = Unset<U>; };
+  Unset() = default;
+  template <typename U> Unset(const Unset<U> &) {}
+  template <typename U> void construct(U *p) { ::new (static_cast<void *>(p)) U; }
+  template <typename U, typename... Args> void construct(U *p, Args &&...args) {
+    ::new (static_cast<void *>(p)) U(std::forward<Args>(args)...);
+  }
+};
+template <typename T> using Array = std::vector<T, Unset<T>>;
+
 /*! \brief Particle class used to store position and source strength.
 
     r points to a D-wide position (caller-owned memory); S to the
@@ -122,16 +138,16 @@ public:
   double theta;
   std::vector<Particle<D>> particles;
   std::vector<Cell<D>> cells;
-  std::vector<double> M;
-  std::vector<double> L;
-  std::vector<Interaction> M2L_list;
+  Array<double> M;
+  Array<double> L;
+  Array<Interaction> M2L_list;
   /*! \brief Offsets into M2L_list, indexed by target cell.
       Entries whose target is cell A occupy [M2L_group[A], M2L_group[A+1]).
       Produced directly by the counting sort in build_tree, and relied on by
       evaluate_M2L_lazy to give each thread exclusive ownership of one target's
       local expansion. */
   std::vector<size_t> M2L_group;
-  std::vector<Interaction> P2P_list;
+  Array<Interaction> P2P_list;
   /*! \brief Offsets into P2P_list, indexed by target cell. Same role as
       M2L_group: gives each thread sole ownership of one target's output. */
   std::vector<size_t> P2P_group;
@@ -151,7 +167,7 @@ public:
       previously went leaf[p] -> index -> pointer -> scattered load: three
       dependent loads per source particle. SoA gives the vectorised kernel
       unit-stride loads instead of stride-D gathers. */
-  std::array<std::vector<double>, D> body;
+  std::array<Array<double>, D> body;
   //! All-zero, sized to nparticles, used only when D==2: the generated P2P
   //! kernel's signature always takes 3 source coordinate arrays regardless of
   //! D (it is not duplicated for the planar case -- see calculate.cpp), so a
@@ -160,18 +176,18 @@ public:
   //! shell the way the generated operators would store one, costs O(N) once,
   //! not O(N) per multipole/local coefficient array.
   std::vector<double> body_z_zero;
-  std::vector<double> body_S;    // FMMGEN_SOURCESIZE * nparticles
-  std::vector<size_t> body_perm; // body_perm[sorted] = original index
+  Array<double> body_S;    // FMMGEN_SOURCESIZE * nparticles
+  Array<size_t> body_perm; // body_perm[sorted] = original index
   SourceKinds kinds;
 
   /*! \brief Whether to evaluate at other points than the particles. If so these hold them, in tree
       order, like body and body_perm; if not they are empty, and target() and target_perm() give the
       particles' own. */
   bool separate = false;
-  std::array<std::vector<double>, D> target_body;
-  std::vector<size_t> target_body_perm;
-  const std::array<std::vector<double>, D> &target() const { return separate ? target_body : body; }
-  const std::vector<size_t> &target_perm() const { return separate ? target_body_perm : body_perm; }
+  std::array<Array<double>, D> target_body;
+  Array<size_t> target_body_perm;
+  const std::array<Array<double>, D> &target() const { return separate ? target_body : body; }
+  const Array<size_t> &target_perm() const { return separate ? target_body_perm : body_perm; }
   size_t ntargets() const { return target_perm().size(); }
 
   /*! \brief Morton-ordered output accumulator, persistent across solves.
@@ -186,7 +202,7 @@ public:
       overhead: the same thread re-touches the same pages on every solve, so the
       pages stay on that thread's NUMA node and its slice stays cache-warm from
       one solve to the next. */
-  std::vector<double> Fm;
+  Array<double> Fm;
   std::vector<std::vector<size_t>> levels;  // Cells grouped by tree level for parallel traversal
   void compute_field_fmm(double *F);
   void compute_field_bh(double *F);
@@ -230,7 +246,8 @@ void split_cell(std::vector<Cell<D>> &cells, std::vector<Particle<D>> &particles
 //! That needs targets.
 //! fitted: cells that fit the particles in them, instead of an octree. As rmax is smaller for those, the same theta is
 //! less accurate: 0.34 is like 0.4 in an octree.
+//! search: also find the interactions. VulkanFMM does that itself, but the solvers on the CPU need them.
 template <int D>
 Tree<D> build_tree(double *pos, double *mu, size_t nparticles, size_t ncrit, size_t order, double theta,
                    double *targets = nullptr, size_t ntargets = 0, const std::vector<size_t> &counts = {},
-                   bool fitted = false);
+                   bool fitted = false, bool search = true);

@@ -1,0 +1,133 @@
+#version 450
+// Finds what the cells of a tree interact with, as find_interactions() in calculate.cpp does. One dispatch per level
+// of targets, and one workgroup per target.
+//
+// A target gets a list of sources from its parent, those that the parent was split for. It splits the larger ones of
+// them, and passes on those that it is to be split for itself. The invocations of the group share out the list, count
+// what they find, and then write it one after another. So the order in a target's part of a list is always the same,
+// though where that part starts is not.
+layout(local_size_x = 64) in;
+struct Node {
+  vec4 at;            // centre, and radius / theta
+  uint child, next;   // the first child; what comes after all that is below it; NONE if there is none
+  uint sources, flags;
+};
+layout(std430, binding = 0) readonly buffer Nodes { Node node[]; };
+layout(std430, binding = 1) readonly buffer Parents { uint parent[]; };
+layout(std430, binding = 2) readonly buffer Levels { uint target[]; };   // the cells, by level
+layout(std430, binding = 3) buffer Totals { uint total_far, total_near, total_below, failed; };
+layout(std430, binding = 4) buffer Far { uvec2 far[]; };                 // of each cell: begin and end in far_source
+layout(std430, binding = 5) writeonly buffer Near { uvec2 near[]; };
+layout(std430, binding = 6) buffer Below { uvec2 below[]; };
+layout(std430, binding = 7) buffer FarSources { uint far_source[]; };
+layout(std430, binding = 8) writeonly buffer NearSources { uint near_source[]; };
+layout(std430, binding = 9) buffer BelowSources { uint below_source[]; };
+layout(std430, binding = 10) writeonly buffer Work { uint work[]; };     // particles in the near sources of each cell
+layout(push_constant) uniform Range { uint first; uint last; };
+layout(constant_id = 0) const uint CHECK = 0u;   // instead, see if all cells are still far from their far sources
+
+const uint NONE = 0xffffffffu, TARGET = 1u, SOURCE = 2u;
+
+// How many finds an invocation remembers. With more it looks for them again when it writes them.
+const uint KEPT = 64u;
+uint kept[KEPT];
+
+// What to do with source b: 0 it is far, 1 it is near, 2 split the target, NONE otherwise. Moves b to the next to look at.
+uint look(vec4 at, bool leaf, inout uint b, inout uint particles) {
+  Node k = node[b];
+  b = k.next;
+  if ((k.flags & SOURCE) == 0u) return NONE;
+  vec3 d = at.xyz - k.at.xyz;
+  float sum = at.w + k.at.w;
+  if (dot(d, d) > sum * sum) return 0u;
+  if (leaf && k.child == NONE) { particles += k.sources; return 1u; }
+  if (k.child == NONE || (at.w >= k.at.w && !leaf)) return 2u;
+  b = k.child;
+  return NONE;
+}
+
+void put(uint kind, uint b, inout uvec3 o) {
+  if (kind == 0u) far_source[o.x++] = b;
+  else if (kind == 1u) near_source[o.y++] = b;
+  else below_source[o.z++] = b;
+}
+
+shared uvec4 found[64];   // by each invocation: how many of each kind, and their particles
+shared uvec3 start;
+shared bool fits;
+
+void main() {
+  if (first + gl_WorkGroupID.x >= last) return;
+  uint a = target[first + gl_WorkGroupID.x], me = gl_LocalInvocationID.x;
+  vec4 at = node[a].at;
+
+  if (CHECK != 0u) {
+    for (uint i = far[a].x + me; i < far[a].y; i += 64u) {
+      vec4 b = node[far_source[i]].at;
+      vec3 d = at.xyz - b.xyz;
+      float sum = at.w + b.w;
+      if (dot(d, d) < sum * sum) { atomicOr(failed, 1u); return; }
+    }
+    return;
+  }
+
+  bool root = parent[a] == NONE, leaf = node[a].child == NONE;
+  uvec2 given = root ? uvec2(0u, 1u) : below[parent[a]];
+  if ((node[a].flags & TARGET) == 0u) given.y = given.x;
+
+  uvec3 n = uvec3(0u);
+  uint particles = 0u, count = 0u;
+  for (uint g = given.x + me; g < given.y; g += 64u) {
+    uint b = root ? 0u : below_source[g];
+    uint end = node[b].next;
+    while (b != end) {
+      uint now = b;
+      uint kind = look(at, leaf, b, particles);
+      if (kind == NONE) continue;
+      if (count < KEPT) kept[count] = now | kind << 30;
+      count++;
+      n[kind]++;
+    }
+  }
+  found[me] = uvec4(n, particles);
+  barrier();
+  if (me == 0u) {
+    uvec4 sum = uvec4(0u);
+    for (int i = 0; i < 64; i++) {
+      uvec4 k = found[i];
+      found[i] = sum;
+      sum += k;
+    }
+    start = uvec3(0u);
+    if (sum.x > 0u) start.x = atomicAdd(total_far, sum.x);
+    if (sum.y > 0u) start.y = atomicAdd(total_near, sum.y);
+    if (sum.z > 0u) start.z = atomicAdd(total_below, sum.z);
+    uvec3 end = start + sum.xyz;
+    fits = end.x <= far_source.length() && end.y <= near_source.length() && end.z <= below_source.length();
+    if (!fits) {   // the caller makes the lists longer and starts again
+      atomicOr(failed, 1u);
+      end = start = uvec3(0u);
+      sum.w = 0u;
+    }
+    far[a] = uvec2(start.x, end.x);
+    near[a] = uvec2(start.y, end.y);
+    below[a] = uvec2(start.z, end.z);
+    work[a] = sum.w;
+  }
+  barrier();
+  if (!fits) return;
+  uvec3 o = start + found[me].xyz;
+  if (count <= KEPT) {
+    for (uint i = 0u; i < count; i++) put(kept[i] >> 30, kept[i] & 0x3fffffffu, o);
+    return;
+  }
+  for (uint g = given.x + me; g < given.y; g += 64u) {
+    uint b = root ? 0u : below_source[g];
+    uint end = node[b].next;
+    while (b != end) {
+      uint now = b;
+      uint kind = look(at, leaf, b, particles);
+      if (kind != NONE) put(kind, now, o);
+    }
+  }
+}

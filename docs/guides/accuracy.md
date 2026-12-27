@@ -4,39 +4,40 @@ Two settings decide the error of the Cartesian and spherical backends, and most 
 
 - `order`: how many terms an expansion keeps.
 - `theta`, the opening angle: how close two cells may be, for their size, and still act on each other through expansions.
-  Smaller is more accurate and slower. The default is 0.4.
+  Smaller is more accurate and slower. The default is 0.34, or 0.4 with [`tree="octree"`](trees.md). The same value is
+  less accurate in a k-d tree, whose cells fit closely.
 
-These are for 60000 random charges in a cube and in a thin film (1 : 1 : 0.01), with the Cartesian backend on an M2 Pro.
+These are for 60000 random charges in a cube and in a thin film (1 : 1 : 0.01), with the Cartesian backend and
+its default tree on an M2 Pro.
 Errors are those of the field at each particle, relative to the field there: the mean, what 99% of the particles are below,
 and the worst particle. Times are for one solve on the CPU, and on the GPU with `accurate=True`.
 
 | | order | theta | CPU | GPU | mean | 99% | max |
 |---|---|---|---|---|---|---|---|
-| cube | 4 | 0.5 | 32 ms | 7 ms | 9e-4 | 5e-3 | 5e-2 |
-| | 4 | 0.4 | 53 ms | 9 ms | 3e-4 | 2e-3 | 1e-2 |
-| | 4 | 0.3 | 106 ms | 16 ms | 7e-5 | 4e-4 | 2e-3 |
-| | 6 | 0.5 | 52 ms | 10 ms | 1e-4 | 6e-4 | 5e-3 |
-| | **6** | **0.4** | 81 ms | 13 ms | 2e-5 | 1e-4 | 9e-4 |
-| | 6 | 0.3 | 159 ms | 25 ms | 3e-6 | 2e-5 | 1e-4 |
-| | 8 | 0.5 | 104 ms | 27 ms | 1e-5 | 8e-5 | 6e-4 |
-| | 8 | 0.4 | 160 ms | 42 ms | 2e-6 | 1e-5 | 7e-5 |
-| | 8 | 0.3 | 309 ms | 115 ms | 1e-7 | 7e-7 | 6e-6 |
-| film | 4 | 0.4 | 32 ms | 6 ms | 1e-4 | 5e-4 | 6e-3 |
-| | 6 | 0.5 | 25 ms | 6 ms | 3e-5 | 2e-4 | 2e-3 |
-| | **6** | **0.4** | 36 ms | 7 ms | 8e-6 | 5e-5 | 1e-3 |
-| | 6 | 0.3 | 59 ms | 10 ms | 9e-7 | 5e-6 | 4e-5 |
-| | 8 | 0.4 | 51 ms | 14 ms | 7e-7 | 4e-6 | 8e-5 |
+| cube | 4 | 0.4 | 46 ms | 10 ms | 6e-4 | 4e-3 | 2e-2 |
+| | 4 | 0.34 | 67 ms | 12 ms | 3e-4 | 2e-3 | 2e-2 |
+| | 4 | 0.28 | 106 ms | 16 ms | 1e-4 | 6e-4 | 4e-3 |
+| | 6 | 0.4 | 59 ms | 12 ms | 6e-5 | 4e-4 | 4e-3 |
+| | **6** | **0.34** | 84 ms | 16 ms | 2e-5 | 1e-4 | 2e-3 |
+| | 6 | 0.28 | 139 ms | 22 ms | 5e-6 | 3e-5 | 3e-4 |
+| | 8 | 0.4 | 90 ms | 28 ms | 6e-6 | 4e-5 | 3e-4 |
+| | 8 | 0.34 | 126 ms | 33 ms | 1e-6 | 1e-5 | 1e-4 |
+| | 8 | 0.28 | 188 ms | 40 ms | 2e-7 | 2e-6 | 2e-5 |
+| film | 4 | 0.34 | 14 ms | 4 ms | 1e-4 | 9e-4 | 5e-3 |
+| | 6 | 0.4 | 17 ms | 6 ms | 3e-5 | 2e-4 | 2e-3 |
+| | **6** | **0.34** | 22 ms | 6 ms | 1e-5 | 7e-5 | 5e-4 |
+| | 6 | 0.28 | 28 ms | 9 ms | 2e-6 | 2e-5 | 1e-4 |
+| | 8 | 0.34 | 38 ms | 14 ms | 8e-7 | 6e-6 | 5e-5 |
 
-- **The mean hides the worst particles.** The largest error is some 30 to 120 times the mean. It is often at a particle
+- **The mean hides the worst particles.** The largest error is some 30 to 100 times the mean. It is often at a particle
   where the field nearly cancels, so that a small error is large beside it: relative to the typical field, the worst one at
-  order 6 and `theta=0.4` is 2e-5 in the cube. Decide which of these matters to you.
-- **Use order 6 rather than 4 with a smaller `theta`.** It is as accurate at 0.5 as order 4 at 0.3, in half the time.
-  Beyond that, a higher order and a smaller `theta` cost about the same on the CPU, and on the GPU a smaller `theta` is
-  cheaper.
+  order 6 and `theta=0.34` is 2e-5 in the cube. Decide which of these matters to you.
+- **For a smaller error on the CPU, raise the order before you lower `theta`.** Order 8 at 0.4 is as accurate as order 6
+  at 0.28, in two thirds of the time. On the GPU the two cost about the same.
 - **The GPU works in single precision**, so its mean error does not go below about 2e-7. Use the CPU for less.
 - **Sums that cancel need more care.** In a neutral periodic film, what is left at some distance from it is much smaller than
-  what each charge contributes. The error of the field there, relative to that small rest, was 1e-2 at `theta=0.4` and 1e-6
-  at 0.15.
+  what each charge contributes. The error of the field there, relative to that small rest, was 1e-3 at the default `theta`,
+  and 4e-6 at 0.15.
 
 Other points, sources and kernels differ, so measure your own, against direct sums at a sample of the points:
 
@@ -44,7 +45,7 @@ Other points, sources and kernels differ, so measure your own, against direct su
 tree = fmmgen.FMM(order=6).build(x)
 print(tree.errors(q)["field"])       # whole, mean, median, p99, max, worst
 
-print(fmmgen.compare(x, q, order=[4, 6, 8], theta=[0.5, 0.4, 0.3]))     # errors and times of every combination
+print(fmmgen.compare(x, q, order=[4, 6, 8], theta=[0.4, 0.34, 0.28]))     # errors and times of every combination
 print(fmmgen.compare(x, q, order=6, backend=["cartesian", "spherical", "interpolation"]))
 ```
 

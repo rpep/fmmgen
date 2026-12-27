@@ -38,13 +38,13 @@ The tree, for one set of positions.
 
 | Option | Default | |
 |---|---|---|
-| `tree` | `"octree"` | or `"kd"`, for [cells that fit the points](guides/trees.md). Cartesian and spherical only |
-| `theta` | 0.4, or 0.34 for `"kd"` | the opening angle: smaller is more accurate and slower. Cartesian and spherical only |
+| `tree` | `"kd"` | for [cells that fit the points](guides/trees.md), or `"octree"`, the only one that the kernel-independent and interpolation backends have |
+| `theta` | 0.34, or 0.4 for `"octree"` | the opening angle: smaller is more accurate and slower. Cartesian and spherical only |
 | `ncrit` | see below | most particles in a leaf. It changes the time much more than the error |
 | `charges`, `dipoles`, `quadrupoles` | none | [positions of each](guides/sources.md#at-different-positions), instead of the same for all |
 | `targets` | the positions | [other points](guides/periodic.md) at which to evaluate |
 
-By default `ncrit` is 64 for the Cartesian and spherical backends, and [less](guides/trees.md#the-opening-angle-of-each) for most k-d trees. The other two use 128 on the CPU, or 256 above order 8, and
+By default `ncrit` is 32 or [64](guides/trees.md#the-opening-angle-of-each) for the Cartesian and spherical backends. The other two use 128 on the CPU, or 256 above order 8, and
 on the GPU pick what should be fastest for these positions.
 
 ## Solving and measuring

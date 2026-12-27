@@ -103,7 +103,7 @@ layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer Cells {{ vec4 cell[]; }};       // centre, h
 layout(std430, binding = 1) readonly buffer Multipoles {{ float M_in[]; }};
 layout(std430, binding = 2) writeonly buffer Locals {{ float L_out[]; }};
-layout(std430, binding = 3) readonly buffer Groups {{ uint group_start[]; }};
+layout(std430, binding = 3) readonly buffer Groups {{ uvec2 group[]; }};       // begin and end in `source`
 layout(std430, binding = 4) readonly buffer Sources {{ uint source[]; }};
 layout(std430, binding = 5) readonly buffer Targets {{ uint target[]; }};  // cells, in the order to run them
 {constants}layout(push_constant) uniform Range {{ uint first; uint last; }};
@@ -121,7 +121,7 @@ void main() {{
 {cell}  vec4 A = cell[a];
   float sum[{lsize}];
   for (int i = 0; i < {lsize}; i++) sum[i] = 0.0;
-  for (uint i = group_start[a]; i < group_start[a + 1]; i++) {{
+  for (uint i = group[a].x; i < group[a].y; i++) {{
     uint b = source[i];
     vec4 B = cell[b];
     float hinv = 1.0 / max(A.w, B.w);
@@ -144,7 +144,7 @@ layout(std430, binding = 0) readonly buffer Cells {{ vec4 cell[]; }};       // c
 layout(std430, binding = 1) readonly buffer Bodies {{ vec4 body[]; }};      // offset from its leaf's centre
 layout(std430, binding = 2) readonly buffer Moments {{ {number} S[]; }};
 layout(std430, binding = 3) writeonly buffer Output {{ {number} F_out[]; }};
-layout(std430, binding = 4) readonly buffer Groups {{ uint group_start[]; }};
+layout(std430, binding = 4) readonly buffer Groups {{ uvec2 group[]; }};       // begin and end in `source`
 layout(std430, binding = 5) readonly buffer Sources {{ uint source[]; }};
 layout(std430, binding = 6) readonly buffer Ranges {{ uvec2 range[]; }};    // first body, count
 layout(std430, binding = 7) readonly buffer Leaves {{ uint leaf[]; }};      // leaf of each target
@@ -168,7 +168,7 @@ void main() {{
   if (t >= last) return;
 {start}
   uint a = leaf[t];
-  for (uint i = group_start[a]; i < group_start[a + 1]; i++) {{
+  for (uint i = group[a].x; i < group[a].y; i++) {{
     uint b = source[i];
     // Offsets from leaf centres, which are exact in single precision, keep close pairs accurate.
 {shift}
