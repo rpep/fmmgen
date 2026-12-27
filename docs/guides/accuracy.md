@@ -51,6 +51,31 @@ print(fmmgen.compare(x, q, order=6, backend=["cartesian", "spherical", "interpol
 Both take 1000 points unless you say `samples=`, or `samples=None` for all of them. A sample gives a good mean, but can miss
 the worst particles. `compare` takes any options of `FMM` and `build`, and tries every value of those that are lists.
 
+## Several sets of sources
+
+When several sets of sources have the same positions, such as the three components of a current, or many right-hand sides of a
+linear system, solve for them together:
+
+```python
+phi, field = tree(Q)       # Q: (n, sets) charges, or (n, sets, 3) dipoles
+```
+
+On the CPU, the Cartesian backend then shares the geometry of up to eight sets, and uses SIMD instructions across them. How many
+times faster that was than one set after the other, for 30,000 random points in a cube on an Apple M2 Pro:
+
+| | 2 sets | 3 | 4 | 8 |
+|---|---|---|---|---|
+| 1/r, order 4 | 1.5 | 1.6 | 2.1 | 2.7 |
+| 1/r, order 8 | 1.6 | 1.6 | 2.1 | 2.4 |
+| 1/r, dipoles, order 6 | 1.5 | 1.5 | 2.1 | 2.4 |
+| Yukawa, order 6 | 2.0 | 2.5 | 3.4 | 5.2 |
+
+Kernels that take longer to compute than 1/r gain more. The errors are the same. The first use compiles operators for 2, 4 or 8
+sets, whichever is enough, and `Tree` keeps another tree for them, so if there will only be several sets, `fmm(x, Q)` builds
+one tree rather than two.
+
+Other backends, and a GPU, solve for one set after the other.
+
 ## What the errors are
 
 | | |

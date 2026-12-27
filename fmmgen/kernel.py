@@ -931,6 +931,7 @@ def generate_kernel_code(
     targets=("cpu",),
     split=False,
     near_kernel=None,
+    vectors=1,
 ):
     """Write {name}.h/.c (or .cpp) -- or {name}.f90 -- for `kernel`.
 
@@ -982,6 +983,9 @@ def generate_kernel_code(
     near_kernel: a `Kernel` for P2P and P2P_batch. The others keep `kernel`, which has to be close to it at the
     distances where a tree code uses expansions.
 
+    vectors: write operators for this many sets of sources at the same points at once, as in `generate_code`. Unlike
+    those of nchannels, which are one operator with more outputs, their numbers lie next to each other in the arrays.
+
     report: optional dict, filled with {(op, p): (opscount, seconds)}.
     """
     if planar and kernel.dim != 3:
@@ -1004,6 +1008,8 @@ def generate_kernel_code(
     dim, vars_ = kernel.dim, kernel.variables
     if "vulkan" in targets and (dim == 1 or nch != 1):
         raise NotImplementedError("the 'vulkan' target supports two- and three-dimensional kernels with one channel")
+    if "vulkan" in targets and vectors > 1:
+        raise NotImplementedError("vectors is for C, C++ and Fortran functions")
     orders = list(orders) if orders is not None else list(range(s + 1 + gradient, order + 1))
     if min(orders) < s:
         raise ValueError("every order must be >= source_order")
@@ -1011,7 +1017,8 @@ def generate_kernel_code(
     even = kernel.profile is not None
     order = max(orders)
     start = min(orders)
-    p = FunctionPrinter(language=language, debug=not CSE, cuda=cuda, minpow=64 if minpow is None else minpow)
+    p = FunctionPrinter(language=language, debug=not CSE, cuda=cuda,
+                        minpow=64 if minpow is None else minpow, vectors=vectors)
     coords = list(vars_)
     shaders = None
     if "vulkan" in targets:
@@ -1137,8 +1144,8 @@ def generate_kernel_code(
 
     if language == "fortran":
         body = "".join(code for _, code in chunks)
-        _write_fortran_kernel(p, body, name, orders, kernel, shell * nch, osize, src_dir or include_dir,
-                              planar_sizes=planar_tables if planar else None)
+        _write_fortran_kernel(p, body, name, orders, kernel, shell * nch * vectors, osize * vectors,
+                              src_dir or include_dir, planar_sizes=planar_tables if planar else None)
         return report
 
     decls, defs = _wrappers_c(header.split(";\n"), orders)
@@ -1157,7 +1164,9 @@ def generate_kernel_code(
         m = "FMMGEN_" + (prefix.upper().rstrip("_") + "_" if prefix else "")
         f.write(f"#define {m}MINORDER {start}\n#define {m}MAXORDER {order + 1}\n")
         f.write(f"#define {m}DIM {dim}\n#define {m}SOURCEORDER {s}\n#define {m}NCHANNELS {nch}\n")
-        f.write(f"#define {m}SOURCESIZE {shell * nch}\n#define {m}OUTPUTSIZE {osize}\n")
+        f.write(f"#define {m}SOURCESIZE {shell * nch * vectors}\n#define {m}OUTPUTSIZE {osize * vectors}\n")
+        if vectors > 1:
+            f.write(p.vector_declaration())
         if planar:
             f.write(f"#define {m}PLANAR 1\n")
             f.write("/* Array sizes of the xy-suffixed operators only, indexed by order. */\n")
@@ -1180,6 +1189,7 @@ def _write_fortran_kernel(p, body, name, orders, kernel, ssize, osize, out_dir, 
         f"  integer, parameter, public :: FMMGEN_DIM = {kernel.dim}",
         f"  integer, parameter, public :: FMMGEN_SOURCESIZE = {ssize}",
         f"  integer, parameter, public :: FMMGEN_OUTPUTSIZE = {osize}",
+        *[f"  integer, parameter, public :: FMMGEN_VECTORS = {p.vectors}"] * (p.vectors > 1),
         f"  logical, parameter, public :: FMMGEN_PLANAR = {'.true.' if planar_sizes else '.false.'}",
     ]
     if planar_sizes:

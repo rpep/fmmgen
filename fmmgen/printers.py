@@ -6,6 +6,7 @@ import re
 import sympy as sp
 from sympy.codegen.ast import Assignment
 from sympy import cse
+from sympy.matrices.expressions.matexpr import MatrixElement
 from sympy.polys.polyfuncs import horner as sp_horner
 from fmmgen.opts import basic as opts
 from sympy import count_ops
@@ -182,6 +183,8 @@ class FortranCodePrinter(_LargeNumbers, FBase):
         rows, cols = expr.parent.shape
         assert cols == 1, "generated arrays are column vectors"
         i = int(expr.i)
+        if name in self.wide:
+            return f"{name}(:,{i + 1})"
         if self.moment_stride is not None and name == "S":
             return f"S({self.moment_stride}*(u-1)+{i + 1})"
         return f"{name}({i + 1})"
@@ -319,8 +322,21 @@ class SymbolIterator:
 
 
 class FunctionPrinter:
-    def __init__(self, language="c", precision="double", debug=True, cuda=False, minpow=False, horner=False):
+    def __init__(self, language="c", precision="double", debug=True, cuda=False, minpow=False, horner=False, vectors=1):
+        """vectors: write functions that do this many sets of sources at once, a power of two.
+
+        The numbers of the sets then lie next to each other in every array: M[i] becomes M[vectors*i + v]. Operators are
+        linear in their arrays, so all that depends on one becomes a SIMD vector of as many sets as the processor takes,
+        in a loop over blocks of them. The geometry stays as it was and is computed once, before that loop.
+        """
         logger.info(f'Function Printer created with precision "{precision}"')
+
+        if vectors < 1 or vectors & (vectors - 1):
+            raise ValueError("vectors must be a power of two")
+        if vectors > 1 and cuda:
+            raise NotImplementedError("CUDA functions do one set of sources")
+        self.vectors = vectors
+        self._wide = set()   # names of the arrays and temporaries that hold a number for each vector
 
         self.cuda = cuda
         if self.cuda:
@@ -357,6 +373,38 @@ class FunctionPrinter:
         # The writer builds the order-dispatch wrappers from this.
         self.signatures = {}
 
+    def _type(self, name, expression):
+        """The type of a temporary, which is a vector if anything in its definition is."""
+        arrays = {a.parent.name for a in expression.atoms(MatrixElement)}
+        if not self._wide or self._wide.isdisjoint(arrays | {s.name for s in expression.atoms(sp.Symbol)}):
+            return self.precision
+        self._wide.add(str(name))
+        return "fmmgen_vector"
+
+    def vector_declaration(self):
+        """What a header needs before functions for several sets: a type for as many as SIMD instructions take."""
+        size = {"double": 8, "float": 4}[self.precision]
+        wider = f"#if defined __AVX__ && FMMGEN_VECTORS >= {32 // size}\n#define FMMGEN_LANES {32 // size}\n#else\n"
+        return (f"#define FMMGEN_VECTORS {self.vectors}\n{wider}#define FMMGEN_LANES {min(16 // size, self.vectors)}\n"
+                "#endif\n#define FMMGEN_BLOCKS (FMMGEN_VECTORS / FMMGEN_LANES)\n"
+                f"typedef {self.precision} fmmgen_vector __attribute__((vector_size({size} * FMMGEN_LANES), "
+                f"aligned({size}), may_alias));\n")
+
+    def _blocks(self, code):
+        """`code` for one block of the sets, in a loop over all of them."""
+        arrays = "|".join(self._arrays)
+        code = re.sub(rf"\b({arrays})\[(\d+)\]", r"\1[FMMGEN_BLOCKS*\2]", code)
+        pointers = "".join(f"fmmgen_vector * FMMGEN_RESTRICT {a} = (fmmgen_vector *){a}_ + block;\n"
+                           for a in self._arrays)
+        return "for (int block = 0; block < FMMGEN_BLOCKS; block++) {\n" + pointers + code + "}\n"
+
+    def _repeated(self, RHS):
+        """The outputs of P2P_batch for every vector."""
+        def of(expression, v):
+            return expression.xreplace({a: sp.MatrixSymbol("S", a.parent.shape[0] * self.vectors, 1)[
+                int(a.i) * self.vectors + v, 0] for a in expression.atoms(MatrixElement) if a.parent.name == "S"})
+        return sp.Matrix([of(sp.sympify(e), v) for e in RHS for v in range(self.vectors)])
+
     def _array(
         self,
         name,
@@ -370,6 +418,7 @@ class FunctionPrinter:
     ):
         opscount = 0
         code = ""
+        blocks = ""   # what depends on the sets of sources, if there are several
 
         # Horner-form preprocessing, entry by entry, before CSE ever sees the
         # matrix. This only pays off for entries that are genuinely
@@ -451,11 +500,14 @@ class FunctionPrinter:
             rmatrix = sp.Matrix(rmatrix)
             for i, (var, sub_expr) in enumerate(sub_expressions):
                 opscount += count_ops(sub_expr)
-                if isinstance(sub_expr, sp.Piecewise):   # an if statement, so it cannot follow the type
-                    code += f"{self.precision} {var};\n"
+                kind = self._type(var, sub_expr)
+                line = self.printer.doprint(sub_expr, assign_to=var) + "\n"
+                # An if statement cannot follow the type
+                line = f"{kind} {var};\n{line}" if isinstance(sub_expr, sp.Piecewise) else f"{kind} {line}"
+                if kind == self.precision:
+                    code += line
                 else:
-                    code += f"{self.precision} "
-                code += self.printer.doprint(sub_expr, assign_to=var) + "\n"
+                    blocks += line
 
             opscount += count_ops(rmatrix)
             tmp = self.printer.doprint(rmatrix, assign_to=name).replace("=", operator)
@@ -465,7 +517,9 @@ class FunctionPrinter:
             opscount += count_ops(matrix)
             tmp = self.printer.doprint(matrix, assign_to=name).replace("=", operator)
 
-        if atomic:
+        if name in self._wide:
+            code += self._blocks(blocks + tmp + "\n")
+        elif atomic:
             lines = tmp.split("\n")
             for line in lines:
                 code += "#pragma omp atomic\n"
@@ -519,7 +573,7 @@ class FunctionPrinter:
         inputs.append(LHS)
         types.append(ptr_type)
 
-        combined_inputs = ", ".join([str(x) + " " + str(y) for x, y in zip(types, inputs)])
+        combined_inputs = ", ".join(f"{x} {y}{'_' * (str(y) in self._wide)}" for x, y in zip(types, inputs))
 
         if self.cuda:
             return "__device__ void {}({})".format(name, combined_inputs)
@@ -562,7 +616,8 @@ class FunctionPrinter:
             exprs = list(sp.Matrix(rmatrix))
             for var, sub_expr in sub_expressions:
                 opscount += count_ops(sub_expr)
-                decls.append(str(var))
+                wide = self._type(var, sub_expr) != self.precision
+                decls.append(f"{var}({self.vectors})" if wide else str(var))
                 lines.append(self.statements.assign(str(var), sub_expr).rstrip("\n"))
         else:
             exprs = list(matrix)
@@ -575,17 +630,18 @@ class FunctionPrinter:
         for i, e in enumerate(exprs):
             if e == 0 and operator == "+=":
                 continue
-            lines.append(self.statements.assign(f"{target}({i + 1})", sp.sympify(e), operator).rstrip("\n"))
+            element = f"{target}(:,{i + 1})" if target in self._wide else f"{target}({i + 1})"
+            lines.append(self.statements.assign(element, sp.sympify(e), operator).rstrip("\n"))
         return lines
 
-    @staticmethod
-    def _fortran_declarations(args, extra_int=(), local=()):
+    def _fortran_declarations(self, args, extra_int=(), local=()):
         """Declaration block for a routine with `args` = [(name, kind)]."""
         out = ["implicit none"]
         scalars = [n for n, k in args if k == "scalar"]
         ins = [n for n, k in args if k == "in"]
         inouts = [n for n, k in args if k == "inout"]
         ints = [n for n, k in args if k == "int"]
+        out += [f"real(wp), intent({k[5:]}) :: {n}({self.vectors},*)" for n, k in args if k.startswith("wide")]
         if scalars:
             out.append("real(wp), intent(in) :: " + ", ".join(scalars))
         if ins:
@@ -612,8 +668,10 @@ class FunctionPrinter:
 
     def _fortran_generate(self, name, LHS, RHS, inputs, operator, internal, horner):
         coords = tuple(s for s in inputs if type(s) is not sp.MatrixSymbol)
-        args = [(str(s), "in" if type(s) is sp.MatrixSymbol else "scalar") for s in inputs]
-        args.append((LHS, "inout"))
+        wide = "wide " * bool(self._wide)
+        args = [(str(s), wide + "in" if type(s) is sp.MatrixSymbol else "scalar") for s in inputs]
+        args.append((LHS, wide + "inout"))
+        self.printer.wide = self._wide
 
         local, body, opscount = [], [], 0
         for arr_name, matrix in internal:
@@ -632,6 +690,7 @@ class FunctionPrinter:
         return header, code, opscount
 
     def _fortran_generate_batch(self, name, LHS, RHS, symbols, source_size):
+        self.printer.wide = self._wide
         n_out = len(RHS)
         acc = [f"{LHS.lower()}acc{i}" for i in range(n_out)]
         coords = sp.symbols(" ".join(symbols)) if len(symbols) > 1 else (sp.Symbol(symbols[0]),)
@@ -681,7 +740,10 @@ class FunctionPrinter:
         stays general over source order instead of being hand-specialised for
         the Coulomb monopole.
         """
+        self._wide = set()
         if self.language == "fortran":
+            if self.vectors > 1:
+                RHS, source_size = self._repeated(RHS), source_size * self.vectors
             return self._fortran_generate_batch(name, LHS, RHS, symbols, source_size)
         n_out = len(RHS)
         acc = ["{}acc{}".format(LHS.lower(), i) for i in range(n_out)]
@@ -699,6 +761,8 @@ class FunctionPrinter:
         # symbols here IS the coordinate list (strings): 2-wide for the
         # planar batch kernels, 3-wide otherwise.
         coords = sp.symbols(" ".join(symbols)) if len(symbols) > 1 else (sp.Symbol(symbols[0]),)
+        if self.vectors > 1:
+            return self._batch_of_sets(header, LHS, RHS, symbols, source_size, coords)
         body, opscount = self._array(LHS, RHS, operator="+=", atomic=False, coords=coords)
 
         # Retarget the emitted body into the loop:
@@ -724,6 +788,49 @@ class FunctionPrinter:
 
         return header + ";\n", "\n".join(lines) + "\n", opscount
 
+    def _batch_of_sets(self, header, LHS, RHS, symbols, source_size, coords, length=64, unroll=4):
+        """The body of P2P_batch for several sets of sources.
+
+        The sums are F_k = sum of G_km S_m over sources, with G from the geometry alone. That comes first, with SIMD
+        over up to `length` sources, and then the sums, with SIMD over the sets. `unroll`: sources that are added up
+        apart from each other, as an addition has to wait for the one before it.
+        """
+        pr = self.precision
+        geometry, terms = {}, []
+        for expression in map(sp.sympify, RHS):
+            row = []
+            for m in range(source_size):
+                g = expression.xreplace({a: sp.Integer(int(a.i) == m) for a in expression.atoms(MatrixElement)})
+                if g != 0:
+                    sign = -1 if -g in geometry else 1
+                    row.append((sign, geometry.setdefault(sign * g, len(geometry)), m))
+            terms.append(row)
+        body, opscount = self._array("G", sp.Matrix(list(geometry)), coords=coords)
+        body = re.sub(r"\bG\[(\d+)\]", r"G[\1][i]", body)
+        lines = [header + " {", f"{pr} G[{len(geometry)}][{length}];",
+                 f"for (; begin < end; begin += {length}) {{",
+                 f"size_t n = end - begin < {length} ? end - begin : {length};",
+                 "#pragma omp simd", "for (size_t i = 0; i < n; i++) {"]
+        lines += [f"{pr} {d} = t{d} - s{d}[begin + i];" for d in symbols]
+        lines += [body.rstrip(), "}", "for (int block = 0; block < FMMGEN_BLOCKS; block++) {",
+                  f"const fmmgen_vector * FMMGEN_RESTRICT from = (const fmmgen_vector *)S + "
+                  f"FMMGEN_BLOCKS*{source_size}*begin + block;",
+                  f"fmmgen_vector * FMMGEN_RESTRICT to = (fmmgen_vector *){LHS} + block;"]
+        used = [k for k, row in enumerate(terms) if row]
+        lines += [f"fmmgen_vector f{k}_{u} = {{0}};" for k in used for u in range(unroll)]
+
+        def source(u):
+            out = [f"fmmgen_vector S{m}_{u} = from[FMMGEN_BLOCKS*({source_size}*(i + {u}) + {m})];"
+                   for m in range(source_size)]
+            return out + [f"f{k}_{u} += " + " + ".join(f"{'-' * (sign < 0)}G[{g}][i + {u}]*S{m}_{u}"
+                                                     for sign, g, m in terms[k]) + ";" for k in used]
+        lines += ["size_t i = 0;", f"for (; i + {unroll - 1} < n; i += {unroll}) {{"]
+        lines += [line for u in range(unroll) for line in source(u)]
+        lines += ["}", "for (; i < n; i++) {", *source(0), "}"]
+        lines += [f"to[FMMGEN_BLOCKS*{k}] += " + " + ".join(f"f{k}_{u}" for u in range(unroll)) + ";" for k in used]
+        lines += ["}", "}", "}"]
+        return header + ";\n", "\n".join(lines) + "\n", opscount + sum(2 * len(row) for row in terms) * self.vectors
+
     def generate(self, name, LHS, RHS, inputs, operator="=", atomic=False, internal=[], ignore=[], horner=None):
         # Plain-Symbol inputs are coordinates (x, y, [z]); MatrixSymbol ones
         # are arrays (M, L, S, ...). Extracted before _generate_header, which
@@ -731,6 +838,8 @@ class FunctionPrinter:
         # AND z, so R/Rinv's definition (built from this list, see _array)
         # was always safe to hardcode as 3-wide -- the planar 2-argument
         # P2P/P2P_batch variants are the first functions without z at all.
+        self._arrays = [s.name for s in inputs if type(s) is sp.MatrixSymbol] + [LHS]
+        self._wide = set(self._arrays) if self.vectors > 1 else set()
         if self.language == "fortran":
             return self._fortran_generate(name, LHS, RHS, list(inputs), operator, internal, horner)
         coords = tuple(s for s in inputs if type(s) is not sp.MatrixSymbol)

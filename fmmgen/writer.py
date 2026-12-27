@@ -121,15 +121,16 @@ def _write_fortran(p, body, name, order, start, orders, source_order, potential,
     are module parameters rather than preprocessor defines, so no cpp pass is
     needed. Wrappers mirror the C ones: M2M(..., order) selects M2M_<order>.
     """
-    osize = output_size(3, potential, field, gradient)
+    osize = output_size(3, potential, field, gradient) * p.vectors
 
     out = [f"module {name}", "  implicit none", "  private", "  integer, parameter, public :: wp = kind(1.0d0)"]
     out += [
         f"  integer, parameter, public :: FMMGEN_MINORDER = {start}",
         f"  integer, parameter, public :: FMMGEN_MAXORDER = {order}",
         f"  integer, parameter, public :: FMMGEN_SOURCEORDER = {source_order}",
-        f"  integer, parameter, public :: FMMGEN_SOURCESIZE = {source_size(source_order, planar)}",
+        f"  integer, parameter, public :: FMMGEN_SOURCESIZE = {source_size(source_order, planar) * p.vectors}",
         f"  integer, parameter, public :: FMMGEN_OUTPUTSIZE = {osize}",
+        *[f"  integer, parameter, public :: FMMGEN_VECTORS = {p.vectors}"] * (p.vectors > 1),
     ]
 
     # Size tables, indexed by order 0..order as in the C header. The flags are
@@ -543,6 +544,8 @@ def _cache_key(i, cfg, printer_kwargs):
                 h.update(fh.read())
     h.update(sp.__version__.encode())
     c = {k: v for k, v in cfg.items() if k != "symbols"}
+    # For any number of sets of sources, functions are the same text: how many is a macro.
+    printer_kwargs = {**printer_kwargs, "vectors": min(printer_kwargs["vectors"], 2)}
     h.update(repr((i, sorted(c.items()), sorted(printer_kwargs.items()))).encode())
     return h.hexdigest()[:32]
 
@@ -733,6 +736,7 @@ def generate_code(
     prefix="",
     targets=("cpu",),
     near_kernel=None,
+    vectors=1,
 ):
     """
     Inputs:
@@ -930,6 +934,14 @@ def generate_code(
         Use this kernel in P2P and P2P_batch, while the other operators keep 1/r (or ``kernel``). The two have to be
         close to each other at the distances where a tree code uses expansions.
 
+    vectors, int:
+        Write operators that do this many sets of sources at the same points at once, 2, 4, 8, ..., which costs
+        less than one set at a time: the geometry is shared, and the rest uses SIMD instructions. Every array then
+        holds the numbers of the sets next to each other: M[vectors*i + v] is what M[i] would be for set v, and
+        likewise for S, L and F. FMMGEN_SOURCESIZE and FMMGEN_OUTPUTSIZE are those of all sets together, and the tables
+        of array sizes those of one. In C and C++ it takes a compiler with vector types, as GCC and Clang have.
+        In Fortran the arrays are M(vectors, *). Not for CUDA.
+
     kernel, fmmgen.kernel.Kernel:
         Generate operators for a general translation-invariant kernel instead
         of Laplace 1/r (monopole sources, any p, 1-3 dimensions; minpow 0 means automatic). Delegates to
@@ -939,6 +951,8 @@ def generate_code(
     """
     targets = (targets,) if isinstance(targets, str) else tuple(targets)
     cuda = check_targets(targets, language)
+    if vectors > 1 and ("vulkan" in targets or cython or atomic):
+        raise NotImplementedError("vectors is for C, C++ and Fortran functions, without cython and atomic")
     if cuda and cython:
         raise NotImplementedError("there is no Cython wrapper for CUDA functions")
 
@@ -948,7 +962,7 @@ def generate_code(
         generate_kernel_code(kernel, order - 1, name, language=language, CSE=CSE, potential=potential, field=field,
                              gradient=gradient,
                              minpow=minpow or None, include_dir=include_dir, src_dir=src_dir, targets=targets,
-                             near_kernel=near_kernel)
+                             near_kernel=near_kernel, vectors=vectors)
         return
     if save_opscounts:
         f = open(save_opscounts, "w")
@@ -989,11 +1003,11 @@ def generate_code(
     if CSE:
         logger.info("CSE Enabled")
         p = FunctionPrinter(language=language, precision=precision, debug=False, cuda=cuda, minpow=minpow,
-                            horner=horner)
+                            horner=horner, vectors=vectors)
     else:
         logger.info("CSE Disabled")
         p = FunctionPrinter(language=language, precision=precision, debug=True, cuda=cuda, minpow=minpow,
-                            horner=horner)
+                            horner=horner, vectors=vectors)
 
     header = ""
     body = ""
@@ -1058,7 +1072,7 @@ def generate_code(
             raise ValueError("order must exceed the largest of orders (FMMGEN_MAXORDER is exclusive)")
         start = cfg["start"] = orders[0]
     printer_kwargs = dict(language=language, precision=precision, debug=not CSE, cuda=cuda, minpow=minpow,
-                          horner=horner)
+                          horner=horner, vectors=vectors)
     if language == "fortran" and jobs != 1:
         # The Fortran printer records each routine's argument list on the
         # printer object itself (see FunctionPrinter.signatures), which
@@ -1159,8 +1173,10 @@ def generate_code(
     f.write(f"#define {m}MINORDER {start}\n")
     f.write(f"#define {m}MAXORDER {order}\n")
     f.write(f"#define {m}SOURCEORDER {source_order}\n")
-    f.write(f"#define {m}SOURCESIZE {source_size(source_order, planar)}\n")
-    f.write(f"#define {m}OUTPUTSIZE {output_size(3, potential, field, gradient)}\n")
+    f.write(f"#define {m}SOURCESIZE {source_size(source_order, planar) * vectors}\n")
+    f.write(f"#define {m}OUTPUTSIZE {output_size(3, potential, field, gradient) * vectors}\n")
+    if vectors > 1:
+        f.write(p.vector_declaration())
     if compress:
         # Only emitted when compressed. Uncompressed, the sizes are Nterms(order)
         # and callers already derive them that way -- adding these defines

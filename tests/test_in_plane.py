@@ -131,7 +131,7 @@ def test_input():
     for sources in m[:5], np.zeros((10, 4)), np.zeros(10):
         with pytest.raises(ValueError, match=r"\(10, 3\), or \(10, 2\) if they lie in the plane"):
             fmm(x, sources)
-    with pytest.raises(ValueError, match=r"\(10, 3\), not"):
+    with pytest.raises(ValueError, match=r"\(10, 3\), or \(10, k, 3\) for k sets"):
         fmmgen.FMM(3, source_order=1)(np.pad(x, ((0, 0), (0, 1))), m)
     with pytest.raises(ValueError, match=r"\(n, 2\) in a Plane"):
         fmm(np.zeros((10, 3)), m)
