@@ -17,6 +17,9 @@ public:
 
   void solve(const double *q, double *F);
 
+  //! No particles closer than this act on each other through expansions.
+  double shortest_far() const;
+
 private:
   struct Impl;
   std::unique_ptr<Impl> impl;

@@ -26,6 +26,8 @@ import os
 
 import sympy as sp
 
+from .kernel import near_field
+
 __all__ = ["Problem", "Layout", "Manifest", "Backend", "CartesianBackend", "SphericalBackend",
            "KernelIndependentBackend", "register_backend", "backends", "get_backend", "recommend", "generate"]
 
@@ -89,6 +91,8 @@ class Backend:
     name = "backend"
     tiers = ("operator",)
     dependencies = ()
+    # Does `generate` take near_kernel=, another one for direct sums? A "grid" solver then has fmmgen_shortest_far too.
+    supports_near_kernel = False
     supports_prefix = False  # can emit functions under a prefix, so it can coexist with other backends
 
     # What `FMM` runs it with. "free": examples/tree.cpp, which pairs cells at any offset by an opening angle and calls
@@ -161,7 +165,7 @@ class CartesianBackend(Backend):
     """
 
     name = "cartesian"
-    supports_prefix = True
+    supports_prefix = supports_near_kernel = True
 
     def engine(self, problem):
         return "laplace" if _is_laplace(problem.kernel) and problem.nchannels == 1 else "generic"
@@ -262,7 +266,7 @@ class SphericalBackend(Backend):
     """
 
     name = "spherical"
-    supports_prefix = True
+    supports_prefix = supports_near_kernel = True
     dependencies = ("libm",)
     loops = True
     _IGNORED = ("CSE", "minpow", "horner", "report")
@@ -331,6 +335,7 @@ class KernelIndependentBackend(Backend):
 
     name = "kernel-independent"
     tiers = ("pass",)
+    supports_near_kernel = True
     dependencies = ("eigen",)
     driver = "grid"
     sources = ("kifmm/kifmm.cpp", "kifmm/kifmm_tree.cpp", "kifmm/kifmm_operators.cpp", "kifmm_capi.cpp")
@@ -376,7 +381,7 @@ class KernelIndependentBackend(Backend):
         return Layout(surface_points(p) * parts, surface_points(p) * parts, source, 4 * parts)
 
     def generate(self, problem, order, name, orders=None, language="c++", prefix="", src_dir=None, include_dir=None,
-                 targets=("cpu",), compress=False, planar=False, **options):
+                 targets=("cpu",), compress=False, planar=False, near_kernel=None, **options):
         from .kifmm import write_kifmm
 
         ok, why = self.supports(problem)
@@ -391,7 +396,7 @@ class KernelIndependentBackend(Backend):
             raise ValueError("targets must be 'cpu', 'vulkan' or both")
         orders = sorted(orders) if orders is not None else [order]
         files = write_kifmm(problem.kernel, name, orders, src_dir or include_dir or ".", targets,
-                            problem.source_order)
+                            problem.source_order, near_kernel)
         return Manifest(self.name, problem.kernel.name, language, orders, problem.source_order, 1, list(self.tiers),
                         files, [], {p: self.layout(problem, p).__dict__ for p in orders},
                         [*self.dependencies, *(["vulkan"] if "vulkan" in targets else [])],
@@ -410,6 +415,7 @@ class InterpolationBackend(Backend):
 
     name = "interpolation"
     tiers = ("pass",)
+    supports_near_kernel = True
     driver = "grid"
     sources = ("kifmm/interpolation.cpp", "kifmm/kifmm_tree.cpp", "kifmm_capi.cpp")
     gpu_sources = ("kifmm/vulkan_interpolation.cpp",)
@@ -441,7 +447,7 @@ class InterpolationBackend(Backend):
         return Layout(p**3, p**3, len(shell_indices(3, problem.source_order)), 4)
 
     def generate(self, problem, order, name, orders=None, language="c++", prefix="", src_dir=None, include_dir=None,
-                 targets=("cpu",), compress=False, planar=False, **options):
+                 targets=("cpu",), compress=False, planar=False, near_kernel=None, **options):
         from .interpolation import write_interpolation
 
         ok, why = self.supports(problem)
@@ -456,7 +462,7 @@ class InterpolationBackend(Backend):
             raise ValueError("the interpolation backend runs on 'cpu' and 'vulkan'")
         orders = sorted(orders) if orders is not None else [order]
         files = write_interpolation(problem.kernel, name, orders, problem.source_order, src_dir or include_dir or ".",
-                                    targets)
+                                    targets, near_kernel)
         return Manifest(self.name, problem.kernel.name, language, orders, problem.source_order, 1, list(self.tiers),
                         files, [], {p: self.layout(problem, p).__dict__ for p in orders},
                         [*self.dependencies, *(["vulkan"] if "vulkan" in targets else [])],
@@ -523,7 +529,7 @@ def recommend(problem, orders):
 
 
 def generate(kernel, order, name, backend="cartesian", source_order=0, nchannels=1, orders=None, language="c",
-             manifest=True, **options):
+             manifest=True, far_kernel=None, **options):
     """Generate operators for `kernel`; returns the Manifest.
 
     backend is a registered name, or a mapping {order: name, "default": name} to use different backends
@@ -531,16 +537,27 @@ def generate(kernel, order, name, backend="cartesian", source_order=0, nchannels
     own orders to {name}_{backend}.* with every function prefixed "{backend}_" (e.g. cartesian_M2L_4), and
     the manifest lists the parts and which backend serves which order. Backends that cannot emit
     prefixed functions cannot be mixed.
+    far_kernel: a kernel for everything that goes through expansions, while direct sums keep `kernel`. The backend then
+    has to support only this one. The two have to be close at the distances where a tree code uses expansions.
     A VectorKernel is lowered to its scalar groups, each generated as {name}_g{g}.
     The manifest is also written to {name}.json (in src_dir if given) unless manifest=False.
     """
     from .vector import VectorKernel
+
+    if "near_kernel" in options:
+        raise ValueError("give far_kernel, not near_kernel: `kernel` is that for direct sums")
+    if far_kernel is not None:
+        near_field(far_kernel, kernel)
+        options["near_kernel"] = kernel
 
     def one(pr, nm, base=""):
         if language == "fortran":
             base = ""  # a Fortran group is namespaced by its module, which is named after `nm`
         ords = list(orders) if orders is not None else list(range(pr.source_order + 1, order + 1))
         chosen = _resolve(pr, backend, ords)
+        for b in chosen.values():
+            if far_kernel is not None and not b.supports_near_kernel:
+                raise NotImplementedError(f"backend {b.name!r} has no far_kernel")
         opts = {k: v for k, v in options.items() if k not in ("potential", "field")}
         names = list(dict.fromkeys(b.name for b in chosen.values()))
         if len(names) == 1:
@@ -570,7 +587,9 @@ def generate(kernel, order, name, backend="cartesian", source_order=0, nchannels
         man = Manifest(subs[0].backend, kernel.contract, language, subs[0].orders, 0, 0, subs[0].tiers,
                        [f for m in subs for f in m.files], [], {}, [], groups=[m.to_dict() for m in subs])
     else:
-        man = one(Problem(kernel, source_order, nchannels, pot, fld), name)
+        man = one(Problem(kernel if far_kernel is None else far_kernel, source_order, nchannels, pot, fld), name)
+        if far_kernel is not None:
+            man.kernel, man.options["far_kernel"] = kernel.name, far_kernel.name
     if manifest:
         d = options.get("src_dir") or options.get("include_dir") or "."
         man.write(os.path.join(d, f"{name}.json"))

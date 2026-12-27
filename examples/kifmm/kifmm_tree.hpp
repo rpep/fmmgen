@@ -97,6 +97,10 @@ std::pair<Octree, Lists> cheapest_octree(const double *x, size_t n, size_t most,
                                          const std::function<double(const Octree &, const Lists &)> &cost,
                                          const double *y = nullptr, size_t m = 0);
 
+/*! No particles closer than this act on each other through expansions, in the units of H. Infinite if none do.
+    Cells that do not touch have at least the width of the smaller one between them. */
+double shortest_far(const Octree &tree, const Lists &lists);
+
 //! M2L of the families [target, target + targets), whose neighbours are `sources` families.
 struct Batch { uint32_t source = 0, sources = 0, target = 0, targets = 0, level = 0; };
 

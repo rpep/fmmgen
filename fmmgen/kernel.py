@@ -710,7 +710,24 @@ def _flat_D(kernel, pmax):
     return {n: sub[loc] for n, loc in Dt.loc.items()}
 
 
-def _ops_P2P(kernel, potential, field, s=0, nch=1):
+def near_field(kernel, near_kernel):
+    """The kernel for direct sums, in the variables of `kernel`."""
+    if near_kernel is None:
+        return kernel
+    if not (isinstance(kernel, Kernel) and isinstance(near_kernel, Kernel)):
+        raise TypeError("the kernels for close and distant pairs must both be a scalar fmmgen.Kernel")
+    if near_kernel.dim != kernel.dim:
+        raise ValueError("the kernels for close and distant pairs must have the same dimension")
+    if kernel.expr.has(sp.I) or near_kernel.expr.has(sp.I):
+        raise ValueError("different kernels for close and distant pairs must both be real")
+    return near_kernel
+
+
+def _ops_P2P(kernel, potential, field, s=0, nch=1, variables=None):
+    """variables: what to write the operators in, by default the kernel's own variables."""
+    if variables is not None and tuple(variables) != tuple(kernel.variables):
+        rep = dict(zip(kernel.variables, variables))
+        return [sp.sympify(e).xreplace(rep) for e in _ops_P2P(kernel, potential, field, s, nch)]
     sh = shell_indices(kernel.dim, s)
     S = sp.MatrixSymbol("S", len(sh) * nch, 1)
     vars_ = kernel.variables
@@ -877,6 +894,7 @@ def generate_kernel_code(
     planar=False,
     targets=("cpu",),
     split=False,
+    near_kernel=None,
 ):
     """Write {name}.h/.c (or .cpp) -- or {name}.f90 -- for `kernel`.
 
@@ -919,6 +937,9 @@ def generate_kernel_code(
     split: write each operator to its own file, {name}_{operator}.c (or .cpp), so that make -j can compile them
     in parallel; {name}.c keeps the order-dispatch wrappers. As in `generate_code`; C and C++ only.
 
+    near_kernel: a `Kernel` for P2P and P2P_batch. The others keep `kernel`, which has to be close to it at the
+    distances where a tree code uses expansions.
+
     report: optional dict, filled with {(op, p): (opscount, seconds)}.
     """
     if planar and kernel.dim != 3:
@@ -931,6 +952,7 @@ def generate_kernel_code(
         raise ValueError("language must be c, c++ or fortran")
     from .writer import check_targets
 
+    near = near_field(kernel, near_kernel)
     targets = (targets,) if isinstance(targets, str) else tuple(targets)
     cuda = check_targets(targets, language)
     if split and language == "fortran":
@@ -950,7 +972,7 @@ def generate_kernel_code(
     if "vulkan" in targets:
         from . import vulkan
 
-        shaders = vulkan.KernelShaders(kernel, s, len(shell_indices(dim, s)), debug=not CSE)
+        shaders = vulkan.KernelShaders(near, vars_, s, len(shell_indices(dim, s)), debug=not CSE)
     header, chunks = "", []  # chunks: (function name, code)
     if report is None:
         report = {}
@@ -1035,7 +1057,7 @@ def generate_kernel_code(
                 planar_emit("M2P", "F", ops, all_rows, in_m, coords + [Mxy], Dt)
 
     if "P2P" in operators:
-        P2P = _ops_P2P(kernel, potential, field, s, nch)
+        P2P = _ops_P2P(near, potential, field, s, nch, vars_)
         emit("P2P", "F", P2P, coords + [sp.MatrixSymbol("S", shell * nch, 1)])
         head, code, _ = p.generate_batch(prefix + "P2P_batch", "F", sp.Matrix(P2P), [str(v) for v in vars_],
                                          shell * nch)

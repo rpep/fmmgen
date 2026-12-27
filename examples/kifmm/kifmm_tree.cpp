@@ -300,6 +300,14 @@ std::pair<Octree, Lists> cheapest_octree(const double *x, size_t n, size_t most,
   return best;
 }
 
+double shortest_far(const Octree &tree, const Lists &lists) {
+  double h = INFINITY;
+  for (const Family &f : lists.families) h = std::min(h, 0.5 * tree.cells[f.parent].h());
+  for (uint32_t c : lists.far.values) h = std::min(h, tree.cells[c].h());
+  for (uint32_t c : lists.cells) h = std::min(h, tree.cells[c].h());
+  return 2.0 * h * tree.H;
+}
+
 M2LPlan plan_m2l(const Octree &tree, const std::vector<Family> &families, size_t most, bool one_level_each) {
   M2LPlan plan;
   std::vector<uint32_t> slot(tree.cells.size(), NONE);

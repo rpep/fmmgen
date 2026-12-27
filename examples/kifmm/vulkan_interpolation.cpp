@@ -187,3 +187,4 @@ VulkanInterpolationFMM::VulkanInterpolationFMM(const double *x, size_t n, size_t
     : impl(new Impl(x, n, ncrit, order, y, m, accurate)) {}
 VulkanInterpolationFMM::~VulkanInterpolationFMM() = default;
 void VulkanInterpolationFMM::solve(const double *q, double *F) { impl->solve(q, F); }
+double VulkanInterpolationFMM::shortest_far() const { return impl->shortest; }

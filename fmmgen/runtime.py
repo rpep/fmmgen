@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from dataclasses import dataclass
@@ -38,7 +39,7 @@ import numpy as np
 import sympy as sp
 
 from .accuracy import at, errors_of, pick
-from .periodic import Lattice, check_lattice
+from .periodic import Lattice, _function, check_lattice
 
 __all__ = ["FMM", "Tree", "Target", "available_targets", "cache_directory"]
 
@@ -242,7 +243,14 @@ def _machine():
     return platform.platform() + platform.machine() + out
 
 
-def _cache_key(kernel, options, cc, extra):
+def _described(kernel):
+    if kernel is None:
+        return None
+    pde = sorted((k, str(v)) for k, v in (kernel.pde or {}).items())
+    return sp.srepr(kernel.expr), sp.srepr(kernel.variables), pde, kernel.method
+
+
+def _cache_key(kernel, near, options, cc, extra):
     from .backend import get_backend
 
     backend = get_backend(options["backend"])
@@ -252,16 +260,13 @@ def _cache_key(kernel, options, cc, extra):
     for name in dict.fromkeys((*_SOURCES, *_HEADERS, *_VULKAN, *_KIFMM_HEADERS, *backend.sources, *backend.gpu_sources,
                                "capi.cpp", "guarded.hpp", "lattice.hpp", "serial/omp.h")):
         h.update(_cpp(name).read_bytes())
-    described = None
-    if kernel is not None:
-        pde = sorted((k, str(v)) for k, v in (kernel.pde or {}).items())
-        described = (sp.srepr(kernel.expr), sp.srepr(kernel.variables), pde, kernel.method)
-    h.update(repr((described, sorted(options.items()), cc, extra, _machine(), sp.__version__)).encode())
+    h.update(repr((_described(kernel), _described(near), sorted(options.items()), cc, extra, _machine(),
+                   sp.__version__)).encode())
     return h.hexdigest()[:32]
 
 
-def _compile(d, kernel, options, cc, vulkan):
-    """Generate the operators in d and build library.so there."""
+def _compile(d, kernel, near, options, cc, vulkan):
+    """Generate the operators in d and build library.so there. near: the kernel for direct sums, if another one."""
     from .backend import generate, get_backend
 
     backend = get_backend(options["backend"])
@@ -271,6 +276,8 @@ def _compile(d, kernel, options, cc, vulkan):
         kw["targets"] = ("vulkan",) if grid else ("cpu", "vulkan")
     if not grid:
         kw.update(potential=options["potential"], field=options["field"])
+    if near is not None:
+        kernel, kw["far_kernel"] = near, kernel or _laplace()
     with open(os.devnull, "w") as quiet, redirect_stdout(quiet):
         generate(kernel or _laplace(), options["order"], "operators", backend=options["backend"],
                  orders=[options["order"]], language="c++", source_order=options["source_order"],
@@ -344,25 +351,25 @@ def _laplace():
     return Kernel(1 / sp.sqrt(x**2 + y**2 + z**2), (x, y, z), name="laplace")
 
 
-def _library(kernel, options, vulkan):
+def _library(kernel, near, options, vulkan):
     from .backend import get_backend
 
     backend = get_backend(options["backend"])
     cc = _find_compiler()
     if cc is None:
         raise RuntimeError(f"cannot compile the operators: {available_targets()['cpu'].detail}")
-    hooks = kernel is not None and (kernel.derivs or kernel._radial_derivs_fn)
+    hooks = any(k is not None and (k.derivs or k._radial_derivs_fn) for k in (kernel, near))
     if hooks or type(backend).__module__ != f"{__package__}.backend":
         key = None   # Python hooks, and backends from elsewhere, cannot be hashed reliably: build afresh
     else:
-        key = _cache_key(kernel, options, cc, [_find_vulkan()[1:] if vulkan else None, backend.compile_flags()])
+        key = _cache_key(kernel, near, options, cc, [_find_vulkan()[1:] if vulkan else None, backend.compile_flags()])
     with _BUILDING:
         if key in _LIBRARIES:
             return _LIBRARIES[key]
         cached = _private_cache() / f"{key}.so" if key else None
         if cached is None or not cached.exists():
             with tempfile.TemporaryDirectory() as tmp:
-                _compile(Path(tmp), kernel, options, cc, vulkan)
+                _compile(Path(tmp), kernel, near, options, cc, vulkan)
                 if cached is None:
                     return _Library(Path(tmp) / "library.so")   # stays mapped after the file goes
                 # Copy, then rename: another process never sees half a library.
@@ -377,6 +384,10 @@ class FMM:
     """A compiled FMM for one kernel and expansion order.
 
     kernel: a scalar, three-dimensional `fmmgen.Kernel`. Default: Laplace, 1/r.
+    far_kernel: another kernel for whatever goes through expansions, while particles that are close are added up with
+        `kernel`. By default, None, there is only `kernel`. It is for kernels that become a simpler one with distance,
+        as softened gravity becomes 1/r: the backend then has to support only `far_kernel`. Where it starts depends on
+        the tree, so it is not a cutoff, and the two must agree there: building a tree warns if they do not.
     order: expansion order. Higher is more accurate and slower.
     source_order: 0 for charges, 1 for dipoles, 2 for quadrupoles, ...
     potential, field: what to compute; the field is minus the gradient of the potential. Leaving one out saves time,
@@ -400,12 +411,18 @@ class FMM:
     """
 
     def __init__(self, order=6, kernel=None, *, source_order=0, potential=True, field=True, dim=3, target="cpu",
-                 accurate=False, backend="cartesian"):
+                 accurate=False, backend="cartesian", far_kernel=None):
         from .backend import Problem, _is_laplace, backends
         from .kernel import Kernel
 
-        if kernel is not None and not (isinstance(kernel, Kernel) and kernel.dim == 3):
-            raise TypeError("kernel must be a scalar, three-dimensional fmmgen.Kernel")
+        for name, k in (("kernel", kernel), ("far_kernel", far_kernel)):
+            if k is not None and not (isinstance(k, Kernel) and k.dim == 3):
+                raise TypeError(f"{name} must be a scalar, three-dimensional fmmgen.Kernel")
+        near, self.far_kernel = None, far_kernel
+        if far_kernel is not None:
+            near, kernel = kernel or _laplace(), far_kernel   # from here on, `kernel` is that of the expansions
+            if near.expr.has(sp.I) or kernel.expr.has(sp.I):
+                raise ValueError("far_kernel is for real kernels")
         if dim not in (2, 3):
             raise ValueError("dim must be 2 or 3")
         if not (potential or field):
@@ -428,6 +445,8 @@ class FMM:
         computed = self._method.outputs(potential, field)
         problem = Problem(kernel or _laplace(), source_order, 1, *computed)
         ok, why = self._method.supports(problem, order, target)
+        if ok and near is not None and not self._method.supports_near_kernel:
+            ok, why = False, "it has no far_kernel"
         if not ok:
             raise ValueError(f"backend='{backend}': {why}")
         if target == "vulkan":
@@ -435,7 +454,8 @@ class FMM:
             if not status:
                 raise RuntimeError(f"target='vulkan' is not available: {status.detail}")
         self._method.compile_flags()   # raises if something is missing
-        self.order, self.kernel, self.source_order, self.dim = order, kernel, source_order, dim
+        self.order, self.kernel, self.source_order, self.dim = order, near or kernel, source_order, dim
+        self._expanded = kernel
         self.potential, self.field, self.target, self.accurate = potential, field, target, accurate
         # The trace-free operators are the faster ones, where they exist.
         self._compress = dim == 3 and self._method.compressed(problem)
@@ -445,7 +465,7 @@ class FMM:
         wanted = (potential, field) if self._grid else computed
         options = dict(order=order, source_order=source_order, potential=wanted[0], field=wanted[1], dim=dim,
                        compress=self._compress, backend=backend)
-        self._library = _library(kernel, options, target == "vulkan")
+        self._library = _library(kernel, near, options, target == "vulkan")
 
     @property
     def source_size(self):
@@ -504,7 +524,7 @@ class Tree:
         if period is not None:
             period, copies = check_lattice(period, copies, fmm.dim)
             self._ends = [np.pad(p.copy(), ((0, 0), (0, 3 - fmm.dim))) for p in (x, x if y is None else y)]
-            self._lattice = Lattice(fmm.kernel, fmm.source_order, *self._ends, period, copies,
+            self._lattice = Lattice(fmm._expanded, fmm.source_order, *self._ends, period, copies,
                                     lattice_order or min(max(fmm.order + 4, 8), 14))
             y = x if y is None else y
             x = self._lattice.tile(x)
@@ -519,6 +539,25 @@ class Tree:
         fmm._library.call("fmmgen_create", ctypes.byref(handle), fmm.dim, x, len(x), ncrit, fmm.order, theta,
                           int(fmm._compress), gpu, y, len(y))
         self._handle = handle
+        if fmm.far_kernel is not None:
+            self._check_far()
+
+    def _check_far(self):
+        """Warn if the two kernels differ at the shortest distance where the far one is used."""
+        shortest = self.fmm._library.lib.fmmgen_shortest_far
+        shortest.argtypes, shortest.restype = [ctypes.c_void_p], ctypes.c_double
+        r = shortest(self._handle)
+        if not np.isfinite(r):
+            return
+        # Along some directions, as a kernel may depend on them, and out to twice as far, as one may cross 0.
+        u = np.random.default_rng(0).normal(size=(8, 3))
+        x = (u / np.linalg.norm(u, axis=1)[:, None])[:, None] * (r * np.linspace(1, 2, 9))[:, None]
+        near, far = (_function(k)(*np.moveaxis(x, -1, 0)) for k in (self.fmm.kernel, self.fmm._expanded))
+        difference = np.abs(near - far).max() / np.abs(near).max()
+        if not difference < 1e-3:
+            change = "a larger ncrit" if self.fmm._grid else "a larger ncrit or a smaller theta"
+            warnings.warn(f"kernel and far_kernel differ by {difference:.1%} at a distance of {r:.3g}, from where on "
+                          f"far_kernel is used: {change} takes that further out", stacklevel=4)
 
     def __call__(self, sources, method="fmm"):
         """Sum over the sources, (n,) or (n, source_size), at every position, leaving out self-interaction,

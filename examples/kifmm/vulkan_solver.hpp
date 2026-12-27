@@ -55,6 +55,7 @@ public:
   Timers timers{*vk};
   Octree tree;
   Lists lists;
+  double shortest = INFINITY;                // shortest_far() of the tree
 
   VulkanSolver(const Shape &s, bool pairs)
       : shape(s), NQ(s.source_size * s.components), accurate(pairs) {}
@@ -265,6 +266,7 @@ protected:
 
   //! Forget what was only needed to record.
   void end() {
+    shortest = kifmm::shortest_far(tree, lists);
     tree.cells = {};
     lists = {};
   }

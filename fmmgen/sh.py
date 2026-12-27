@@ -878,9 +878,31 @@ def _p2p_batch(source_order, field):
             + "".join(f"    F[{i}] += {a};\n" for i, a in enumerate(acc)) + "}\n")
 
 
+def _near_p2p(kernel, language, source_order, field, planar, prefix):
+    """The functions for direct sums with another kernel than 1/r."""
+    import sympy as sp
+
+    from .kernel import _ops_P2P, _planar_ops, shell_indices
+    from .printers import FunctionPrinter
+
+    if kernel.dim != 3 or kernel.expr.has(sp.I):
+        raise ValueError("near_kernel must be real and three-dimensional")
+    xyz, size = list(sp.symbols("x y z")), len(shell_indices(3, source_order))
+    printer = FunctionPrinter(language=language, debug=False, minpow=64)
+    out = []
+    for suffix in ["", "xy"][:1 + planar]:
+        ops = _ops_P2P(kernel, True, field, source_order, variables=xyz)
+        if suffix:
+            ops = _planar_ops(ops, range(len(ops)), {}, xyz[2])
+        out.append(printer.generate(f"{prefix}P2P{suffix}", "F", sp.Matrix(ops), [*xyz, sp.MatrixSymbol("S", size, 1)],
+                                    operator="+=")[1])
+        out.append(printer.generate_batch(f"{prefix}P2P_batch{suffix}", "F", sp.Matrix(ops), ["x", "y", "z"], size)[1])
+    return out
+
+
 def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", language="c",
                      include_dir=None, src_dir=None, pmin=1, max_unroll=DEFAULT_MAX_UNROLL, orders=None,
-                     prefix="", planar=False, source_order=0, field=True, split=False):
+                     prefix="", planar=False, source_order=0, field=True, split=False, near_kernel=None):
     """Write <name>.h and <name>.c (or .cpp) with the SH operators for p = pmin..order-1
     (the same convention as fmmgen.generate_code: FMMGEN_MAXORDER = order is exclusive).
 
@@ -897,6 +919,9 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
     displacement onto the z axis destroys the parity structure.
 
     source_order: 0 for charges, 1 for dipoles. field: False for the potential only. Neither has a planar form.
+
+    near_kernel: a `Kernel` for P2P and P2P_batch, for one that is close to 1/r at the distances where a tree code uses
+    expansions. The others keep 1/r.
 
     split: with unroll=True, write each unrolled operator to its own file, <name>_<operator>.c (or .cpp), so that
     make -j can compile them in parallel; <name>.c keeps the rest. Ignored with a warning for loop code, which is
@@ -941,7 +966,8 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
     ev = "" if field else "_potential"
 
     macros, body, rot_setup, rot_apply = _split_code()
-    src = [f'#include "{name}.h"', "#include <math.h>", "#include <stddef.h>",
+    cmath = ["#include <cmath>"] if near_kernel is not None and language == "c++" else []
+    src = [f'#include "{name}.h"', "#include <math.h>", *cmath, "#include <stddef.h>",
            f"#define SH_PMAX {pmax}", _tables(pmax, full=not unroll), macros]
     if not unroll or planar:
         src.append(body)
@@ -1038,12 +1064,15 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
                 src.append(_fn(f"{pf}{nm}_{p}", a, b, ["(void)z;", call]))
 
     lines, out = _p2p_lines(source_order, field, lambda i: f"S[{i}]")
-    src.append(_fn(f"{pf}P2P", "S", "F", lines + [f"F[{i}] += {e};" for i, e in enumerate(out)]))
-    batch = _P2P_BATCH if source_order == 0 and field else _p2p_batch(source_order, field)
-    src.append(batch.replace("void P2P_batch(", f"void {pf}P2P_batch(", 1))
-    if planar:
-        src.append(_fn(f"{pf}P2Pxy", "S", "F", ["(void)z;"] + _P2P_PLANAR.split("\n    ")))
-        src.append(_P2P_BATCH_PLANAR.replace("void P2P_batchxy(", f"void {pf}P2P_batchxy(", 1))
+    if near_kernel is not None:
+        src += _near_p2p(near_kernel, language, source_order, field, planar, pf)
+    else:
+        src.append(_fn(f"{pf}P2P", "S", "F", lines + [f"F[{i}] += {e};" for i, e in enumerate(out)]))
+        batch = _P2P_BATCH if source_order == 0 and field else _p2p_batch(source_order, field)
+        src.append(batch.replace("void P2P_batch(", f"void {pf}P2P_batch(", 1))
+        if planar:
+            src.append(_fn(f"{pf}P2Pxy", "S", "F", ["(void)z;"] + _P2P_PLANAR.split("\n    ")))
+            src.append(_P2P_BATCH_PLANAR.replace("void P2P_batchxy(", f"void {pf}P2P_batchxy(", 1))
     for nm, a, b in names + extra + pnames:
         cases = "".join(f"        case {p}:\n            {pf}{nm}_{p}(x, y, z, {a}, {b});\n            break;\n"
                         for p in orders)

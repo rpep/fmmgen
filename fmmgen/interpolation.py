@@ -17,7 +17,7 @@ from fractions import Fraction
 import sympy as sp
 
 from . import kifmm
-from .kernel import R, _ops_P2P, shell_indices
+from .kernel import R, _ops_P2P, near_field, shell_indices
 from .kifmm import vectorisable
 from .printers import CCodePrinter
 from .vulkan import _CONSTANT, _Constants, _functions, _glsl_body, _printer, _scaled
@@ -55,8 +55,11 @@ def _function(head, exprs, names, variables, result=""):
     return "\n".join([f"static inline {head} {{", *lines, f"  (void){R};", "}", ""])
 
 
-def write_interpolation(kernel, name, orders, source_order, out_dir, targets=("cpu",)):
-    """Write the header for `kernel`, and the shaders if targets has "vulkan". Returns the file names."""
+def write_interpolation(kernel, name, orders, source_order, out_dir, targets=("cpu",), near_kernel=None):
+    """Write the header for `kernel`, and the shaders if targets has "vulkan". Returns the file names.
+
+    near_kernel: another one for direct sums."""
+    near = near_field(kernel, near_kernel)
     most = min(MAX_ORDER[t] for t in targets)
     if any(not MIN_ORDER <= p <= most for p in orders):
         raise ValueError(f"interpolation orders run from {MIN_ORDER} to {most} for {', '.join(targets)}: "
@@ -66,9 +69,10 @@ def write_interpolation(kernel, name, orders, source_order, out_dir, targets=("c
     out = [f"out[{i}] = " for i in range(4)]
     sources, charge = _ops_P2P(kernel, True, True, source_order), _ops_P2P(kernel, True, True, 0)
     S = sp.MatrixSymbol("S", 1, 1)
+    direct = _ops_P2P(near, True, True, source_order, variables=kernel.variables)
     code = "\n".join([
-        "/* Potential and field of one source at the origin. */",
-        _function(f"void fmmgen_interpolation_sources({x}, const double *S, double *out)", sources, out, variables),
+        "/* Potential and field of one source at the origin, for direct sums. */",
+        _function(f"void fmmgen_interpolation_sources({x}, const double *S, double *out)", direct, out, variables),
         "/* The same for a charge. */",
         _function(f"void fmmgen_interpolation_charge({x}, const double *S, double *out)", charge, out, variables),
         "/* Only the potential. */",
@@ -97,7 +101,7 @@ def write_interpolation(kernel, name, orders, source_order, out_dir, targets=("c
     kifmm.remove_shaders(name, "IP", out_dir)
     shaders = {}
     if "vulkan" in targets:
-        shaders, constants, count = _shaders(kernel, orders, source_order)
+        shaders, constants, count = _shaders(kernel, orders, source_order, near)
         text += [f"#define FMMGEN_INTERPOLATION_CONSTANTS {count}",
                  "/* Numbers in the shaders that depend on their unit of length u and the factor f on the kernel. */",
                  constants, "static double fmmgen_interpolation_size(double r) {",
@@ -380,9 +384,17 @@ def _with_inverse(code):
     return out if n == 1 else code
 
 
-def _shaders(kernel, orders, source_order):
-    """({name: GLSL}, the C function for the constants in it, their number)"""
-    variables, constants, printer = list(kernel.variables), _Constants(), _printer()
+def direct_shader(kernel, source_order, head, function):
+    """(GLSL for P2P with any kernel, the C function for the constants in it, their number)"""
+    constants = _Constants()
+    particles = _particles(kernel, kernel, source_order, constants)[0]
+    return (head + particles(len(constants.found)) + _P2P, constants.c_function(function), len(constants.found))
+
+
+def _particles(kernel, near, source_order, constants):
+    """What the shaders need of the kernel, for direct sums and for expansions, as functions of how many constants
+    there are, which is known once both exist."""
+    variables, printer = list(kernel.variables), _printer()
 
     def body(ops, order):
         ops = [constants.extract(_scaled(e, order + 1 + (k > 0), variables)) for k, e in enumerate(ops)]
@@ -392,11 +404,25 @@ def _shaders(kernel, orders, source_order):
         lines = [f"  float {v} = d.{c};" for v, c in zip(variables, "xyz")]
         return "\n".join(lines + [f"  F[{k}] = 0.0;" for k in range(len(ops))] + [code])
 
-    sources, charge = (_ops_P2P(kernel, True, True, s) for s in (source_order, 0))
-    code = dict(POTENTIAL=body(sources[:1], source_order), FIELD=body(sources, source_order), CHARGE=body(charge, 0))
+    def text(k):
+        sources, charge = (_ops_P2P(k, True, True, s, variables=variables) for s in (source_order, 0))
+        code = dict(POTENTIAL=body(sources[:1], source_order), FIELD=body(sources, source_order),
+                    CHARGE=body(charge, 0))
+        filled = _fill(_KERNEL, NUMBERS=len(shell_indices(3, source_order)),
+                       FUNCTIONS=_functions("\n".join(code.values())), **code)
+        return lambda n: "".join(f"layout(constant_id = {i + 2}) const float {_CONSTANT}{i} = 1.0;\n"
+                                 for i in range(n)) + filled
+
+    far = text(kernel)
+    return (far if near is kernel else text(near)), far
+
+
+def _shaders(kernel, orders, source_order, near):
+    """({name: GLSL}, the C function for the constants in it, their number)"""
+    constants = _Constants()
+    direct, particles = _particles(kernel, near, source_order, constants)
     n = len(constants.found)
-    particles = "".join(f"layout(constant_id = {i + 2}) const float {_CONSTANT}{i} = 1.0;\n" for i in range(n)) + _fill(
-        _KERNEL, NUMBERS=len(shell_indices(3, source_order)), FUNCTIONS=_functions("\n".join(code.values())), **code)
+    direct, particles = direct(n), particles(n)
 
     def head(p):
         lines = ["#version 450", f"// Generated by fmmgen: FMM by interpolation, {f'order {p}' if p else 'P2P'}.",
@@ -406,7 +432,7 @@ def _shaders(kernel, orders, source_order):
                       f"const uint SURFACE = {p**3}u;  // in total", "const uint STRIDE = SURFACE;"]
         return "\n".join(lines) + "\n" + kifmm._COMMON
 
-    texts = {"P2P": head(None) + particles + _P2P}
+    texts = {"P2P": head(None) + direct + _P2P}
     for p in orders:
         m2l = head(p) + kifmm._M2L_COMMON
         texts.update({f"{k}_{p}": t for k, t in {

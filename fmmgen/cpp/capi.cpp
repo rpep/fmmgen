@@ -12,6 +12,8 @@
 #include "vulkan/vulkan_fmm.hpp"
 #endif
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -21,6 +23,7 @@ namespace {
 struct Solver {
   virtual ~Solver() {}
   virtual void solve(const double *sources, double *out, int method) = 0;
+  virtual double shortest_far() const = 0;
 };
 
 template <int D>
@@ -54,6 +57,17 @@ struct TreeSolver : Solver {
 #endif
     tree.compute_field_fmm(out);
   }
+
+  double shortest_far() const override {
+    double shortest = INFINITY;
+    for (const Interaction &i : tree.M2L_list) {
+      const Cell<D> &a = tree.cells[i.target], &b = tree.cells[i.source];
+      double r2 = 0.0;
+      for (int d = 0; d < D; d++) r2 += (a.centre[d] - b.centre[d]) * (a.centre[d] - b.centre[d]);
+      shortest = std::min(shortest, std::sqrt(r2) - a.rmax - b.rmax);
+    }
+    return shortest;
+  }
 };
 
 }  // namespace
@@ -78,6 +92,9 @@ int fmmgen_create(void **handle, int dim, const double *x, size_t n, size_t ncri
 int fmmgen_solve(void *handle, const double *sources, double *out, int method, char *error, size_t length) {
   return guarded(error, length, [&] { static_cast<Solver *>(handle)->solve(sources, out, method); });
 }
+
+//! No particles closer than this act on each other through expansions, except with Barnes-Hut.
+double fmmgen_shortest_far(void *handle) { return static_cast<Solver *>(handle)->shortest_far(); }
 
 void fmmgen_destroy(void *handle) { delete static_cast<Solver *>(handle); }
 

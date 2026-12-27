@@ -26,6 +26,9 @@ public:
   //! three components of the field. With a complex kernel every
   //! number, in q as well as F, is a pair: real part, imaginary part.
   void solve(const double *q, double *F);
+
+  //! No particles closer than this act on each other through expansions.
+  double shortest_far() const;
   std::string device_name() const;
 
 private:

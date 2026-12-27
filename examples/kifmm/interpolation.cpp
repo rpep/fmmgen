@@ -365,3 +365,4 @@ InterpolationFMM::InterpolationFMM(const double *x, size_t n, size_t ncrit, size
     : impl(new Impl(x, n, ncrit, order, y, m)) {}
 InterpolationFMM::~InterpolationFMM() = default;
 void InterpolationFMM::solve(const double *q, double *F) { impl->solve(q, F); }
+double InterpolationFMM::shortest_far() const { return kifmm::shortest_far(impl->tree, impl->lists); }
