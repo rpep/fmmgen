@@ -7,13 +7,14 @@ Created on Sat Feb  9 08:41:10 2019
 """
 import sympy as sp
 from fmmgen.printers import FunctionPrinter
-from fmmgen.utils import Nterms
+from fmmgen.utils import Nterms, check_planar, source_size
 from fmmgen import vulkan
 import textwrap
 from fmmgen.harmonic import Nkeep
 from fmmgen.generator import (
     _keep_sets,
     _keep_sets_planar,
+    in_plane_sources,
     Nterms_planar,
     Nterms_planar_M,
     generate_mappings,
@@ -100,6 +101,13 @@ def _wrapper_declaration(decl, first):
     return head + ", int order)" + tail
 
 
+def _planar_tables(order, source_order, field, planar):
+    """Sizes of the planar multipole and local arrays, for each order up to this one."""
+    in_plane = planar == "in-plane"
+    return ([Nterms_planar_M(o, source_order, 0 if in_plane else None) for o in range(order + 1)],
+            [Nterms_planar(o - source_order, 1 if field and not in_plane else 0) for o in range(order + 1)])
+
+
 def _write_fortran(p, body, name, order, start, orders, source_order, potential, field, compress, planar, out_dir):
     """Write {name}.f90: one module holding every operator and its wrappers.
 
@@ -108,14 +116,13 @@ def _write_fortran(p, body, name, order, start, orders, source_order, potential,
     needed. Wrappers mirror the C ones: M2M(..., order) selects M2M_<order>.
     """
     osize = 1 if (potential and not field) else 3 if (field and not potential) else 4
-    source_size = Nterms(source_order) - Nterms(source_order - 1)
 
     out = [f"module {name}", "  implicit none", "  private", "  integer, parameter, public :: wp = kind(1.0d0)"]
     out += [
         f"  integer, parameter, public :: FMMGEN_MINORDER = {start}",
         f"  integer, parameter, public :: FMMGEN_MAXORDER = {order}",
         f"  integer, parameter, public :: FMMGEN_SOURCEORDER = {source_order}",
-        f"  integer, parameter, public :: FMMGEN_SOURCESIZE = {source_size}",
+        f"  integer, parameter, public :: FMMGEN_SOURCESIZE = {source_size(source_order, planar)}",
         f"  integer, parameter, public :: FMMGEN_OUTPUTSIZE = {osize}",
     ]
 
@@ -132,10 +139,8 @@ def _write_fortran(p, body, name, order, start, orders, source_order, potential,
         out.append(table("FMMGEN_MULTIPOLESIZE", [Nkeep(o, source_order) for o in range(order + 1)]))
         out.append(table("FMMGEN_LOCALSIZE", [Nkeep(o - source_order) for o in range(order + 1)]))
     if planar:
-        out.append(table("FMMGEN_PLANAR_MULTIPOLESIZE",
-                         [Nterms_planar_M(o, source_order) for o in range(order + 1)]))
-        out.append(table("FMMGEN_PLANAR_LOCALSIZE",
-                         [Nterms_planar(o - source_order, 1 if field else 0) for o in range(order + 1)]))
+        for label, values in zip(("MULTIPOLE", "LOCAL"), _planar_tables(order, source_order, field, planar)):
+            out.append(table(f"FMMGEN_PLANAR_{label}SIZE", values))
 
     suffix = f"_{start}"
     stems = [n[: -len(suffix)] for n in p.signatures if n.endswith(suffix)]
@@ -201,14 +206,16 @@ def _order_specs(i, cfg):
     M_dict, _ = generate_mappings(i, symbols, "grevlex", source_order=source_order)
     L_dict, _ = generate_mappings(i - source_order, symbols, "grevlex", source_order=0)
 
-    source_size = Nterms(source_order) - Nterms(source_order - 1)
+    nsource = source_size(source_order, planar)
     S2M = sp.Matrix(generate_S2M_operators(i, symbols, M_dict, source_order=source_order))
+    if planar == "in-plane":
+        S2M = sp.Matrix(in_plane_sources(S2M, source_order))
 
     emit(
         f"S2M_{i}",
         "M",
         S2M,
-        list(symbols) + [sp.MatrixSymbol("S", source_size, 1)],
+        list(symbols) + [sp.MatrixSymbol("S", nsource, 1)],
         operator="+=",
         atomic=atomic,
     )
@@ -310,7 +317,7 @@ def _order_specs(i, cfg):
              generate_S2M_operators_compressed(i, symbols, M_dict, keep_M,
                                                source_order=source_order, dec_M=dec_M,
                                                ops=list(S2M)),
-             list(symbols) + [sp.MatrixSymbol("S", source_size, 1)]),
+             list(symbols) + [sp.MatrixSymbol("S", nsource, 1)]),
             ("M2Mc", "Ms",
              generate_M_shift_operators_compressed(i, symbols, M_dict, keep_M,
                                                    source_order=source_order, dec_M=dec_M,
@@ -357,7 +364,7 @@ def _order_specs(i, cfg):
     # freely combinable with, compress (see the planar docstring). Same
     # "hand in the already-built uncompressed lists" pattern.
     if planar:
-        keep_M, keep_L = _keep_sets_planar(i, symbols, source_order, field=field)
+        keep_M, keep_L = _keep_sets_planar(i, symbols, source_order, field=field, in_plane=planar == "in-plane")
         Mxy = sp.MatrixSymbol("M", len(keep_M), 1)
         Lxy = sp.MatrixSymbol("L", len(keep_L), 1)
 
@@ -366,7 +373,7 @@ def _order_specs(i, cfg):
              generate_S2M_operators_planar(i, symbols, M_dict, keep_M,
                                            source_order=source_order,
                                            ops=list(S2M)),
-             list(symbols) + [sp.MatrixSymbol("S", source_size, 1)]),
+             list(symbols) + [sp.MatrixSymbol("S", nsource, 1)]),
             ("M2Mxy", "Ms",
              generate_M_shift_operators_planar(i, symbols, M_dict, keep_M,
                                                source_order=source_order,
@@ -416,12 +423,15 @@ def _order_specs(i, cfg):
                 source_order=source_order,
             )
         )
+        if planar == "in-plane":
+            P2P = sp.Matrix(in_plane_sources(P2P, source_order))
+        S = sp.MatrixSymbol("S", nsource if planar == "in-plane" else Nterms(i), 1)
 
         emit(
             "P2P",
             "F",
             P2P,
-            list(symbols) + [sp.MatrixSymbol("S", Nterms(i), 1)],
+            list(symbols) + [S],
             operator="+=",
             atomic=atomic,
         )
@@ -436,7 +446,7 @@ def _order_specs(i, cfg):
             "F",
             P2P,
             [str(sym) for sym in symbols],
-            Nterms(source_order) - Nterms(source_order - 1),
+            nsource,
         )
 
         # Planar P2P: both particles confined to z=0. Unlike the other
@@ -458,14 +468,14 @@ def _order_specs(i, cfg):
             )
             emit(
                 "P2Pxy", "F", P2Pxy,
-                list(symbols)[:2] + [sp.MatrixSymbol("S", Nterms(i), 1)],
+                list(symbols)[:2] + [S],
                 operator="+=", atomic=atomic,
             )
 
             emit_batch(
                 "P2P_batchxy", "F", P2Pxy,
                 [str(sym) for sym in symbols[:2]],
-                Nterms(source_order) - Nterms(source_order - 1),
+                nsource,
             )
 
     if "vulkan" in cfg["targets"]:
@@ -807,6 +817,11 @@ def generate_code(
         of the same uncompressed operators, not alternatives, and requesting
         both does not produce some fourth hybrid array.
 
+        planar="in-plane" is for sources whose moments lie in the plane as
+        well, such as the spins of an XY model. The field then has no z part
+        either, so both arrays keep only n_z = 0. Every function then takes
+        sources without their z components: two numbers for a dipole.
+
         With planar=False nothing above is altered, so the output is
         byte-identical to that of a build without this option.
 
@@ -988,6 +1003,7 @@ def generate_code(
         # leave it as a simple symbolic derivative.
         start += 1
 
+    check_planar(planar)
     near = None
     if near_kernel is not None:
         from fmmgen.kernel import _ops_P2P
@@ -1121,7 +1137,7 @@ def generate_code(
     f.write(f"#define {m}MINORDER {start}\n")
     f.write(f"#define {m}MAXORDER {order}\n")
     f.write(f"#define {m}SOURCEORDER {source_order}\n")
-    f.write(f"#define {m}SOURCESIZE {Nterms(source_order) - Nterms(source_order - 1)}\n")
+    f.write(f"#define {m}SOURCESIZE {source_size(source_order, planar)}\n")
     if potential and not field:
         osize = 1
     elif field and not potential:
@@ -1156,10 +1172,7 @@ def generate_code(
         # same at every source_order and must be computed per source_order,
         # not assumed to equal FMMGEN_MULTIPOLESIZE even when compress is
         # also set.
-        pmsizes = ", ".join(str(Nterms_planar_M(o, source_order)) for o in range(order + 1))
-        plsizes = ", ".join(
-            str(Nterms_planar(o - source_order, 1 if field else 0)) for o in range(order + 1)
-        )
+        pmsizes, plsizes = (", ".join(map(str, v)) for v in _planar_tables(order, source_order, field, planar))
         f.write(f"#define {m}PLANAR 1\n")
         f.write(
             "/* Array sizes for the *xy-suffixed* operators only. Retained set is\n"

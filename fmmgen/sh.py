@@ -45,6 +45,8 @@ import os
 import numpy as np
 
 from . import sh_math as sm
+from .generator import in_plane_sources
+from .utils import check_planar, source_size
 
 logger = logging.getLogger(name="fmmgen")
 
@@ -845,7 +847,7 @@ _P2P_BATCH = """void P2P_batch(double tx, double ty, double tz,
 """
 
 
-def _p2p_lines(source_order, field, s):
+def _p2p_lines(source_order, field, s, in_plane=False):
     """(declarations, [potential, fx, fy, fz]) of one source of strength s(i) at displacement (x, y, z)."""
     lines = ["double Rinv = 1.0 / sqrt(x*x + y*y + z*z);"]
     if source_order == 0:
@@ -854,19 +856,22 @@ def _p2p_lines(source_order, field, s):
             lines.append(f"double Ftmp0 = Rinv*Rinv*Rinv*{s(0)};")
             out += [f"Ftmp0*{v}" for v in "xyz"]
         return lines, out
-    lines += ["double Ftmp0 = Rinv*Rinv*Rinv;", f"double Ftmp1 = x*{s(0)} + y*{s(1)} + z*{s(2)};"]
+    dot = f"x*{s(0)} + y*{s(1)}" + ("" if in_plane else f" + z*{s(2)}")
+    lines += ["double Ftmp0 = Rinv*Rinv*Rinv;", f"double Ftmp1 = {dot};"]
     out = ["-Ftmp0*Ftmp1"]
     if field:
         lines.append("double Ftmp2 = 3.0*Rinv*Rinv*Ftmp1;")
         out += [f"Ftmp0*({s(i)} - Ftmp2*{v})" for i, v in enumerate("xyz")]
+        if in_plane:
+            out[-1] = "-Ftmp0*Ftmp2*z"
     return lines, out
 
 
-def _p2p_batch(source_order, field):
+def _p2p_batch(source_order, field, in_plane=False):
     """Text of P2P_batch for any source but charges with a field (_P2P_BATCH). S holds the components of a
-    source together, S[3*u + i]."""
+    source together, S[3*u + i], or S[2*u + i] in the plane."""
     lines, out = _p2p_lines(source_order, field, (lambda i: "S[u]") if source_order == 0 else
-                            (lambda i: f"S[3*u + {i}]"))
+                            (lambda i: f"S[{3 - in_plane}*u + {i}]"), in_plane)
     acc = [f"facc{i}" for i in range(len(out))]
     head = _P2P_BATCH[:_P2P_BATCH.index("    double facc0")]
     return (head + "    double " + ", ".join(f"{a} = 0.0" for a in acc) + ";\n"
@@ -878,20 +883,32 @@ def _p2p_batch(source_order, field):
             + "".join(f"    F[{i}] += {a};\n" for i, a in enumerate(acc)) + "}\n")
 
 
-def _near_p2p(kernel, language, source_order, field, planar, prefix):
-    """The functions for direct sums with another kernel than 1/r."""
+# In-plane derivatives of a harmonic change m by one along with n, so those of an in-plane dipole have the same zeros.
+_PLANAR_DIPOLE = """
+static void sh_s2m_dipole_planar(int p, double x, double y, const double *S, double *Mc) {
+    double M[SH_NS] = {0}, D[3] = {S[0], S[1], 0.0};
+    sh_s2m_dipole(p, x, y, 0.0, D, M);
+    shp_gather_add(p, M, Mc);
+}
+"""
+
+
+def _any_p2p(kernel, language, source_order, field, suffixes, in_plane, prefix):
+    """The functions for direct sums with any kernel. suffixes: "" for space, and "xy" for the plane."""
     import sympy as sp
 
-    from .kernel import _ops_P2P, _planar_ops, shell_indices
+    from .kernel import _ops_P2P, _planar_ops
     from .printers import FunctionPrinter
 
     if kernel.dim != 3 or kernel.expr.has(sp.I):
         raise ValueError("near_kernel must be real and three-dimensional")
-    xyz, size = list(sp.symbols("x y z")), len(shell_indices(3, source_order))
+    xyz, size = list(sp.symbols("x y z")), source_size(source_order, in_plane and "in-plane")
     printer = FunctionPrinter(language=language, debug=False, minpow=64)
     out = []
-    for suffix in ["", "xy"][:1 + planar]:
+    for suffix in suffixes:
         ops = _ops_P2P(kernel, True, field, source_order, variables=xyz)
+        if in_plane:
+            ops = in_plane_sources(ops, source_order)
         if suffix:
             ops = _planar_ops(ops, range(len(ops)), {}, xyz[2])
         out.append(printer.generate(f"{prefix}P2P{suffix}", "F", sp.Matrix(ops), [*xyz, sp.MatrixSymbol("S", size, 1)],
@@ -918,7 +935,10 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
     M2Lxy_p is the plain double sum: the rotation-based M2L has no planar form, because rotating an in-plane
     displacement onto the z axis destroys the parity structure.
 
-    source_order: 0 for charges, 1 for dipoles. field: False for the potential only. Neither has a planar form.
+    planar="in-plane": the same for dipoles in the plane, of which every function takes two numbers. With planar=True
+    for dipoles in any direction, or without the field, the planar operators are the full ones at z = 0.
+
+    source_order: 0 for charges, 1 for dipoles. field: False for the potential only.
 
     near_kernel: a `Kernel` for P2P and P2P_batch, for one that is close to 1/r at the distances where a tree code uses
     expansions. The others keep 1/r.
@@ -938,8 +958,8 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
         raise ValueError("prefix must be a valid C identifier fragment")
     if source_order not in (0, 1):
         raise ValueError("source_order must be 0 (charges) or 1 (dipoles)")
-    if planar and (source_order != 0 or not field):
-        raise ValueError("the planar operators are for charges, with the field")
+    in_plane = check_planar(planar)
+    half = planar and field and (source_order == 0 or in_plane)   # whether half of the entries are 0, and left out
     if orders is not None:
         orders = sorted(set(orders))
         if not orders or orders[0] < 1:
@@ -966,13 +986,13 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
     ev = "" if field else "_potential"
 
     macros, body, rot_setup, rot_apply = _split_code()
-    cmath = ["#include <cmath>"] if near_kernel is not None and language == "c++" else []
+    cmath = ["#include <cmath>"] if (near_kernel is not None or planar) and language == "c++" else []
     src = [f'#include "{name}.h"', "#include <math.h>", *cmath, "#include <stddef.h>",
            f"#define SH_PMAX {pmax}", _tables(pmax, full=not unroll), macros]
-    if not unroll or planar:
+    if not unroll or half:
         src.append(body)
-    if planar:
-        src.append(_PLANAR_CODE)
+    if half:
+        src.append(_PLANAR_CODE + (_PLANAR_DIPOLE if source_order else ""))
     src.append(rot_setup)
     if not unroll:
         src.append(rot_apply)
@@ -981,7 +1001,7 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
     m = "FMMGEN_" + (prefix.upper().rstrip("_") + "_" if prefix else "")
     hdr = ["#pragma once", "#include <stddef.h>", _RESTRICT.rstrip(),
            f"#define {m}MINORDER {pmin}", f"#define {m}MAXORDER {order}",
-           f"#define {m}SOURCEORDER {source_order}", f"#define {m}SOURCESIZE {3 if source_order else 1}",
+           f"#define {m}SOURCEORDER {source_order}", f"#define {m}SOURCESIZE {source_size(source_order, planar)}",
            f"#define {m}OUTPUTSIZE {4 if field else 1}",
            f"#define {m}SPHERICAL 1",
            f"/* (p+1)^2 reals per expansion; index by order p. {m}ROTSIZE: doubles per rotation table. */",
@@ -989,9 +1009,10 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
            f"static const size_t {m}LOCALSIZE[] = {{{sizes_list}}};",
            f"static const size_t {m}ROTSIZE[] = {{" + ", ".join(str(rot_size(p)) for p in range(order + 1)) + "};"]
     if planar:
-        psizes = ", ".join(str(sm.planar_size(p)) for p in range(order + 1))
+        psizes = ", ".join(str(sm.planar_size(p) if half else (p + 1)**2) for p in range(order + 1))
         hdr += [f"#define {m}PLANAR 1",
-                "/* planar arrays: (p+1)(p+2)/2 reals, the n + |m| even entries; index by order p. */",
+                "/* planar arrays: (p+1)(p+2)/2 reals, the n + |m| even entries; index by order p. */" if half else
+                "/* planar arrays: the same as the others. */",
                 f"static const size_t {m}PLANAR_MULTIPOLESIZE[] = {{{psizes}}};",
                 f"static const size_t {m}PLANAR_LOCALSIZE[] = {{{psizes}}};"]
 
@@ -1035,12 +1056,16 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
         if unroll:
             for fname, lines in unrolled_function_bodies(p, trunc, source_order, field).items():
                 a, b = _ARGS[fname.rsplit("_", 1)[0]]
+                if in_plane and a == "S":
+                    lines = [line.replace("S[2]", "0.0") for line in lines]
                 add_unrolled(pf + fname, _fn(pf + fname, a, b, lines))
             src.append(setup_fn.format(p=p, P=pf))
             add_unrolled(f"{pf}M2Lrot_apply_{p}",
                          apply_sig.format(p=p, P=pf) + "\n    ".join(_emit_rot_apply(p, trunc)) + "\n}\n")
         else:
             s2m = f"sh_s2m_dipole({p}, x, y, z, S, M);" if source_order else f"sh_s2m({p}, x, y, z, S[0], M);"
+            if in_plane and source_order:
+                s2m = f"const double D[3] = {{S[0], S[1], 0.0}}; {s2m.replace('S, M', 'D, M')}"
             src.append(_fn(f"{pf}S2M_{p}", "S", "M", [s2m]))
             src.append(_fn(f"{pf}M2M_{p}", "M", "Ms", [f"sh_m2m({p}, x, y, z, M, Ms);"]))
             src.append(_fn(f"{pf}L2L_{p}", "L", "Ls", [f"sh_l2l({p}, x, y, z, L, Ls);"]))
@@ -1054,8 +1079,12 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
                         f"{pf}M2Lrot_apply_{p}(Dt, M, L);"]))
         alias = "M2Lrot" if m2l == "rotation" else "M2Lplain"
         src.append(_fn(f"{pf}M2L_{p}", "M", "L", [f"{pf}{alias}_{p}(x, y, z, M, L);"]))
-        if planar:
-            for nm, a, b, call in (("S2Mxy", "S", "M", f"sh_s2m_planar({p}, x, y, S[0], M);"),
+        if planar and not half:
+            for nm, a, b in pnames:
+                src.append(_fn(f"{pf}{nm}_{p}", a, b, ["(void)z;", f"{pf}{nm[:-2]}_{p}(x, y, 0.0, {a}, {b});"]))
+        if half:
+            s2m = f"sh_s2m_dipole_planar({p}, x, y, S, M);" if source_order else f"sh_s2m_planar({p}, x, y, S[0], M);"
+            for nm, a, b, call in (("S2Mxy", "S", "M", s2m),
                                    ("M2Mxy", "M", "Ms", f"sh_m2m_planar({p}, x, y, M, Ms);"),
                                    ("M2Lxy", "M", "L", f"sh_m2l_plain_planar({p}, {total}, x, y, M, L);"),
                                    ("L2Lxy", "L", "Ls", f"sh_l2l_planar({p}, x, y, L, Ls);"),
@@ -1063,14 +1092,18 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
                                    ("M2Pxy", "M", "F", f"sh_m2p_planar({p}, x, y, M, F);")):
                 src.append(_fn(f"{pf}{nm}_{p}", a, b, ["(void)z;", call]))
 
-    lines, out = _p2p_lines(source_order, field, lambda i: f"S[{i}]")
+    lines, out = _p2p_lines(source_order, field, lambda i: f"S[{i}]", in_plane)
     if near_kernel is not None:
-        src += _near_p2p(near_kernel, language, source_order, field, planar, pf)
+        src += _any_p2p(near_kernel, language, source_order, field, ["", "xy"][:1 + bool(planar)], in_plane, pf)
     else:
         src.append(_fn(f"{pf}P2P", "S", "F", lines + [f"F[{i}] += {e};" for i, e in enumerate(out)]))
-        batch = _P2P_BATCH if source_order == 0 and field else _p2p_batch(source_order, field)
+        batch = _P2P_BATCH if source_order == 0 and field else _p2p_batch(source_order, field, in_plane)
         src.append(batch.replace("void P2P_batch(", f"void {pf}P2P_batch(", 1))
-        if planar:
+        if planar and (source_order or not field):
+            from .kernel import power_law
+
+            src += _any_p2p(power_law(1), language, source_order, field, ["xy"], in_plane, pf)
+        elif planar:
             src.append(_fn(f"{pf}P2Pxy", "S", "F", ["(void)z;"] + _P2P_PLANAR.split("\n    ")))
             src.append(_P2P_BATCH_PLANAR.replace("void P2P_batchxy(", f"void {pf}P2P_batchxy(", 1))
     for nm, a, b in names + extra + pnames:

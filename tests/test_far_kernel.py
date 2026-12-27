@@ -44,15 +44,14 @@ def test_against_direct_sums(name, source_order, dim, backend, target):
         pytest.skip("1/r^6 satisfies no equation that this backend could use")
     if backend == "spherical" and (target == "vulkan" or source_order):
         pytest.skip("not there for any kernel")
-    if dim == 2 and backend not in ("cartesian", "spherical"):
-        pytest.skip("this backend has no planar form")
     kernel, far = KERNELS[name]
     x, q = particles(3 if source_order else 1, dim)
     if name == "lennard-jones":   # nothing in contact, as that would hide everything else
         edge = round(N ** (1 / 3))
         x = (np.indices((edge,) * 3).reshape(3, -1).T + 0.5) * 2 / edge - 1 + 0.15 / edge * np.resize(x, (edge**3, 3))
         q = np.resize(q, edge**3)
-    fmm = fmmgen.FMM(6, kernel, far_kernel=far, backend=backend, target=target, source_order=source_order, dim=dim)
+    fmm = fmmgen.FMM(6, kernel, far_kernel=far, backend=backend, target=target, source_order=source_order,
+                     domain=[fmmgen.Plane(), fmmgen.Space()][dim - 2])
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         tree = fmm.build(x, ncrit=40)
@@ -83,8 +82,9 @@ def test_periodic(backend):
     x, q = particles(n=1500)
     q -= q.mean()
     copies = (5, 5)
-    fmm = fmmgen.FMM(6, softened_power(SOFT), far_kernel=power_law(1), backend=backend)
-    got = fmm.build(x, period=(2.5, 2.5), copies=copies)(q)
+    fmm = fmmgen.FMM(6, softened_power(SOFT), far_kernel=power_law(1), backend=backend,
+                     domain=fmmgen.Space(period=(2.5, 2.5), copies=copies))
+    got = fmm(x, q)
     shifts = [(2.5 * i, 2.5 * j, 0) for i in range(-2, 3) for j in range(-2, 3)]
     exact = [sum(v) for v in zip(*(softened(x + s, x, q) for s in shifts))]
     for a, b in zip(got, exact):

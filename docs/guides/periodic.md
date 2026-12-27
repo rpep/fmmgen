@@ -7,11 +7,16 @@ Both of these work with every backend, on the CPU and the GPU:
 phi, field = fmm.build(x, targets=points)(q)
 
 # A film: repeat the particles forever at distances Lx and Ly along x and y.
-phi, field = fmm.build(x, period=(Lx, Ly))(q)
+film = fmmgen.Space(period=(Lx, Ly))
+phi, field = fmmgen.FMM(6, domain=film)(x, q)
 
 # A wire along z, and an array of 11 x 5 dots of which `x` is the one in the middle.
-fmm.build(x, period=(None, None, Lz))
-fmm.build(x, period=(Lx, Ly), copies=(11, 5))
+fmmgen.Space(period=(None, None, Lz))
+fmmgen.Space(period=(Lx, Ly), copies=(11, 5))
+
+# Points in a plane, repeated along both axes, or along x only.
+fmmgen.Plane(period=(Lx, Ly))
+fmmgen.Plane(period=(Lx, None))
 ```
 
 An infinite lattice needs a sum that does not depend on how one goes to infinity. For 1/r, and so for charges

@@ -128,3 +128,15 @@ def _generate_mappings_cached(order, symbols, key, source_order):
         index_dict[n] = i
         rindex_dict[i] = n
     return index_dict, rindex_dict
+
+
+def check_planar(planar):
+    """Whether the moments of the sources are in the plane, after checking the value of `planar`."""
+    if planar not in (False, True, "in-plane"):
+        raise ValueError("planar must be False, True or 'in-plane'")
+    return planar == "in-plane"
+
+
+def source_size(source_order, planar=False):
+    """Numbers per source and channel."""
+    return source_order + 1 if planar == "in-plane" else (source_order + 1) * (source_order + 2) // 2

@@ -5,8 +5,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-_BUILD = ("theta", "ncrit", "targets", "period", "copies")
-_EXACT = ("kernel", "source_order", "dim", "potential", "field", "targets", "period", "copies")   # change the result
+_BUILD = ("theta", "ncrit", "targets")
+_EXACT = ("kernel", "source_order", "domain", "potential", "field", "targets")   # change the result
 
 
 @dataclass(frozen=True)
@@ -100,7 +100,7 @@ def compare(positions, sources, *, samples=1000, seed=0, repeats=3, **settings):
 
     positions, sources: as for calling an `FMM`.
     settings: any options of `FMM` and `FMM.build`. For each that is a list its values are tried in turn, with every
-        value of the others. A tuple is one value, such as that of `period`.
+        value of the others.
     samples: at how many points, picked at random, to compare with direct sums. None for all of them, which takes a time
         that grows as the square of their number.
     repeats: solves to time, of which it gives the median.

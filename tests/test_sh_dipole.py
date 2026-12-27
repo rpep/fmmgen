@@ -126,8 +126,6 @@ def test_potential_only_equals_the_potential_of_the_full_output(tmp_path, unroll
 
 def test_backend_manifest_and_refusals(tmp_path):
     kw = dict(backend="spherical", orders=[3], src_dir=str(tmp_path), include_dir=str(tmp_path))
-    with pytest.raises(ValueError, match="planar"):
-        generate(power_law(1), 3, "s", source_order=1, planar=True, **kw)
     with pytest.raises(ValueError, match="source_order"):
         generate_sh_code(4, "s", source_order=2, include_dir=str(tmp_path))
     assert not list(tmp_path.glob("s.*"))

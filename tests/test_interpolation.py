@@ -170,8 +170,6 @@ def test_options(solver):
     rounding = 1e-13 if fmm.target == "cpu" else 1e-5   # other code, which rounds differently
     for options, both in zip((dict(field=False), dict(potential=False)), fmm(x, q)):
         np.testing.assert_allclose(solver(**options)(x, q), both, rtol=0, atol=rounding * np.abs(both).max())
-    with pytest.raises(ValueError, match="interpolation"):
-        solver(dim=2)
     with pytest.raises(ValueError, match="opening angle"):
         solver().build(x, theta=0.5)
     with pytest.raises(ValueError, match="Barnes-Hut"):

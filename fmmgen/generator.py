@@ -1,4 +1,5 @@
 import sympy as sp
+from sympy.matrices.expressions.matexpr import MatrixElement
 from .expansions import M, M_shift, L, L_shift, phi_deriv, Phi_derivatives
 from .harmonic import (
     decompress_for,
@@ -370,6 +371,20 @@ def generate_P2P_operators_planar(symbols, M_dict, potential=True, field=True,
     return [sp.sympify(e).xreplace({z: 0}) for e in ops]
 
 
+def in_plane_sources(ops, source_order, nchannels=1):
+    """`ops` for sources, S, without their components out of the plane: s + 1 numbers instead of (s+1)(s+2)/2."""
+    from .kernel import shell_indices
+
+    flat = sp.MatrixSymbol("S", (source_order + 1) * nchannels, 1)
+    components = sorted(shell_indices(3, source_order).items(), key=lambda t: t[1])
+    kept = {i: k for k, i in enumerate(i for n, i in components if n[2] == 0)}
+    new = {}
+    for a in {a for e in ops for a in sp.sympify(e).atoms(MatrixElement) if a.parent.name == "S"}:
+        c, i = divmod(int(a.args[1]), len(components))
+        new[a] = flat[c * len(kept) + kept[i], 0] if i in kept else sp.Integer(0)
+    return [sp.sympify(e).xreplace(new) for e in ops]
+
+
 # --------------------------------------------------------------------------
 # Compressed (harmonic / trace-free) operator variants
 #
@@ -604,7 +619,7 @@ def Nterms_planar(order, max_nz):
     return sum((order - j + 1) * (order - j + 2) // 2 for j in range(max_nz + 1))
 
 
-def Nterms_planar_M(order, source_order):
+def Nterms_planar_M(order, source_order, max_nz=None):
     """Closed-form count of |_planar_keep(order, symbols, source_order,
     max_nz=source_order)|: the planar multipole array's retained size,
     {n : source_order <= |n| <= order, n_z <= source_order}.
@@ -619,6 +634,8 @@ def Nterms_planar_M(order, source_order):
 
     >>> [Nterms_planar_M(p, 1) for p in range(1, 5)]  # matches len(_planar_keep(p, symbols, 1, 1))
     [3, 8, 15, 24]
+
+    max_nz: the largest n_z, source_order by default, and 0 for sources whose moments are in the plane.
     """
     if order < source_order:
         return 0
@@ -627,18 +644,20 @@ def Nterms_planar_M(order, source_order):
     def tri(k):
         return (k + 1) * (k + 2) // 2 if k >= 0 else 0
 
-    return sum(tri(order - j) - tri(s - j - 1) for j in range(s + 1))
+    return sum(tri(order - j) - tri(s - j - 1) for j in range((s if max_nz is None else max_nz) + 1))
 
 
-def _keep_sets_planar(order, symbols, source_order, field=True):
+def _keep_sets_planar(order, symbols, source_order, field=True, in_plane=False):
     """Retained index sets for the planar multipole and local arrays.
 
     Mirrors _keep_sets' asymmetry (the multipole spans s <= |n| <= p while
     the local spans |m| <= p - s) but with planar's own, source_order- and
     field-dependent cutoffs rather than harmonic's fixed n_z <= 1.
+
+    in_plane: moments, and so the field, are in the plane too. Then nothing has a z part, and n_z = 0 for both.
     """
-    keep_M = _planar_keep(order, symbols, source_order, max_nz=source_order)
-    keep_L = _planar_keep(order - source_order, symbols, 0, max_nz=1 if field else 0)
+    keep_M = _planar_keep(order, symbols, source_order, max_nz=0 if in_plane else source_order)
+    keep_L = _planar_keep(order - source_order, symbols, 0, max_nz=1 if field and not in_plane else 0)
     return keep_M, keep_L
 
 

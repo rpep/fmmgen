@@ -79,7 +79,7 @@ def test_planar_and_accurate_targets(target, accurate):
     rng = np.random.default_rng(2)
     x, y, q = rng.uniform(-1, 1, (3000, 2)), rng.uniform(-1, 1.5, (500, 2)), strengths(rng, 3000, 0)
     full = [np.pad(p, ((0, 0), (0, 1))) for p in (x, y)]
-    fmm = fmmgen.FMM(6, dim=2, target=target, accurate=accurate)
+    fmm = fmmgen.FMM(6, domain=fmmgen.Plane(), target=target, accurate=accurate)
     assert error(fmm.build(x, targets=y)(q), pairs(*full, q)) < 2e-5
 
 
@@ -120,7 +120,8 @@ def test_infinite_film(backend, target, order):
     y = rng.uniform(-0.5, 0.5, (40, 3)) * box + [0, 0, 0.5]
     # Every source is far from the targets, and most of their potential cancels, which takes a small angle.
     theta = 0.25 if backend in ("cartesian", "spherical") else None
-    tree = solver(backend, target, source_order=order).build(x, targets=y, period=(1.1, 0.8), theta=theta)
+    tree = solver(backend, target, source_order=order, domain=fmmgen.Space(period=(1.1, 0.8))).build(
+        x, targets=y, theta=theta)
     assert error(tree(q), film_series(x, y, q, 1.1, 0.8)) < 1e-4
 
 
@@ -148,7 +149,7 @@ def test_finite_copies(backend, target, order):
     shifts = np.array([(i * 1.05, j * 1.2, 0.0) for i in range(-3, 4) for j in range(-2, 3)])
     expected = pairs((x[None] + shifts[:, None]).reshape(-1, 3), x, np.concatenate([q] * len(shifts)))
     # At the particles, without targets of their own.
-    tree = solver(backend, target, source_order=order).build(x, period=period, copies=copies)
+    tree = solver(backend, target, source_order=order, domain=fmmgen.Space(period, copies)).build(x)
     assert error(tree(q), expected) < 5e-5
 
 
@@ -158,10 +159,10 @@ def test_field_repeats_and_ignores_where_the_cell_starts():
     x, q = rng.uniform(0, 1, (300, 3)) * [1, 1, 0.2], strengths(rng, 300, 0)
     moved = x.copy()
     moved[:100, 0] += 1.0
-    fmm = fmmgen.FMM(10, backend="kernel-independent")
-    a, b = fmm.build(x, period=(1.0, 1.0)), fmm.build(moved, period=(1.0, 1.0))
+    fmm = fmmgen.FMM(10, backend="kernel-independent", domain=fmmgen.Space(period=(1.0, 1.0)))
+    a, b = fmm.build(x), fmm.build(moved)
     assert error(b(q)[1:], a(q)[1:]) < 1e-6
-    ends = fmm.build(x, targets=[[0.0, 0.3, 0.5], [1.0, 0.3, 0.5]], period=(1.0, 1.0))(q)
+    ends = fmm.build(x, targets=[[0.0, 0.3, 0.5], [1.0, 0.3, 0.5]])(q)
     np.testing.assert_allclose(ends[1][0], ends[1][1], rtol=1e-5)
 
 
@@ -170,7 +171,7 @@ def test_net_charge_in_a_film():
     rng = np.random.default_rng(8)
     x = rng.uniform(0, 1, (400, 3)) * [1, 1, 0.01]
     y = np.array([[0.2, 0.3, 3.0], [0.7, 0.1, -3.0]])
-    phi, field = fmmgen.FMM(8).build(x, targets=y, period=(1.0, 1.0))(np.ones(400))
+    phi, field = fmmgen.FMM(8, domain=fmmgen.Space(period=(1.0, 1.0))).build(x, targets=y)(np.ones(400))
     np.testing.assert_allclose(field, 2 * np.pi * 400 * np.array([[0, 0, 1], [0, 0, -1]]), atol=0.1)
 
 
@@ -189,7 +190,8 @@ def test_other_kernels(kernel, period):
     keep = (d != 0).any(axis=1)
     values = np.repeat(q, len(shifts))[keep] * f(*d[keep].T)
     expected = values.sum()
-    got = fmmgen.FMM(8, kernel=kernel, backend="interpolation").build(x, targets=x[:1], period=period)(q)[0][0]
+    got = fmmgen.FMM(8, kernel=kernel, backend="interpolation", domain=fmmgen.Space(period=period)).build(
+        x, targets=x[:1])(q)[0][0]
     if len(period) == 2:   # and beyond the block, as an integral over the rest of the plane
         angle = np.linspace(0, 2 * np.pi, 20001)[:-1]
         wide = np.maximum(abs(np.cos(angle)), abs(np.sin(angle)))
@@ -199,29 +201,45 @@ def test_other_kernels(kernel, period):
 
 def test_no_definite_sum():
     x = np.random.default_rng(0).uniform(0, 1, (50, 3))
-    fmm = fmmgen.FMM(4)
     with pytest.raises(ValueError, match="shape of the whole"):
-        fmm.build(x, period=(1.0, 1.0, 1.0))
-    fmm.build(x, period=(1.0, 1.0, 1.0), copies=(3, 3, 3))   # but a finite number has one
+        fmmgen.FMM(4, domain=fmmgen.Space(period=(1.0, 1.0, 1.0))).build(x)
+    # But a finite number has one.
+    fmmgen.FMM(4, domain=fmmgen.Space(period=(1.0, 1.0, 1.0), copies=(3, 3, 3))).build(x)
     with pytest.raises(ValueError, match="oscillating"):
-        fmmgen.FMM(4, backend="kernel-independent", kernel=helmholtz(3.0)).build(x, period=(1.0,))
+        fmmgen.FMM(4, backend="kernel-independent", kernel=helmholtz(3.0),
+                   domain=fmmgen.Space(period=(1.0,))).build(x)
 
 
 def test_errors():
     x = np.random.default_rng(0).uniform(0, 1, (50, 3))
     fmm = fmmgen.FMM(4)
-    for options in (dict(targets=np.zeros((2, 2))), dict(targets=np.zeros((0, 3))), dict(targets=[[np.nan, 0, 0]]),
-                    dict(period=(None, None)), dict(period=(1.0, -1.0)), dict(copies=(3, 3)),
+    for options in (dict(targets=np.zeros((2, 2))), dict(targets=np.zeros((0, 3))), dict(targets=[[np.nan, 0, 0]])):
+        with pytest.raises(ValueError):
+            fmm.build(x, **options)
+    for options in (dict(period=(None, None)), dict(period=(1.0, -1.0)), dict(copies=(3, 3)),
                     dict(period=(1.0, 1.0), copies=(2, 3)), dict(period=(1.0,), copies=(3, 3)),
                     dict(period=(1.0,) * 4)):
         with pytest.raises(ValueError):
-            fmm.build(x, **options)
+            fmmgen.Space(**options)
+    with pytest.raises(ValueError, match="at most 2"):
+        fmmgen.Plane(period=(1.0,) * 3)
+    with pytest.raises(TypeError, match="domain must be"):
+        fmmgen.FMM(4, domain=2)
+
+
+def test_domains_as_values():
+    """As keys, and as they are printed in the table of `compare`."""
+    assert fmmgen.Plane(period=1) == fmmgen.Plane(period=(1.0, None)) != fmmgen.Plane()
+    assert fmmgen.Plane() != fmmgen.Space() and len({fmmgen.Space(), fmmgen.Space()}) == 1
+    assert [repr(d) for d in (fmmgen.Space(), fmmgen.Plane((1, None), (3,)))] == [
+        "Space()", "Plane(period=(1.0, None), copies=(3, 1))"]
 
 
 @pytest.mark.parametrize("potential, field", [(True, False), (False, True)])
 def test_one_output(potential, field):
     rng = np.random.default_rng(10)
     x, q = rng.uniform(-0.5, 0.5, (300, 3)), strengths(rng, 300, 0)
-    both = fmmgen.FMM(6).build(x, period=(1.1, 1.1))(q)
-    one = fmmgen.FMM(6, potential=potential, field=field).build(x, period=(1.1, 1.1))(q)
+    film = fmmgen.Space(period=(1.1, 1.1))
+    both = fmmgen.FMM(6, domain=film)(x, q)
+    one = fmmgen.FMM(6, potential=potential, field=field, domain=film)(x, q)
     np.testing.assert_allclose(one, both[0 if potential else 1], rtol=1e-9, atol=1e-9)

@@ -87,6 +87,7 @@ phi, field = fmmgen.FMM(order=6, kernel=yukawa(2.0))(x, q)      # exp(-2 r) / r
 
 ## Where next
 
+- [Uses, by field](guides/applications.md): signs, constants and settings for gravity, electrostatics, magnetism, waves and others.
 - [Choosing a backend](guides/backends.md): other methods, which can be several times faster.
 - [Accuracy and speed](guides/accuracy.md): what decides them, and how to measure them.
 - [Running on a GPU](guides/gpu.md)

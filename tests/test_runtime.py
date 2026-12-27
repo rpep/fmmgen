@@ -51,12 +51,12 @@ def test_charges_against_numpy():
 @pytest.mark.parametrize("options", [
     dict(kernel=yukawa(1.0)),
     dict(source_order=1, potential=False),
-    dict(source_order=1, dim=2),
+    dict(source_order=1, domain=fmmgen.Plane()),
     dict(source_order=2, field=False),
 ], ids=["yukawa", "dipole-field", "planar-dipoles", "quadrupole-potential"])
 def test_other_problems_against_direct_sum(options):
     fmm = fmmgen.FMM(order=4, **options)
-    tree = fmm.build(points(fmm.dim))
+    tree = fmm.build(points(fmm.domain.dim))
     s = sources(fmm.source_size)
     got, exact = tree(s), tree(s, method="direct")
     if not isinstance(got, tuple):

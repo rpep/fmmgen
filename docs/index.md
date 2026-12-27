@@ -22,7 +22,7 @@ q = np.random.uniform(-1, 1, 100_000)
 phi, field = fmmgen.FMM(order=6)(x, q)
 ```
 
-Start with [getting started](getting-started.md), [options](options.md) for everything that can be set, [how it works](how-it-works.md) for a map of the project,
+Start with [getting started](getting-started.md), [uses by field](guides/applications.md) for what to pass in for gravity, chemistry, magnetism and others, [options](options.md) for everything that can be set, [how it works](how-it-works.md) for a map of the project,
 or [methods](methods/index.md) for the maths of each and the papers it comes from.
 
 ```{toctree}
@@ -35,9 +35,11 @@ getting-started
 :caption: Guides
 :hidden:
 
+guides/applications
 guides/backends
 guides/accuracy
 guides/periodic
+guides/plane
 guides/gpu
 guides/kernels
 guides/generating-code
