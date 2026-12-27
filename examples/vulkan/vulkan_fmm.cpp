@@ -152,9 +152,13 @@ struct VulkanFMM<D>::Impl {
       F.push_back(buffer(4 * nt * FMMGEN_OUTPUTSIZE, Memory::ReadBack));
       range.push_back(buffer(8 * nc));
     }
+    size_t finest = 0;
     for (size_t c = 0; c < nc; c++) {
       const Cell<D> &k = tree.cells[c];
-      h[c] = std::ldexp(1.0, -(int)k.level);
+      int fine = k.r > 0 ? (int)std::floor(std::log2(H / k.r) + 1e-9) : 24;
+      fine = std::max(0, std::min(24, fine));
+      h[c] = std::ldexp(1.0, -fine);
+      finest = std::max(finest, (size_t)fine);
       float *q = cell.as<float>() + 4 * c;
       q[2] = 0.0f;
       // Centres are dyadic fractions of H, so rounding here only removes the error of the subtraction.
@@ -222,7 +226,7 @@ struct VulkanFMM<D>::Impl {
     std::copy(order.begin(), order.end(), m2l_target.as<uint32_t>());
 
     std::vector<Buffer> m2l_buffers{cell, M, L, m2l_group, m2l_source, m2l_target};
-    constants(op->constants, tree.levels.size(), m2l_buffers);
+    constants(op->constants, finest + 1, m2l_buffers);
     vk->make_pipeline(m2l, op->spirv, op->spirv_bytes, m2l_buffers);
     std::vector<Buffer> last;
     if (accurate) last = {low, target_low};

@@ -221,6 +221,9 @@ void split_cell(std::vector<Cell<D>> &cells, std::vector<Particle<D>> &particles
 //! a particle that is exactly at a target does not act on it.
 //! counts: how many particles there are of each source order, one after another, if each has only the numbers of one.
 //! That needs targets.
+//! fitted: cells that fit the particles in them, instead of an octree. As rmax is smaller for those, the same theta is
+//! less accurate: 0.34 is like 0.4 in an octree.
 template <int D>
 Tree<D> build_tree(double *pos, double *mu, size_t nparticles, size_t ncrit, size_t order, double theta,
-                   double *targets = nullptr, size_t ntargets = 0, const std::vector<size_t> &counts = {});
+                   double *targets = nullptr, size_t ntargets = 0, const std::vector<size_t> &counts = {},
+                   bool fitted = false);

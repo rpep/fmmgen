@@ -44,7 +44,8 @@ struct Solver {
 extern "C" {
 
 int fmmgen_create(void **handle, int, const double *x, size_t n, size_t ncrit, size_t order, double, int, int gpu,
-                  const double *targets, size_t m, const size_t *counts, size_t kinds, char *error, size_t length) {
+                  const double *targets, size_t m, const size_t *counts, size_t kinds, int, char *error,
+                  size_t length) {
   return guarded(error, length, [&] {
     *handle = new Solver(x, n, ncrit, order, targets, m, gpu == 2, std::vector<size_t>(counts, counts + kinds));
   });

@@ -343,6 +343,57 @@ def test_potential_or_field_alone(backend, target):
                 assert error(got, want) < (1e-12 if target == "cpu" else 1e-5)
 
 
+def shapes(n=4000):
+    """Positions of every kind that an octree suits less well, and some that no tree does."""
+    rng = np.random.default_rng(5)
+    x = rng.uniform(-1, 1, (n, 3))
+    yield "film", x * [1, 1, 0.01]
+    yield "wire", x * [1, 0.01, 0.01] + 3
+    yield "far apart", np.concatenate([1e-4 * x[:n // 2], 1e-4 * x[n // 2:] + 5])
+    yield "line", x * [1, 0, 0]
+    yield "in one place", np.concatenate([np.zeros((200, 3)), x[:300]])
+
+
+@pytest.mark.parametrize("target", ["cpu", "vulkan"])
+@pytest.mark.parametrize("backend", ["cartesian", "spherical"])
+def test_kd_tree(backend, target):
+    status = fmmgen.available_targets()[target]
+    if not status:
+        pytest.skip(status.detail)
+    rng = np.random.default_rng(6)
+    fmm = fmmgen.FMM(order=6, backend=backend, target=target, accurate=target == "vulkan")
+    for name, x in shapes():
+        q, p, y = rng.normal(size=len(x)), rng.normal(size=(len(x), 3)), x[::7] + 0.003
+        if name != "in one place":   # where only targets of their own make sense
+            tree = fmm.build(x, tree="kd")
+            for got, exact in zip(tree(q), tree(q, method="direct")):
+                assert error(got, exact) < 3e-5, name
+            assert error(tree(q, method="barnes-hut")[0], tree(q, method="direct")[0]) < 1e-2, name
+        both = fmm.build(charges=x, dipoles=x[:500], targets=y, tree="kd")
+        for got, exact in zip(both(charges=q, dipoles=p[:500]), both(charges=q, dipoles=p[:500], method="direct")):
+            assert error(got, exact) < 1e-4, name
+    film = next(shapes())[1]
+    q = np.resize([1.0, -1.0], len(film))
+    repeated = fmmgen.FMM(order=6, backend=backend, target=target, accurate=target == "vulkan",
+                          domain=fmmgen.Space(period=(2.1, 2.2)))
+    periodic = [repeated.build(film, tree=tree)(q) for tree in ("kd", "octree")]
+    assert max(map(error, *periodic)) < 5e-5
+    plane = fmmgen.FMM(order=6, backend=backend, target=target, domain=fmmgen.Plane(), accurate=target == "vulkan")
+    tree = plane.build(film[:, :2], tree="kd")
+    q = rng.normal(size=len(film))
+    assert max(map(error, tree(q), tree(q, method="direct"))) < 3e-5
+
+
+def test_kd_tree_options():
+    x = points()
+    with pytest.raises(ValueError, match="'kd'"):
+        fmmgen.FMM(order=4).build(x, tree="bvh")
+    with pytest.raises(ValueError, match="at least 2"):
+        fmmgen.FMM(order=4).build(x, tree="kd", ncrit=1)
+    with pytest.raises(ValueError, match="needs an octree"):
+        fmmgen.FMM(order=4, backend="interpolation").build(x, tree="kd")
+
+
 def test_bad_input_is_rejected():
     fmm = fmmgen.FMM(order=4)
     for bad in (points(2), np.full((3, 3), np.nan), np.empty((0, 3)), np.zeros((100, 3))):
