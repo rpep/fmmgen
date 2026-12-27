@@ -36,16 +36,19 @@ jobs:
         # Mesa has a software renderer: it shows wrong results, but no trouble with the drivers of real GPUs.
         run: sudo apt-get update && sudo apt-get install -y gfortran-14 libvulkan-dev mesa-vulkan-drivers glslc
       - &compilers
-        name: Use GCC 14
-        # The image's default, GCC 15.2, multiplies complex numbers wrongly with FMA instructions: gcc.gnu.org/PR124802.
+        name: Choose GCC
+        # The image's default, 15.2, has a bug that makes the code slower: see GCC_15 in fmmgen/utils.py.
         if: runner.os == 'Linux'
+        env:
+          GCC: ${{ matrix.gcc || '14' }}
         run: |
           mkdir "$RUNNER_TEMP/gcc"
-          for c in gcc g++ gfortran; do ln -s "$(command -v $c-14)" "$RUNNER_TEMP/gcc/$c"; done
+          for c in gcc g++ gfortran; do ln -s "$(command -v $c-$GCC)" "$RUNNER_TEMP/gcc/$c"; done
           echo "$RUNNER_TEMP/gcc" >> "$GITHUB_PATH"
           echo "CXX=$RUNNER_TEMP/gcc/g++" >> "$GITHUB_ENV"
-          "$RUNNER_TEMP/gcc/g++" --version | head -1 | grep ' 14\.'
-      - name: Processor
+          "$RUNNER_TEMP/gcc/g++" --version | head -1 | grep " $GCC\\."
+      - &processor
+        name: Processor
         run: lscpu | grep -E 'Model name|Flags' | grep -oE 'Model name.*|avx[^ ]*|fma' | sort -u
       - name: Tests
         env:
@@ -60,6 +63,36 @@ jobs:
           name: Python ${{ matrix.python-version }} test results
           path: junit/results.xml
           reporter: java-junit
+
+  compilers:
+    # Other compilers than the one of the tests above, with the tests that compile most of the C, C++ and Fortran.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { gcc: 12, os: ubuntu-24.04 }
+          - { gcc: 13, os: ubuntu-26.04 }
+          - { gcc: 15, os: ubuntu-26.04 }
+    runs-on: ${{ matrix.os }}
+    name: GCC ${{ matrix.gcc }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: '3.12'
+      - name: Install package and dependencies
+        run: uv sync
+      - *compilers
+      - *processor
+      - name: Tests
+        env:
+          FMMGEN_REQUIRE_FORTRAN: "1"
+        run: >
+          uv run pytest --durations=15 tests/test_gcc_15.py tests/test_field_gradient.py tests/test_kifmm.py
+          tests/test_interpolation.py tests/test_runtime.py tests/test_far_kernel.py
 
   package:
     # The wheel as users get it: installed away from the source tree, then used to compile and run an FMM.

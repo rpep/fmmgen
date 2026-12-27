@@ -57,7 +57,7 @@ from sympy.matrices.expressions.matexpr import MatrixElement
 from .generator import in_plane_sources
 from .bessel import NUMPY, besselK0, besselK1, needed, rewrite
 from .printers import FunctionPrinter
-from .utils import check_planar, output_derivatives, output_size, source_size
+from .utils import GCC_15, check_planar, output_derivatives, output_size, source_size
 
 __all__ = ["Kernel", "generate_kernel_code", "multi_indices", "Dref", "derivative_layers",
            "numeric_derivative_tensor", "power_law", "lennard_jones", "morse", "buckingham", "ewald_real",
@@ -1153,7 +1153,7 @@ def generate_kernel_code(
     with open(path(include_dir, hext), "w") as f:
         f.write("#pragma once\n")
         f.write("#include <cstddef>\n" if language == "c++" else "#include <stddef.h>\n")
-        f.write(_RESTRICT_MACRO)
+        f.write(GCC_15 + _RESTRICT_MACRO)
         m = "FMMGEN_" + (prefix.upper().rstrip("_") + "_" if prefix else "")
         f.write(f"#define {m}MINORDER {start}\n#define {m}MAXORDER {order + 1}\n")
         f.write(f"#define {m}DIM {dim}\n#define {m}SOURCEORDER {s}\n#define {m}NCHANNELS {nch}\n")

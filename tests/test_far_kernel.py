@@ -35,11 +35,18 @@ def softened(x, y, q):
     return (w / r).sum(1), ((w / r**3)[..., None] * d).sum(1)
 
 
+def skip_without(target):
+    status = fmmgen.available_targets()[target]
+    if not status:
+        pytest.skip(status.detail)
+
+
 @pytest.mark.parametrize("target", ["cpu", "vulkan"])
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("name,source_order,dim", [
     ("softened", 0, 3), ("softened", 0, 2), ("erf", 1, 3), ("lennard-jones", 0, 3)])
 def test_against_direct_sums(name, source_order, dim, backend, target):
+    skip_without(target)
     if name == "lennard-jones" and backend in ("spherical", "kernel-independent"):
         pytest.skip("1/r^6 satisfies no equation that this backend could use")
     if backend == "spherical" and (target == "vulkan" or source_order):
@@ -94,6 +101,7 @@ def test_periodic(backend):
 @pytest.mark.parametrize("backend,target", [
     *((b, "cpu") for b in BACKENDS), ("kernel-independent", "vulkan"), ("interpolation", "vulkan")])
 def test_warns_if_the_kernels_differ(backend, target):
+    skip_without(target)
     x, _ = particles(n=1500)
     fmm = fmmgen.FMM(6, softened_power(1.0), far_kernel=power_law(1), backend=backend, target=target)
     with warnings.catch_warnings():

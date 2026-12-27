@@ -47,7 +47,7 @@ import numpy as np
 
 from . import sh_math as sm
 from .generator import in_plane_sources
-from .utils import check_planar, output_size, source_size
+from .utils import GCC_15, check_planar, output_size, source_size
 
 logger = logging.getLogger(name="fmmgen")
 
@@ -1100,7 +1100,7 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
 
     sizes_list = ", ".join(str((p + 1) ** 2) for p in range(order + 1))
     m = "FMMGEN_" + (prefix.upper().rstrip("_") + "_" if prefix else "")
-    hdr = ["#pragma once", "#include <stddef.h>", _RESTRICT.rstrip(),
+    hdr = ["#pragma once", "#include <stddef.h>", GCC_15 + _RESTRICT.rstrip(),
            f"#define {m}MINORDER {pmin}", f"#define {m}MAXORDER {order}",
            f"#define {m}SOURCEORDER {source_order}", f"#define {m}SOURCESIZE {source_size(source_order, planar)}",
            f"#define {m}OUTPUTSIZE {output_size(3, True, field, gradient)}",

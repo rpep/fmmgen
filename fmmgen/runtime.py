@@ -306,6 +306,7 @@ def _compile(d, kernel, near, options, cc, vulkan):
         r = subprocess.run([str(c) for c in command], cwd=d, capture_output=True, text=True)
         if r.returncode:
             raise RuntimeError(f"compilation failed: {shlex.join(map(str, command))}\n{r.stderr[-4000:]}")
+        return r.stderr
 
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
         if vulkan:
@@ -317,7 +318,10 @@ def _compile(d, kernel, near, options, cc, vulkan):
         if not grid:
             # As in examples/Makefile: long straight-line code gains nothing from -O3.
             jobs.append((_VECTOR if backend.loops else ("-O1",), d / "operators.cpp", d / "operators.o"))
-        list(pool.map(lambda j: run([cc.path, *flags, *j[0], "-c", j[1], "-o", j[2]]), jobs))
+        messages = list(pool.map(lambda j: run([cc.path, *flags, *j[0], "-c", j[1], "-o", j[2]]), jobs))
+    if any("PR124802" in m for m in messages):   # see utils.GCC_15
+        warnings.warn(f"{cc.version} miscompiles some FMA code (gcc.gnu.org/PR124802), so fmmgen turned FMA off, which "
+                      "is slower. Choose another compiler with $CXX, such as GCC 14 or 15.3.", stacklevel=2)
     run([cc.path, *cc.flags, "-shared", *(j[2] for j in jobs), "-o", "library.so", *link])
 
 

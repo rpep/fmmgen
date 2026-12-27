@@ -8,7 +8,7 @@ Created on Sat Feb  9 08:41:10 2019
 import sympy as sp
 from fmmgen.bessel import needed
 from fmmgen.printers import FunctionPrinter
-from fmmgen.utils import Nterms, check_planar, output_size, source_size
+from fmmgen.utils import GCC_15, Nterms, check_planar, output_size, source_size
 from fmmgen import vulkan
 import textwrap
 from fmmgen.harmonic import Nkeep
@@ -1154,7 +1154,7 @@ def generate_code(
     f.write("#pragma once\n")
     # P2P_batch takes size_t range bounds.
     f.write("#include <cstddef>\n" if language == "c++" else "#include <stddef.h>\n")
-    f.write(_RESTRICT_MACRO)
+    f.write(GCC_15 + _RESTRICT_MACRO)
     m = "FMMGEN_" + (prefix.upper().rstrip("_") + "_" if prefix else "")  # macro prefix
     f.write(f"#define {m}MINORDER {start}\n")
     f.write(f"#define {m}MAXORDER {order}\n")
