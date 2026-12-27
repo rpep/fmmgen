@@ -35,7 +35,7 @@ Which backends take them:
 | those of two dimensions | yes | no | no | no |
 | all others | yes | no | no | yes |
 
-Apart from the spherical backend, which has no GPU version, that holds for the CPU and the GPU alike.
+That holds for the CPU and the GPU alike.
 
 A backend can also take a kernel that it does not support if that becomes one that it does further away: see
 [a simpler kernel far away](#a-simpler-kernel-far-away).

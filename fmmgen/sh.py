@@ -1015,7 +1015,7 @@ def _any_p2p(kernel, language, source_order, field, gradient, suffixes, in_plane
 def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", language="c",
                      include_dir=None, src_dir=None, pmin=1, max_unroll=DEFAULT_MAX_UNROLL, orders=None,
                      prefix="", planar=False, source_order=0, field=True, gradient=False, split=False,
-                     near_kernel=None):
+                     near_kernel=None, targets=("cpu",)):
     """Write <name>.h and <name>.c (or .cpp) with the SH operators for p = pmin..order-1
     (the same convention as fmmgen.generate_code: FMMGEN_MAXORDER = order is exclusive).
 
@@ -1040,6 +1040,8 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
     near_kernel: a `Kernel` for P2P and P2P_batch, for one that is close to 1/r at the distances where a tree code uses
     expansions. The others keep 1/r.
 
+    targets: with "vulkan", also write shaders for the GPU, up to order 16: see `fmmgen.sh_vulkan`.
+
     split: with unroll=True, write each unrolled operator to its own file, <name>_<operator>.c (or .cpp), so that
     make -j can compile them in parallel; <name>.c keeps the rest. Ignored with a warning for loop code, which is
     one small file that compiles quickly.
@@ -1057,6 +1059,9 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
         raise ValueError("source_order must be 0 (charges) or 1 (dipoles)")
     if gradient and not field:
         raise ValueError("the gradient of the field comes with the field")
+    targets = [targets] if isinstance(targets, str) else list(targets)
+    if not targets or set(targets) - {"cpu", "vulkan"}:
+        raise ValueError("targets must be 'cpu', 'vulkan' or both")
     in_plane = check_planar(planar)
     half = planar and field and (source_order == 0 or in_plane)   # whether half of the entries are 0, and left out
     if orders is not None:
@@ -1247,5 +1252,10 @@ def generate_sh_code(order, name, unroll=False, m2l="plain", trunc="box", langua
                                          "M2Lrot")]
     if planar:
         functions += [f"{pf}{nm}xy" for nm in ("S2M", "M2M", "M2L", "L2L", "L2P", "M2P")]
-    return {"header": hpath, "source": cpath, "sources": sources, "orders": orders, "unroll": unroll,
-            "functions": functions, "lines": text.count("\n"), "bytes": len(text)}
+    shaders = []
+    if "vulkan" in targets:
+        from .sh_vulkan import write_sh_vulkan
+
+        shaders = write_sh_vulkan(name, orders, src_dir, pf, source_order, field, gradient, planar, half, near_kernel)
+    return {"shaders": shaders, "header": hpath, "source": cpath, "sources": sources, "orders": orders,
+            "unroll": unroll, "functions": functions, "lines": text.count("\n"), "bytes": len(text)}

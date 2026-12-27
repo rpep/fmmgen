@@ -7,7 +7,7 @@ all of these:
 | Backend | C and C++ | Fortran 90 | Vulkan | CUDA |
 |---|---|---|---|---|
 | Cartesian | yes | yes | M2L and P2P | yes, not yet run on a GPU |
-| spherical | yes | no | no | no |
+| spherical | yes | no | M2L and P2P | no |
 | kernel-independent | the kernel, for the solver in `examples/kifmm` | no | all stages | no |
 | interpolation | the kernel, for the solver in `examples/kifmm` | no | all stages | no |
 

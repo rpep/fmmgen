@@ -118,8 +118,6 @@ def test_accurate_backends_with_their_own_tree(backend):
 @pytest.mark.parametrize("target", ["cpu", "vulkan"])
 @pytest.mark.parametrize("backend", ["cartesian", "spherical", "kernel-independent", "interpolation"])
 def test_potential_or_field_alone(backend, target):
-    if backend == "spherical" and target == "vulkan":
-        pytest.skip("spherical runs on the CPU only")
     status = fmmgen.available_targets()[target]
     if not status:
         pytest.skip(status.detail)
