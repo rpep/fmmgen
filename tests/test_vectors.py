@@ -99,7 +99,7 @@ def test_other_targets():
 def test_kernel_independent(options):
     fmm = fmmgen.FMM(order=3, backend="kernel-independent", **options)
     check(fmm, methods=("fmm", "direct"), tolerance=1e-12)
-    assert len(fmm._variants) == 2
+    assert len(fmm._compiled) == 2
 
 
 @pytest.mark.parametrize("sets", [2, 9])
@@ -124,7 +124,7 @@ def test_kernel_independent_with_uneven_points(sets):
 def test_backends_that_do_one_after_the_other(options):
     fmm = fmmgen.FMM(**options)
     check(fmm, methods=("fmm", "direct"), tolerance=1e-12)
-    assert len(fmm._variants) == 1
+    assert len(fmm._compiled) == 1
 
 
 GPU = {
@@ -148,7 +148,7 @@ def test_on_a_gpu(options):
         pytest.skip("no Vulkan")
     fmm = fmmgen.FMM(order=4, target="vulkan", **options)
     check(fmm, methods=("fmm",), tolerance=3e-6)
-    assert len(fmm._variants) == 1 + (options.get("backend") != "interpolation")
+    assert len(fmm._compiled) == 1 + (options.get("backend") != "interpolation")
 
 
 @pytest.mark.parametrize("backend", ["cartesian", "kernel-independent"])
@@ -186,12 +186,12 @@ def test_compiler_flags_choose_the_simd_width(backend, monkeypatch):
 
 
 def test_one_set_compiles_nothing_more(monkeypatch):
-    fmm = fmmgen.FMM(order=4)
+    fmm = fmmgen.FMM(order=4, source_order=0)
     monkeypatch.setattr("fmmgen.runtime._library", None)
     x = np.random.default_rng(0).random((N, 3))
     fmm(x, np.ones(N)), fmm(x, np.ones((N, 1)))
     phi, field = fmm(x, np.ones((N, 1, 1)))
-    assert phi.shape == (N, 1) and field.shape == (N, 1, 3) and len(fmm._variants) == 1
+    assert phi.shape == (N, 1) and field.shape == (N, 1, 3) and len(fmm._compiled) == 1
 
 
 def test_errors_and_wrong_shapes():
@@ -202,6 +202,8 @@ def test_errors_and_wrong_shapes():
     for shape in ((N, 3, 2), (N - 1, 2, 3), (N, 2, 3, 1), (N, 0, 3)):
         with pytest.raises(ValueError, match="sources must have shape|at least one"):
             tree(np.zeros(shape))
+    with pytest.raises(ValueError, match="sources must have shape"):
+        fmmgen.FMM(order=4).build(rng.random((N, 3)))(np.zeros((N, 0)))
 
 
 def declared(text, language):

@@ -43,10 +43,11 @@ struct TreeSolver : Solver {
 #endif
 
   TreeSolver(const double *x, size_t n, size_t ncrit, size_t order, double theta, FMMVariantKind k, int use_gpu,
-             const double *y, size_t m)
+             const double *y, size_t m, const std::vector<size_t> &counts)
       : positions(x, x + D * n), targets(y, y + D * m), sources(FMMGEN_SOURCESIZE * n, 0.0), kind(k) {
     fmm_select(kind);
-    tree = build_tree<D>(positions.data(), sources.data(), n, ncrit, order, theta, m ? targets.data() : nullptr, m);
+    tree = build_tree<D>(positions.data(), sources.data(), n, ncrit, order, theta, m ? targets.data() : nullptr, m,
+                         counts);
 #ifdef FMMGEN_VULKAN
     if (use_gpu) gpu.reset(new VulkanFMM<D>(tree, use_gpu == 2));
 #else
@@ -82,15 +83,20 @@ struct TreeSolver : Solver {
 extern "C" {
 
 // targets: m positions at which to evaluate; with m = 0, the particles' own.
+// counts: how many sources there are of each order, one after another, if they do not have the numbers of all `kinds`
+// orders; with kinds = 0 they do.
 // gpu: 0 none, 1 Vulkan, 2 Vulkan with the accurate P2P.
 int fmmgen_create(void **handle, int dim, const double *x, size_t n, size_t ncrit, size_t order, double theta,
-                  int compressed, int gpu, const double *targets, size_t m, char *error, size_t length) {
+                  int compressed, int gpu, const double *targets, size_t m, const size_t *counts, size_t kinds,
+                  char *error, size_t length) {
   return guarded(error, length, [&] {
+    const std::vector<size_t> each(counts, counts + kinds);
     if (dim == 2)
-      *handle = static_cast<Solver *>(new TreeSolver<2>(x, n, ncrit, order, theta, kFlat, gpu, targets, m));
+      *handle = static_cast<Solver *>(new TreeSolver<2>(x, n, ncrit, order, theta, kFlat, gpu, targets, m, each));
     else
       *handle = static_cast<Solver *>(new TreeSolver<3>(
-          x, n, ncrit, order, theta, compressed ? FMMVariantKind::Compressed : FMMVariantKind::Full, gpu, targets, m));
+          x, n, ncrit, order, theta, compressed ? FMMVariantKind::Compressed : FMMVariantKind::Full, gpu, targets, m,
+          each));
   });
 }
 

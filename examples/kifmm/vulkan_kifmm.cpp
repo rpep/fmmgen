@@ -7,7 +7,7 @@ using namespace kifmm;
 
 namespace {
 
-constexpr Shape SHAPE{FMMGEN_KIFMM_COMPONENTS, FMMGEN_KIFMM_SOURCES, FMMGEN_KIFMM_SOURCE_ORDER,
+constexpr Shape SHAPE{FMMGEN_KIFMM_COMPONENTS, FMMGEN_KIFMM_SOURCES, fmmgen_kifmm_source_orders,
                       FMMGEN_KIFMM_HOMOGENEOUS, FMMGEN_KIFMM_OUTPUTS};
 
 struct Term { uint32_t target, source, matrix; float scale; };   // as the shader declares it
@@ -28,12 +28,13 @@ struct VulkanKIFMM::Impl : VulkanSolver {
   std::vector<Buffer> matrices;              // one per set of operators, as a device may not bind them all as one
   std::vector<Term> terms;
 
-  Impl(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t m, bool accurate)
+  Impl(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t m, bool accurate,
+       const std::vector<size_t> &counts)
       : VulkanSolver(SHAPE, accurate) {
     for (const FmmgenKifmmOrder &o : fmmgen_kifmm_orders) if (o.order == (int)order) shaders = &o;
     if (!shaders) throw std::runtime_error("no kernel-independent shaders were generated for this order");
     const uint32_t points = 6 * ((uint32_t)order - 1) * ((uint32_t)order - 1) + 2;
-    begin(x, n, ncrit, y, m, (uint32_t)order, points, 0.055 * points * points);
+    begin(x, n, ncrit, y, m, (uint32_t)order, points, 0.055 * points * points, counts);
     unit = (float)tree.H;
 #ifdef FMMGEN_KIFMM_NEAR
     std::vector<double> values(FMMGEN_KIFMM_NEAR_CONSTANTS + 1);
@@ -102,7 +103,7 @@ struct VulkanKIFMM::Impl : VulkanSolver {
     Buffer up = buffer(bytes, Memory::Device), down = buffer(bytes, Memory::Device);   // densities, check potentials
     Buffer points = table(op->points);
     for (const auto &m : op->matrices) matrices.push_back(table(m));
-    const Pipeline &to_surface = compile(code(shaders->to_surface), 5), &to_points = compile(code(shaders->to_points), 6);
+    const Pipeline &to_points = compile(code(shaders->to_points), 6);
     translate = &compile(code(shaders->translate), 4);
 
     std::vector<uint32_t> far_leaves, target_leaves;
@@ -116,18 +117,24 @@ struct VulkanKIFMM::Impl : VulkanSolver {
 
     // Particles to surfaces: S2M for each leaf, then P2L for the cells with an X list.
     std::vector<Patch> patches;
-    std::vector<Block> patch_blocks;
-    for (uint32_t row = 0; row < far_leaves.size(); row++) {
+    for (uint32_t row = 0; row < far_leaves.size(); row++)
       patches.push_back({row, row, row + 1, (float)tree.cells[far_leaves[row]].h()});
-      patch_blocks.push_back(block(far_leaves[row], far_leaves[row]));
-    }
-    const uint32_t base = (uint32_t)patch_blocks.size();
+    const uint32_t base = (uint32_t)far_leaves.size();
     for (uint32_t row = 0; row < lists.cells.size(); row++)
       patches.push_back({lists.cells[row], base + lists.local.offsets[row], base + lists.local.offsets[row + 1],
                          (float)tree.cells[lists.cells[row]].h()});
-    const std::vector<Block> local = blocks(lists.local, lists.cells);
-    patch_blocks.insert(patch_blocks.end(), local.begin(), local.end());
-    Buffer patch_table = table(patches), patch_block_table = table(patch_blocks);
+    Buffer patch_table = table(patches);
+    Passes s2m, p2l;
+    for (uint32_t k = 0; k < tree.kinds; k++) {
+      std::vector<Block> patch_blocks;
+      for (uint32_t c : far_leaves) patch_blocks.push_back(block(c, c, k));
+      const std::vector<Block> local = blocks(lists.local, lists.cells, k);
+      patch_blocks.insert(patch_blocks.end(), local.begin(), local.end());
+      Buffer block_table = table(patch_blocks);
+      const Pipeline &p = compile(code(shaders->to_surface), 5, tree.kind(k) << 2);
+      s2m.push_back({&p, bind(p, {patch_table, block_table, sources, points, scratch_a})});
+      if (!lists.cells.empty()) p2l.push_back({&p, bind(p, {patch_table, block_table, sources, points, down})});
+    }
 
     // Matrix-vector products. An item is one target and `terms` sources.
     const size_t ns = op->matrices.size();
@@ -163,7 +170,6 @@ struct VulkanKIFMM::Impl : VulkanSolver {
     }
     term_table = table(terms);
 
-    const VkDescriptorSet s2m = bind(to_surface, {patch_table, patch_block_table, sources, points, scratch_a});
     const Operands s2m1_sets = bind_translate(scratch_a, scratch_b, between_rows, between_rows);
     const Operands s2m2_sets = bind_translate(scratch_b, up, between_rows, between_cells);
     const Operands m2m_sets = bind_translate(up, up, between_cells, between_cells);
@@ -173,11 +179,10 @@ struct VulkanKIFMM::Impl : VulkanSolver {
       clear(c, down);
       clear(c, scratch_a);
       barrier(c);
-      use(c, to_surface, s2m);
       Push push{};
       push.alpha = (float)OUTER;
       push.terms = between_rows;
-      dispatch(c, to_surface, push, 0, far_leaves.size() * op->surface);
+      run_passes(c, s2m, push, 0, far_leaves.size() * op->surface);
       barrier(c);
       for (const TermRange &r : s2m1) run_terms(c, s2m1_sets, r, false);
       barrier(c);
@@ -196,13 +201,11 @@ struct VulkanKIFMM::Impl : VulkanSolver {
                [](uint32_t level) { return std::ldexp(1.0, (int)level); }, cells);
 
     if (!lists.cells.empty()) {
-      const VkDescriptorSet p2l = bind(to_surface, {patch_table, patch_block_table, sources, points, down});
       record("P2L", [&](VkCommandBuffer c) {
-        use(c, to_surface, p2l);
         Push push{};
         push.alpha = (float)INNER;
         push.terms = between_cells;
-        dispatch(c, to_surface, push, far_leaves.size() * op->surface, patches.size() * op->surface);
+        run_passes(c, p2l, push, far_leaves.size() * op->surface, patches.size() * op->surface);
       });
     }
 
@@ -240,8 +243,8 @@ struct VulkanKIFMM::Impl : VulkanSolver {
 };
 
 VulkanKIFMM::VulkanKIFMM(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t m,
-                         bool accurate)
-    : impl(new Impl(x, n, ncrit, order, y, m, accurate)) {}
+                         bool accurate, const std::vector<size_t> &counts)
+    : impl(new Impl(x, n, ncrit, order, y, m, accurate, counts)) {}
 VulkanKIFMM::~VulkanKIFMM() = default;
 void VulkanKIFMM::solve(const double *q, double *F) { impl->solve(q, F); }
 double VulkanKIFMM::shortest_far() const { return impl->shortest; }

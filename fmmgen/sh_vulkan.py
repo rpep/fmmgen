@@ -127,7 +127,7 @@ def write_sh_vulkan(name, orders, out_dir, prefix="", source_order=0, field=True
     """Write the shaders and {name}_vulkan.h. planar: also those for the plane z = 0, or "in-plane"; half: if expansions
     there have only half of the entries. near_kernel: for P2P, if not 1/r. Returns the file names."""
     from .generator import in_plane_sources
-    from .kernel import _ops_P2P, _planar_ops, power_law
+    from .kernel import _ops_P2P_orders, _planar_ops, power_law
     from .vulkan import KernelShaders, m2l_text, shader_files
 
     if max(orders) > MAX_ORDER:
@@ -154,12 +154,12 @@ def write_sh_vulkan(name, orders, out_dir, prefix="", source_order=0, field=True
                "/* As the table of M2L: what turns M into the coefficients that it takes, and its results into L. */",
                f"static const double *const {prefix}fmmgen_vulkan_scales[][2] = {{",
                *(f"  {{{stem}_into, {stem}_out}}," for stem in stems), "};"]
-    ops = _ops_P2P(kernel, True, field, source_order, gradient=gradient)
+    orders = _ops_P2P_orders(kernel, True, field, source_order, gradient=gradient)
     if planar == "in-plane":
-        ops = in_plane_sources(ops, source_order)
+        orders = [in_plane_sources(ops, source_order) for ops in orders]
     degrees = output_derivatives(3, True, field, gradient)
-    shaders.add_p2p("full", ops, degrees)
+    shaders.add_p2p("full", orders, degrees)
     if planar:
-        shaders.add_p2p("planar", _planar_ops(ops, range(len(ops)), {}, coords[2]), degrees)
+        shaders.add_p2p("planar", [_planar_ops(ops, range(len(ops)), {}, coords[2]) for ops in orders], degrees)
     shaders.write(name, out_dir, prefix, scales)
     return shader_files(name, [operator for operator, _ in shaders.texts])

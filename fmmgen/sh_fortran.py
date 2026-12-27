@@ -11,7 +11,7 @@ import numpy as np
 
 from . import sh_math as sm
 from .printers import FortranStatementWriter
-from .utils import output_size, source_size
+from .utils import output_size, source_orders, source_size
 
 _ARRAY = re.compile(r"(\w+)\[(\d+)\]")
 _SOURCE = re.compile(r"(\w+)\[(\d+)\*u \+ (\d+)\]")
@@ -258,18 +258,12 @@ def _evaluation_terms(p, kind, field, gradient):
     return tuple(np.array(v) for v in zip(*terms))
 
 
-def _without_z(terms):
-    """The terms of S2M without those of the z component of a dipole."""
-    return tuple(v[terms[3] != 2] for v in terms)
-
-
-def _planar_bodies(p, trunc, source_order, gradient):
-    from .sh import _emit_terms
+def _planar_bodies(p, trunc, source_order, in_plane, gradient):
+    from .sh import _emit_terms, _s2m_terms
 
     degree = sm.degree_I_M2L(p, trunc)
-    S2M = sm.terms_S2M(p, source_order)
     return {"S2Mxy": _planar_solid("R", p, False) + _emit_terms(
-                _planar_terms(_without_z(S2M) if source_order else S2M, p, True, False), "M", "R", "S"),
+                _planar_terms(_s2m_terms(p, source_order, in_plane), p, True, False), "M", "R", "S"),
             "M2Mxy": _planar_solid("R", p, False) + _emit_terms(
                 _planar_terms(sm.terms_M2M(p), p, True, True), "Ms", "R", "M"),
             "M2Lxy": _planar_solid("I", degree, True) + _emit_terms(
@@ -316,18 +310,15 @@ def write_sh_fortran(name, orders, out_dir, m2l, trunc, source_order, field, gra
     """Write {name}.f90. half: whether the planar expansions leave out the entries that are 0. The other arguments are
     those of `sh.generate_sh_code`. Returns (path, names of the subroutines that are public)."""
     from .kernel import power_law
-    from .sh import (_ARGS, _any_p2p, _emit_rot_apply, _emit_solid, _emit_terms, _p2p_lines, rot_size,
-                     unrolled_function_bodies)
+    from .sh import (_ARGS, _any_p2p, _emit_rot_apply, _emit_solid, _emit_terms, _has_p2p_lines, _p2p_lines,
+                     rot_size, unrolled_function_bodies)
 
-    in_plane = planar == "in-plane" and source_order > 0
+    in_plane = planar == "in-plane" and source_order != 0
 
     top, code, stems = max(orders), [], ["S2M", "M2M", "M2L", "L2L", "L2P", "M2P", "M2Lplain", "M2Lrot"]
     args = {**_ARGS, "M2L": ("M", "L"), "M2Lrot": ("M", "L")}
     for p in orders:
-        bodies = unrolled_function_bodies(p, trunc, source_order, field)
-        if in_plane:
-            bodies[f"S2M_{p}"] = _emit_solid("R", p, False) + _emit_terms(
-                _without_z(sm.terms_S2M(p, source_order)), "M", "R", "S")
+        bodies = unrolled_function_bodies(p, trunc, source_order, field, in_plane)
         if gradient:
             bodies[f"L2P_{p}"] = _emit_solid("R", p, False) + _emit_terms(
                 _evaluation_terms(p, "L2P", True, True), "F", "R", "L")
@@ -353,7 +344,7 @@ def write_sh_fortran(name, orders, out_dir, m2l, trunc, source_order, field, gra
                     f"  call {'M2Lrot' if m2l == 'rotation' else 'M2Lplain'}_{p}(x, y, z, M, L)\n"
                     f"end subroutine M2L_{p}\n")
         if planar:
-            bodies = _planar_bodies(p, trunc, source_order, gradient) if half else {}
+            bodies = _planar_bodies(p, trunc, source_order, in_plane, gradient) if half else {}
             for stem in stems[:6]:
                 a, b = args[stem]
                 if half:
@@ -362,11 +353,12 @@ def write_sh_fortran(name, orders, out_dir, m2l, trunc, source_order, field, gra
                     code.append(f"subroutine {stem}xy_{p}(x, y, z, {a}, {b})\n  implicit none\n  {head}"
                                 f"real(wp), intent(in) :: {a}(*)\n  real(wp), intent(inout) :: {b}(*)\n"
                                 f"  call {stem}_{p}(x, y, 0.0d0, {a}, {b})\nend subroutine {stem}xy_{p}\n")
-    if near_kernel is None:
+    plain = near_kernel is None and _has_p2p_lines(source_order, in_plane, gradient)
+    if plain:
         lines, out = _p2p_lines(source_order, field, lambda i: f"S[{i}]", in_plane, gradient)
         code.append(_subroutine("P2P", "S", "F", lines + [f"F[{i}] += {e};" for i, e in enumerate(out)]))
         code.append(_batch(source_order, field, in_plane, gradient))
-    suffixes = [""]*(near_kernel is not None) + ["xy"]*bool(planar)
+    suffixes = [""]*(not plain) + ["xy"]*bool(planar)
     code += _any_p2p(near_kernel or power_law(1), "fortran", source_order, field, gradient, suffixes, in_plane, "")
     for stem in stems:
         code.append(_dispatch(stem, *args[stem], orders))
@@ -389,7 +381,7 @@ def write_sh_fortran(name, orders, out_dir, m2l, trunc, source_order, field, gra
         [f"{s}xy" for s in stems[:6]] + ["P2Pxy", "P2P_batchxy"] if planar else [])
     head = [f"module {name}", "  implicit none", "  private", "  integer, parameter, public :: wp = kind(1.0d0)",
             *(f"  integer, parameter, public :: FMMGEN_{label} = {value}" for label, value in (
-                ("MINORDER", min(orders)), ("MAXORDER", top + 1), ("SOURCEORDER", source_order),
+                ("MINORDER", min(orders)), ("MAXORDER", top + 1), ("SOURCEORDER", source_orders(source_order)[0]),
                 ("SOURCESIZE", source_size(source_order, planar)),
                 ("OUTPUTSIZE", output_size(3, True, field, gradient)))),
             flag("SPHERICAL", True), flag("COMPRESSED", False), flag("PLANAR", bool(planar)),

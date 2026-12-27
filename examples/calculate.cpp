@@ -22,13 +22,20 @@ static inline double zc(const std::array<double, D> &centre) {
 // caller already has, exactly as every other operator call in this file
 // does via zc<D>()/Tree::body_z_zero, and is what every call site used
 // unconditionally before this existed.
+#ifndef FMMGEN_P2P_KINDS
+#define FMMGEN_P2P_KINDS P2P_batch   // sources of a single order
+#define FMMGEN_P2PXY_KINDS P2P_batchxy
+#endif
+
 #if defined FMMGEN_DIM && FMMGEN_DIM == 2
 // A two-dimensional kernel has no z arguments, and no planar operators apart from its own.
 template <int D>
 static inline void p2p_batch_dispatch(double tx, double ty, double,
                                       const double *bx, const double *by, const double *,
-                                      const double *bS, size_t begin, size_t end, double *F) {
-  P2P_batch(tx, ty, bx, by, bS, begin, end, F);
+                                      const double *bS, size_t begin, size_t end, double *F, int kind = -1) {
+  if (kind < 0) return P2P_batch(tx, ty, bx, by, bS, begin, end, F);
+  static constexpr decltype(&P2P_batch) one[] = {FMMGEN_P2P_KINDS};
+  one[kind](tx, ty, bx, by, bS, begin, end, F);
 }
 #elif defined FMMGEN_PLANAR
 // Only the Laplace generator leaves the z arguments out; the others keep, and ignore, them.
@@ -45,22 +52,30 @@ static inline void planar_batch(void (*batch)(double, double, double, const doub
   batch(tx, ty, 0.0, bx, by, bz, bS, begin, end, F);
 }
 
+//! kind: which of its source orders the sources have the numbers of, or -1 for all.
 template <int D>
 static inline void p2p_batch_dispatch(double tx, double ty, double tz,
                                       const double *bx, const double *by, const double *bz,
-                                      const double *bS, size_t begin, size_t end, double *F) {
+                                      const double *bS, size_t begin, size_t end, double *F, int kind = -1) {
   if constexpr (D == 2) {
-    planar_batch(P2P_batchxy, tx, ty, bx, by, bz, bS, begin, end, F);
+    if (kind < 0) return planar_batch(P2P_batchxy, tx, ty, bx, by, bz, bS, begin, end, F);
+    static constexpr decltype(&P2P_batchxy) one[] = {FMMGEN_P2PXY_KINDS};
+    planar_batch(one[kind], tx, ty, bx, by, bz, bS, begin, end, F);
   } else {
-    P2P_batch(tx, ty, tz, bx, by, bz, bS, begin, end, F);
+    if (kind < 0) return P2P_batch(tx, ty, tz, bx, by, bz, bS, begin, end, F);
+    static constexpr decltype(&P2P_batch) one[] = {FMMGEN_P2P_KINDS};
+    one[kind](tx, ty, tz, bx, by, bz, bS, begin, end, F);
   }
 }
 #else
+//! kind: which of its source orders the sources have the numbers of, or -1 for all.
 template <int D>
 static inline void p2p_batch_dispatch(double tx, double ty, double tz,
                                       const double *bx, const double *by, const double *bz,
-                                      const double *bS, size_t begin, size_t end, double *F) {
-  P2P_batch(tx, ty, tz, bx, by, bz, bS, begin, end, F);
+                                      const double *bS, size_t begin, size_t end, double *F, int kind = -1) {
+  if (kind < 0) return P2P_batch(tx, ty, tz, bx, by, bz, bS, begin, end, F);
+  static constexpr decltype(&P2P_batch) one[] = {FMMGEN_P2P_KINDS};
+  one[kind](tx, ty, tz, bx, by, bz, bS, begin, end, F);
 }
 #endif
 
@@ -68,17 +83,26 @@ static inline void p2p_batch_dispatch(double tx, double ty, double tz,
 template <int D>
 static inline void p2p_apart(double tx, double ty, double tz,
                              const double *bx, const double *by, const double *bz,
-                             const double *bS, size_t begin, size_t end, double *F) {
+                             const double *bS, size_t begin, size_t end, double *F, int kind = -1) {
   int coincident = 0;
   #pragma omp simd reduction(+:coincident)
   for (size_t j = begin; j < end; j++) coincident += (bx[j] == tx) & (by[j] == ty) & (bz[j] == tz);
   for (size_t j = begin; coincident && j < end; j++) {
     if (bx[j] != tx || by[j] != ty || bz[j] != tz) continue;
-    p2p_batch_dispatch<D>(tx, ty, tz, bx, by, bz, bS, begin, j, F);
+    p2p_batch_dispatch<D>(tx, ty, tz, bx, by, bz, bS, begin, j, F, kind);
     begin = j + 1;
     coincident--;
   }
-  p2p_batch_dispatch<D>(tx, ty, tz, bx, by, bz, bS, begin, end, F);
+  p2p_batch_dispatch<D>(tx, ty, tz, bx, by, bz, bS, begin, end, F, kind);
+}
+
+//! The same for the sources [begin, end) of leaf B, each order of them in turn if they are of several kinds.
+template <int D>
+static inline void p2p_leaf(double tx, double ty, double tz, const double *bx, const double *by, const double *bz,
+                            const double *bS, const SourceKinds &kinds, size_t B, size_t begin, size_t end, double *F) {
+  if (!kinds.count) return p2p_apart<D>(tx, ty, tz, bx, by, bz, bS, begin, end, F);
+  for (size_t k = 0; k < kinds.count; k++)
+    p2p_apart<D>(tx, ty, tz, bx, by, bz, bS, kinds.begin(B, k), kinds.begin(B, k + 1), F, (int)k);
 }
 
 template <int D>
@@ -313,7 +337,7 @@ template <int D>
 void evaluate_P2P_lazy(std::vector<Cell<D>> &cells,
                        const double *tx, const double *ty, const double *tz, bool separate,
                        const double *bx, const double *by, const double *bz,
-                       const double *body_S,
+                       const double *body_S, const SourceKinds &kinds,
                        std::vector<Interaction> &P2P_list,
                        std::vector<size_t> &P2P_group, double *F) {
    // Grouped by target, so the owning thread is the sole writer of F for that
@@ -343,7 +367,7 @@ void evaluate_P2P_lazy(std::vector<Cell<D>> &cells,
                // semantics exactly. Masking on r2 > 0 instead would also drop
                // coincident-but-distinct particles, a silent behaviour change.
                if (separate) {
-                   p2p_apart<D>(tx[t], ty[t], tz[t], bx, by, bz, body_S, bo, bo+bn, Fl);
+                   p2p_leaf<D>(tx[t], ty[t], tz[t], bx, by, bz, body_S, kinds, B, bo, bo+bn, Fl);
                } else if (t >= bo && t < bo + bn) {
                    p2p_batch_dispatch<D>(bx[t], by[t], bz[t], bx, by, bz, body_S, bo, t, Fl);
                    p2p_batch_dispatch<D>(bx[t], by[t], bz[t], bx, by, bz, body_S, t+1, bo+bn, Fl);
@@ -422,7 +446,7 @@ void evaluate_direct(const double *tx, const double *ty, const double *tz, size_
 template <int D>
 void evaluate_M2P_and_P2P(const double *tx, const double *ty, const double *tz, bool separate,
   const double *bx, const double *by, const double *bz,
-  const double *bS, unsigned int p, size_t m,
+  const double *bS, const SourceKinds &kinds, unsigned int p, size_t m,
   std::vector<Cell<D>> &cells, double *F, unsigned int n_crit, double theta,
   unsigned int exporder) {
   // For Morton-ordered target m, start at cell p.
@@ -438,7 +462,7 @@ void evaluate_M2P_and_P2P(const double *tx, const double *ty, const double *tz, 
         // Squared form of  cells[c].r > theta * r,  as in the FMM criterion.
         const double r2 = dx*dx + dy*dy + dz*dz;
         if (cells[c].r * cells[c].r > theta * theta * r2) {
-            evaluate_M2P_and_P2P<D>(tx, ty, tz, separate, bx, by, bz, bS, c, m, cells, F, n_crit, theta, exporder);
+            evaluate_M2P_and_P2P<D>(tx, ty, tz, separate, bx, by, bz, bS, kinds, c, m, cells, F, n_crit, theta, exporder);
         }
         else {
             fmm->m2p(dx, dy, dz, cells[c].M, &F[FMMGEN_OUTPUTSIZE*m], exporder);
@@ -452,7 +476,7 @@ void evaluate_M2P_and_P2P(const double *tx, const double *ty, const double *tz, 
     const size_t o = cells[p].body_offset, n = cells[p].nsource;
     double *const Fl = &F[FMMGEN_OUTPUTSIZE*m];
     if (separate) {
-      p2p_apart<D>(tx[m], ty[m], tz[m], bx, by, bz, bS, o, o+n, Fl);
+      p2p_leaf<D>(tx[m], ty[m], tz[m], bx, by, bz, bS, kinds, p, o, o+n, Fl);
     } else if (m >= o && m < o + n) {
       if (m > o)         p2p_batch_dispatch<D>(bx[m], by[m], bz[m], bx, by, bz, bS, o, m, Fl);
       if (m + 1 < o + n) p2p_batch_dispatch<D>(bx[m], by[m], bz[m], bx, by, bz, bS, m+1, o+n, Fl);
@@ -480,7 +504,7 @@ template void interact_dehnen_lazy<2>(const size_t, const size_t, const std::vec
 template void interact_dehnen_lazy<3>(const size_t, const size_t, const std::vector<Cell<3>> &, const std::vector<Particle<3>> &, const double, const size_t, const size_t, std::vector<Interaction> &, std::vector<Interaction> &);
 template void evaluate_M2L_lazy<2>(std::vector<Cell<2>> &, std::vector<Interaction> &, std::vector<size_t> &, size_t);
 template void evaluate_M2L_lazy<3>(std::vector<Cell<3>> &, std::vector<Interaction> &, std::vector<size_t> &, size_t);
-template void evaluate_P2P_lazy<2>(std::vector<Cell<2>> &, const double *, const double *, const double *, bool, const double *, const double *, const double *, const double *, std::vector<Interaction> &, std::vector<size_t> &, double *);
-template void evaluate_P2P_lazy<3>(std::vector<Cell<3>> &, const double *, const double *, const double *, bool, const double *, const double *, const double *, const double *, std::vector<Interaction> &, std::vector<size_t> &, double *);
-template void evaluate_M2P_and_P2P<2>(const double *, const double *, const double *, bool, const double *, const double *, const double *, const double *, unsigned int, size_t, std::vector<Cell<2>> &, double *, unsigned int, double, unsigned int);
-template void evaluate_M2P_and_P2P<3>(const double *, const double *, const double *, bool, const double *, const double *, const double *, const double *, unsigned int, size_t, std::vector<Cell<3>> &, double *, unsigned int, double, unsigned int);
+template void evaluate_P2P_lazy<2>(std::vector<Cell<2>> &, const double *, const double *, const double *, bool, const double *, const double *, const double *, const double *, const SourceKinds &, std::vector<Interaction> &, std::vector<size_t> &, double *);
+template void evaluate_P2P_lazy<3>(std::vector<Cell<3>> &, const double *, const double *, const double *, bool, const double *, const double *, const double *, const double *, const SourceKinds &, std::vector<Interaction> &, std::vector<size_t> &, double *);
+template void evaluate_M2P_and_P2P<2>(const double *, const double *, const double *, bool, const double *, const double *, const double *, const double *, const SourceKinds &, unsigned int, size_t, std::vector<Cell<2>> &, double *, unsigned int, double, unsigned int);
+template void evaluate_M2P_and_P2P<3>(const double *, const double *, const double *, bool, const double *, const double *, const double *, const double *, const SourceKinds &, unsigned int, size_t, std::vector<Cell<3>> &, double *, unsigned int, double, unsigned int);

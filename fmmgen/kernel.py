@@ -57,7 +57,8 @@ from sympy.matrices.expressions.matexpr import MatrixElement
 from .generator import in_plane_sources
 from .bessel import NUMPY, besselK0, besselK1, needed, rewrite
 from .printers import FunctionPrinter
-from .utils import GCC_15, check_planar, output_derivatives, output_size, source_size
+from .utils import (GCC_15, batch_kinds, batch_kinds_macro, check_planar, output_derivatives, output_size,
+                    source_degrees_macro, source_orders, source_size)
 
 __all__ = ["Kernel", "generate_kernel_code", "multi_indices", "Dref", "derivative_layers",
            "numeric_derivative_tensor", "power_law", "lennard_jones", "morse", "buckingham", "ewald_real",
@@ -610,8 +611,19 @@ def shell_indices(dim, s):
     return source_indices(dim, s, s)
 
 
+def source_numbers(source_order, dim=3):
+    """The derivative (nx, ny, nz) that each number of a source multiplies, in the order of the numbers."""
+    return [n for s in source_orders(source_order) for n in (lambda d: sorted(d, key=d.get))(shell_indices(dim, s))]
+
+
+def _source_shell(dim, s):
+    """{m: index} of the numbers of a source of order s, or of several orders one after another."""
+    ms = [m for o in source_orders(s) for m in shell_indices(dim, o)]
+    return {m: i for i, m in enumerate(ms)}
+
+
 def _ops_S2M(dim, vars_, p, s=0, nch=1):
-    J, sh = source_indices(dim, p, s), shell_indices(dim, s)
+    J, sh = source_indices(dim, p, source_orders(s)[0]), _source_shell(dim, s)
     S = sp.MatrixSymbol("S", len(sh) * nch, 1)
     out = []
     for c in range(nch):
@@ -742,8 +754,26 @@ def near_field(kernel, near_kernel):
     return near_kernel
 
 
+def _ops_P2P_orders(kernel, potential, field, s, nch=1, variables=None, gradient=False):
+    """[operators of each order in s], whose sum is what a source with all of them does."""
+    size, first, out = len(_source_shell(kernel.dim, s)), 0, []
+    S = sp.MatrixSymbol("S", size * nch, 1)
+    for o in source_orders(s):
+        n = len(shell_indices(kernel.dim, o))
+        own = sp.MatrixSymbol("S", n * nch, 1)
+        rep = {own[c * n + i]: S[c * size + first + i] for c in range(nch) for i in range(n)}
+        ops = _ops_P2P(kernel, potential, field, o, nch, variables, gradient)
+        out.append(ops if n == size else [sp.sympify(e).xreplace(rep) for e in ops])
+        first += n
+    return out
+
+
 def _ops_P2P(kernel, potential, field, s=0, nch=1, variables=None, gradient=False):
     """variables: what to write the operators in, by default the kernel's own variables."""
+    if len(source_orders(s)) > 1:
+        orders = _ops_P2P_orders(kernel, potential, field, s, nch, variables, gradient)
+        return [sum(e, sp.Integer(0)) for e in zip(*orders)]
+    s = source_orders(s)[0]
     if variables is not None and tuple(variables) != tuple(kernel.variables):
         rep = dict(zip(kernel.variables, variables))
         return [sp.sympify(e).xreplace(rep) for e in _ops_P2P(kernel, potential, field, s, nch, gradient=gradient)]
@@ -821,11 +851,12 @@ def _planar_keep(dim, p, s, nch, field, in_plane=False, even=True, gradient=Fals
     """Global indices of the multipole and local entries kept by the planar variants (channel-major).
 
     in_plane: moments are in the plane too. even: the kernel is even in z, so that their field also is."""
+    s, highest = source_orders(s)[0], source_orders(s)[-1]
     J, idx = source_indices(dim, p, s), multi_indices(dim, p - s)
     even = in_plane and even
     zmax = 2 if gradient else 1 if field and not even else 0
     keep_m = [c * len(J) + j for c in range(nch) for n, j in sorted(J.items(), key=lambda t: t[1])
-              if n[-1] <= (0 if in_plane else s)]
+              if n[-1] <= (0 if in_plane else highest)]
     keep_l = [c * len(idx) + i for c in range(nch) for n, i in sorted(idx.items(), key=lambda t: t[1])
               if n[-1] <= zmax and not (even and n[-1] % 2)]
     return keep_m, keep_l
@@ -954,7 +985,7 @@ def generate_kernel_code(
     uses 64, enough for every library kernel at the orders that are practical to
     generate; 0 keeps every pow() call.
 
-    source_order s (0 charges, 1 dipoles, 2 quadrupoles, ...): a source has
+    source_order s (0 charges, 1 dipoles, 2 quadrupoles, ..., or several such as (0, 1)): a source has
     shell = C(s+d-1, d-1) coefficients S_m, |m| = s, and potential
     sum_m S_m d^m G(x - y). The multipole array holds s <= |n| <= p and the local
     array |n| <= p - s, exactly as in the Laplace source_order path.
@@ -1004,14 +1035,16 @@ def generate_kernel_code(
     cuda = check_targets(targets, language)
     if split and language == "fortran":
         raise NotImplementedError("split is only supported for C/C++ output (not for fortran)")
-    s, nch = source_order, nchannels
+    # Several source orders share the arrays of the lowest: only S2M and P2P differ.
+    all_s, nch = source_order, nchannels
+    s, highest = source_orders(all_s)[0], source_orders(all_s)[-1]
     dim, vars_ = kernel.dim, kernel.variables
     if "vulkan" in targets and (dim == 1 or nch != 1):
         raise NotImplementedError("the 'vulkan' target supports two- and three-dimensional kernels with one channel")
-    orders = list(orders) if orders is not None else list(range(s + 1 + gradient, order + 1))
-    if min(orders) < s:
+    orders = list(orders) if orders is not None else list(range(highest + 1 + gradient, order + 1))
+    if min(orders) < highest:
         raise ValueError("every order must be >= source_order")
-    shell = source_size(s, planar) if in_plane else len(shell_indices(dim, s))
+    shell = source_size(all_s, planar, dim)
     even = kernel.profile is not None
     order = max(orders)
     start = min(orders)
@@ -1023,7 +1056,7 @@ def generate_kernel_code(
         from . import vulkan
 
         vulkan.check_vectors(vectors)
-        shaders = vulkan.KernelShaders(near, vars_, s, shell, debug=not CSE, vectors=vectors)
+        shaders = vulkan.KernelShaders(near, vars_, all_s, shell, debug=not CSE, vectors=vectors)
     header, chunks = "", []  # chunks: (function name, code)
     if report is None:
         report = {}
@@ -1049,7 +1082,7 @@ def generate_kernel_code(
         Lq = sp.MatrixSymbol("L", nl * nch, 1)
         Ssym = sp.MatrixSymbol("S", shell * nch, 1)
         if planar:
-            keep_m, keep_l = _planar_keep(dim, q, s, nch, field, in_plane, even, gradient)
+            keep_m, keep_l = _planar_keep(dim, q, all_s, nch, field, in_plane, even, gradient)
             Mxy, Lxy = sp.MatrixSymbol("M", len(keep_m), 1), sp.MatrixSymbol("L", len(keep_l), 1)
             all_rows = None  # outputs F keep every row
             in_m, in_l = {"M": (nm * nch, keep_m)}, {"L": (nl * nch, keep_l)}
@@ -1063,9 +1096,9 @@ def generate_kernel_code(
                 emit(f"{opname}xy_{q}", lhs, ops_xy, inputs, internal=arrays)
 
         if "S2M" in operators:
-            ops = _ops_S2M(dim, vars_, q, s, nch)
+            ops = _ops_S2M(dim, vars_, q, all_s, nch)
             if in_plane:
-                ops = in_plane_sources(ops, s, nch)
+                ops = in_plane_sources(ops, all_s, nch)
             emit(f"S2M_{q}", "M", ops, coords + [Ssym])
             if planar:
                 planar_emit("S2M", "M", ops, keep_m, {}, coords + [Ssym])
@@ -1109,14 +1142,21 @@ def generate_kernel_code(
                 planar_emit("M2P", "F", ops, all_rows, in_m, coords + [Mxy], Dt)
 
     if "P2P" in operators:
-        P2P = _ops_P2P(near, potential, field, s, nch, vars_, gradient)
+        P2P_orders = _ops_P2P_orders(near, potential, field, all_s, nch, vars_, gradient)
         if in_plane:
-            P2P = in_plane_sources(P2P, s, nch)
+            P2P_orders = [in_plane_sources(ops, all_s, nch) for ops in P2P_orders]
+        P2P = [sum(e, sp.Integer(0)) for e in zip(*P2P_orders)] if len(P2P_orders) > 1 else P2P_orders[0]
         emit("P2P", "F", P2P, coords + [sp.MatrixSymbol("S", shell * nch, 1)])
         head, code, _ = p.generate_batch(prefix + "P2P_batch", "F", sp.Matrix(P2P), [str(v) for v in vars_],
                                          shell * nch)
         header += head
         chunks.append((prefix + "P2P_batch", (_dedupe_R(code) if language != "fortran" else code) + "\n"))
+        kinds = batch_kinds(all_s).values() if language != "fortran" else ()
+        for suffix, ops in zip(kinds, P2P_orders):   # for sources that only have the numbers of one order
+            head, code, _ = p.generate_batch(prefix + "P2P_batch" + suffix, "F", sp.Matrix(ops),
+                                             [str(v) for v in vars_], shell * nch)
+            header += head
+            chunks.append((prefix + "P2P_batch" + suffix, _dedupe_R(code) + "\n"))
         if planar:
             P2P_xy = _planar_ops(P2P, range(len(P2P)), {}, zsym)
             emit("P2Pxy", "F", P2P_xy, coords + [sp.MatrixSymbol("S", shell * nch, 1)])
@@ -1124,12 +1164,18 @@ def generate_kernel_code(
                                              [str(v) for v in vars_], shell * nch)
             header += head
             chunks.append((prefix + "P2P_batchxy", (_dedupe_R(code) if language != "fortran" else code) + "\n"))
+            for suffix, ops in zip(kinds, P2P_orders):
+                head, code, _ = p.generate_batch(prefix + "P2P_batchxy" + suffix, "F",
+                                                 sp.Matrix(_planar_ops(ops, range(len(ops)), {}, zsym)),
+                                                 [str(v) for v in vars_], shell * nch)
+                header += head
+                chunks.append((prefix + "P2P_batchxy" + suffix, _dedupe_R(code) + "\n"))
 
         if shaders:
             degrees = output_derivatives(dim, potential, field, gradient)
-            shaders.add_p2p("full", P2P, degrees)
+            shaders.add_p2p("full", P2P_orders, degrees)
             if planar:
-                shaders.add_p2p("planar", P2P_xy, degrees)
+                shaders.add_p2p("planar", [_planar_ops(e, range(len(e)), {}, zsym) for e in P2P_orders], degrees)
 
     if shaders:
         shaders.write(name, src_dir or include_dir or ".", prefix)
@@ -1137,7 +1183,7 @@ def generate_kernel_code(
     osize = output_size(dim, potential, field, gradient) * nch
     planar_tables = None
     if planar:  # indexed by order 0..order; 0 where the order is below the source order
-        sizes = [planar_sizes(dim, o, s, nch, field, in_plane, even, gradient) if o >= s else (0, 0)
+        sizes = [planar_sizes(dim, o, all_s, nch, field, in_plane, even, gradient) if o >= highest else (0, 0)
                  for o in range(order + 1)]
         planar_tables = ([a for a, _ in sizes], [b for _, b in sizes])
 
@@ -1163,6 +1209,9 @@ def generate_kernel_code(
         m = "FMMGEN_" + (prefix.upper().rstrip("_") + "_" if prefix else "")
         f.write(f"#define {m}MINORDER {start}\n#define {m}MAXORDER {order + 1}\n")
         f.write(f"#define {m}DIM {dim}\n#define {m}SOURCEORDER {s}\n#define {m}NCHANNELS {nch}\n")
+        f.write(source_degrees_macro(m, all_s, planar, dim))
+        if "P2P" in operators:
+            f.write(batch_kinds_macro(m, prefix, all_s, planar))
         f.write(f"#define {m}SOURCESIZE {shell * nch * vectors}\n#define {m}OUTPUTSIZE {osize * vectors}\n")
         if vectors > 1:
             f.write(p.vector_declaration())

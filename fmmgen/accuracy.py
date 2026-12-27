@@ -128,6 +128,7 @@ def compare(positions, sources, *, samples=1000, seed=0, repeats=3, **settings):
             continue
         start = time.perf_counter()
         tree = fmm.build(positions, **build)
+        tree._prepare(sources)
         built = time.perf_counter() - start
         times = []
         for _ in range(repeats):

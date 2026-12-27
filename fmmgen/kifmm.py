@@ -34,7 +34,7 @@ import re
 
 import sympy as sp
 
-from .kernel import _ops_P2P, near_field, shell_indices
+from .kernel import _ops_P2P, near_field, shell_indices, source_numbers, source_orders
 from .printers import CCodePrinter, GLSLCodePrinter, lanes
 from .utils import GCC_15, coefficients
 from . import vulkan
@@ -104,11 +104,21 @@ def _statements(exprs, names, printer, kind):
 
 
 def _source_exprs(kernel, source_order, gradient=False):
+    """The potential and field of one source, as `_order_exprs` gives them, summed over its orders. If there are
+    several, those of a source with only the numbers of the first follow, then of the second, and so on."""
+    parts, first, each = len(_scaled(kernel)[0]), 0, []
+    for s in source_orders(source_order):
+        each.append(_order_exprs(kernel, s, first, gradient))
+        first += len(shell_indices(3, s)) * parts
+    return [[sum(e[1:], e[0]) for e in zip(*each)], *each] if len(each) > 1 else each
+
+
+def _order_exprs(kernel, source_order, first, gradient=False):
     """Potential and field of one source, for the kernel s G(s r): four expressions, or eight with every real
     part followed by its imaginary part for a complex kernel. With `gradient` that of the field follows: xx, xy,
     xz, yy, yz and zz.
 
-    The numbers S[i] of a source multiply the derivatives D_m G, |m| = source_order, as in the Cartesian
+    The numbers S[first + i] of a source multiply the derivatives D_m G, |m| = source_order, as in the Cartesian
     operators. With f_0 = G and f_(k+1) = f_k' / r, those are sums of polynomials P_k(x) f_k. To stay within
     the range of a float for close pairs, they are written in terms of the direction e = x / r and
     h_k = r^(2k) f_k, which like the kernel is about 1/r, times a power of u = 1/r."""
@@ -125,7 +135,7 @@ def _source_exprs(kernel, source_order, gradient=False):
     def contract(part):
         total = [sp.Integer(0)] * (source_order + 1)
         for m, i in shell:
-            term = [sp.Symbol(f"S[{parts * i + part}]")]
+            term = [sp.Symbol(f"S[{first + parts * i + part}]")]
             for d in range(3):
                 for _ in range(m[d]):
                     term = differentiate(term, d)
@@ -166,22 +176,52 @@ def _with_phases(exprs, printer):
 
 
 def _glsl_sources(kernel, source_order, gradient=False):
-    if source_order == 0:
+    if source_orders(source_order) == (0,):
         return _CHARGES
-    printer = GLSLCodePrinter(minpow=64)
-    lines, exprs = _with_phases([_reciprocal(e) for e in _source_exprs(kernel, source_order, gradient)], printer)
-    parts = len(_scaled(kernel)[0])
-    names = [f"total[{i}]" for i in range(len(exprs))]
-    return (_MULTIPOLES.replace("@NUMBERS@", str(len(shell_indices(3, source_order)) * parts))
-            .replace("@POTENTIAL@", "\n".join(lines + _statements(exprs[:parts], names, printer, "float")))
-            .replace("@FIELD@", "\n".join(lines + _statements(exprs, names, printer, "float"))))
+    printer, bodies, parts = GLSLCodePrinter(minpow=64), [], len(_scaled(kernel)[0])
+    for kind in _source_exprs(kernel, source_order, gradient):
+        lines, exprs = _with_phases([_reciprocal(e) for e in kind], printer)
+        names = [f"total[{i}]" for i in range(len(exprs))]
+        bodies.append(dict(POTENTIAL="\n".join(lines + _statements(exprs[:parts], names, printer, "float")),
+                           FIELD="\n".join(lines + _statements(exprs, names, printer, "float"))))
+    text = _MULTIPOLES.replace("@NUMBERS@", str(len(source_numbers(source_order)) * parts))
+    return each_kind(text, "VALUE sourcePotential(", bodies)
+
+
+_MODE = "layout(constant_id = 1) const uint MODE = 0u;\n"
+
+
+def each_kind(text, start, bodies):
+    """GLSL functions sourcePotential and sourceField: the template `text`, from `start`, with each of `bodies` filled
+    in. If there are several, the first is for a source with the numbers of several orders, and the others for
+    one with those of only one; the constant MODE says which to call."""
+    split = text.index(start)
+    head, functions, out = text[:split], text[split:], []
+    for i, body in enumerate(bodies):
+        one = functions
+        for name, code in body.items():
+            one = one.replace(f"@{name}@", code)
+        if len(bodies) > 1:
+            one = one.replace("sourcePotential(", f"sourcePotential{i}(").replace("sourceField(", f"sourceField{i}(")
+        out.append(one)
+    if len(bodies) > 1:
+        head += _MODE + "const uint KIND = MODE >> 2u;\n\n"
+        for kind, name in (("VALUE", "sourcePotential"), ("FIELD", "sourceField")):
+            choices = "".join(f"  if (KIND == {i}u) return {name}{i}(d, q);\n" for i in range(1, len(bodies)))
+            out.append(f"{kind} {name}(vec3 d, Source q) {{\n{choices}  return {name}0(d, q);\n}}\n\n")
+    return head + "".join(out)
+
+
+def direct_sums(source_order):
+    """The P2P shader after the functions for the kernel and the sources."""
+    return _P2P.replace(_MODE, "") if len(source_orders(source_order)) > 1 else _P2P
 
 
 def _glsl_coefficients(kernel, source_order):
     """Functions for what each number of a source is multiplied by: in its potential, and in the field too."""
     parts = len(_scaled(kernel)[0])
-    n = len(shell_indices(3, source_order)) * parts
-    if source_order == 0:
+    n = len(source_numbers(source_order)) * parts
+    if source_orders(source_order) == (0,):
         value = ["g[0] = value;"] if parts == 1 else ["g[0] = value.x; g[1] = value.y;"]
         field = [f"g[{1 + d}] = d.{c} * slope;" if parts == 1 else
                  f"g[{2 + 2 * d}] = d.{c} * slope.x; g[{3 + 2 * d}] = d.{c} * slope.y;" for d, c in enumerate("xyz")]
@@ -189,7 +229,7 @@ def _glsl_coefficients(kernel, source_order):
                   ["  VALUE value, slope;", "  kernelBoth(r, u, value, slope);", *(f"  {v}" for v in value + field)]]
     else:
         printer = GLSLCodePrinter(minpow=64)
-        lines, exprs = _with_phases([_reciprocal(e) for e in _source_exprs(kernel, source_order)], printer)
+        lines, exprs = _with_phases([_reciprocal(e) for e in _source_exprs(kernel, source_order)[0]], printer)
         rows = coefficients(exprs, [sp.Symbol(f"S[{i}]") for i in range(n)])
         # An imaginary source gives i times what a real one does.
         flat = [rows[parts * row + c][m] for row in range(4) for m in range(0, n, parts) for c in range(parts)]
@@ -282,15 +322,26 @@ def vectorisable(code):
 
 
 def _c_sources(kernel, source_order, gradient=False):
-    exprs = _source_exprs(kernel, source_order, gradient)
-    body = "\n".join(_statements([_reciprocal(e) for e in exprs], [f"out[{i}]" for i in range(len(exprs))],
-                                 CCodePrinter(minpow=64), "double"))
+    kinds, out = _source_exprs(kernel, source_order, gradient), []
     what = "Potential, field and its gradient" if gradient else "Potential and field"
-    return (f"/* {what} at (x, y, z), r from a source, for the kernel s G(s r). */\n"
-            "static inline void fmmgen_kifmm_source(double x, double y, double z, double r, double s,\n"
-            "                                       const double *S, double *out) {\n"
-            f"  const double u = 1.0 / r, ex = x*u, ey = y*u, ez = z*u;\n{body}\n"
-            "  (void)s; (void)ex; (void)ey; (void)ez;\n}\n")
+    for kind, exprs in enumerate(kinds):
+        body = "\n".join(_statements([_reciprocal(e) for e in exprs], [f"out[{i}]" for i in range(len(exprs))],
+                                     CCodePrinter(minpow=64), "double"))
+        out.append(f"/* {what} at (x, y, z), r from a source, for the kernel s G(s r). */\n"
+                   f"static inline void fmmgen_kifmm_source{kind or ''}(double x, double y, double z, double r, "
+                   "double s,\n"
+                   "                                       const double *S, double *out) {\n"
+                   f"  const double u = 1.0 / r, ex = x*u, ey = y*u, ez = z*u;\n{body}\n"
+                   "  (void)s; (void)ex; (void)ey; (void)ez;\n}\n")
+    if len(kinds) > 1:
+        cases = "".join(f"  if (kind == {k}) fmmgen_kifmm_source{k}(x, y, z, r, s, S, out);\n  else "
+                        for k in range(1, len(kinds)))
+        out.append(f"#define FMMGEN_KIFMM_KINDS {len(kinds) - 1}\n"
+                   "/* kind: 0 for a source with all of the numbers, k for one with those of the k-th order. */\n"
+                   "static inline void fmmgen_kifmm_source_of(int kind, double x, double y, double z, double r,\n"
+                   "                                          double s, const double *S, double *out) {\n"
+                   f"{cases}fmmgen_kifmm_source(x, y, z, r, s, S, out);\n}}\n")
+    return "".join(out)
 
 
 def coefficient_names(exprs):
@@ -301,9 +352,9 @@ def coefficient_names(exprs):
 
 def _c_coefficients(kernel, source_order):
     parts = len(_scaled(kernel)[0])
-    n = len(shell_indices(3, source_order)) * parts
+    n = len(source_numbers(source_order)) * parts
     # An imaginary source gives i times what a real one does.
-    rows = coefficients(_source_exprs(kernel, source_order), [sp.Symbol(f"S[{i}]") for i in range(n)])
+    rows = coefficients(_source_exprs(kernel, source_order)[0], [sp.Symbol(f"S[{i}]") for i in range(n)])
     exprs = [_reciprocal(rows[parts * row + c][m])
              for row in range(4) for m in range(0, n, parts) for c in range(parts)]
     names = [f"  {n}" for n in coefficient_names(exprs)]
@@ -355,7 +406,7 @@ def _shaders(kernel, p, source_order, gradient=False, vectors=1):
     head = "\n".join(head) + "\n" + _COMMON
     particles, m2l = head + _glsl_kernel(kernel, gradient), head + _M2L_COMMON
     if vectors > 1:
-        numbers = len(shell_indices(3, source_order)) * components
+        numbers = len(source_numbers(source_order)) * components
         sources = particles + _glsl_coefficients(kernel, source_order)
         if not p:
             return {"P2P": for_sets(sources + _several(_P2P_SETS, vectors, numbers, components), vectors)}
@@ -366,7 +417,7 @@ def _shaders(kernel, p, source_order, gradient=False, vectors=1):
                 "translate": head + _several(_TRANSLATE_SETS, vectors, numbers, components)}
     sources = particles + _glsl_sources(kernel, source_order, gradient)
     if not p:
-        return {"P2P": sources + _P2P}
+        return {"P2P": sources + direct_sums(source_order)}
     return {"P2S": sources + _P2S, "S2P": particles + _S2P, "translate": head + _TRANSLATE,
             "forward": m2l + _FORWARD, "product": m2l + _PRODUCT, "inverse": m2l + _INVERSE}
 
@@ -434,8 +485,11 @@ def write_kifmm(kernel, name, orders, out_dir, targets=("cpu",), source_order=0,
     out = [f"#ifndef {guard}", f"#define {guard}", "/* Generated by fmmgen: see fmmgen/kifmm.py. */",
            "#include <math.h>", "#include <stddef.h>", "#include <stdint.h>", "#include <string.h>", GCC_15,
            f"#define FMMGEN_KIFMM_COMPONENTS {len(_scaled(kernel)[0])}  /* 1 for a real kernel, 2 for a complex one */",
-           f"#define FMMGEN_KIFMM_SOURCES {len(shell_indices(3, source_order))}  /* values per source */",
-           f"#define FMMGEN_KIFMM_SOURCE_ORDER {source_order}",
+           f"#define FMMGEN_KIFMM_SOURCES {len(source_numbers(source_order))}  /* values per source */",
+           f"#define FMMGEN_KIFMM_SOURCE_ORDER {source_orders(source_order)[0]}  /* the lowest */",
+           "/* The order of the derivative of the kernel that each value of a source multiplies. */",
+           "static const int fmmgen_kifmm_source_orders[] = {"
+           + ", ".join(str(sum(n)) for n in source_numbers(source_order)) + "};",
            f"#define FMMGEN_KIFMM_OUTPUTS {10 if gradient else 4}  /* potential, field, and maybe its gradient */",
            f"#define FMMGEN_KIFMM_HOMOGENEOUS {int(is_homogeneous(kernel))}",
            f"#define FMMGEN_KIFMM_DECAY {decay_rate(c)!r}  /* a, where the kernel falls off as exp(-a r) */", "",

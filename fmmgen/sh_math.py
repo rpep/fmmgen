@@ -61,10 +61,14 @@ Two M2L variants:
 Truncation: trunc="box" keeps all (j, n) <= p in M2L (classic); trunc="total"
 keeps j + n <= p (same asymptotic error order, about a third of the work).
 """
+import itertools
 from functools import lru_cache
 from math import factorial, pi, sqrt
 
 import numpy as np
+import sympy as sp
+
+from .utils import generate_mappings, source_orders, source_size
 
 
 def sizes(p):
@@ -191,18 +195,32 @@ def _pack(terms):
 
 @lru_cache(maxsize=None)
 def terms_S2M(p, source_order=0):
-    """M[o] += c * R(x)[a] * S[b]."""
+    """M[o] += c * R(x)[a] * S[b]. source_order: one, or several, whose numbers follow each other in S."""
+    if len(source_orders(source_order)) > 1:
+        parts, first = [], 0
+        for s in source_orders(source_order):
+            o, c, a, b = terms_S2M(p, s)
+            parts.append((o, c, a, b + first))
+            first += source_size(s)
+        return tuple(np.concatenate(v) for v in zip(*parts))
+    source_order = source_orders(source_order)[0]
     t = []
-    if source_order == 1:
-        for n in range(1, p + 1):
+    if source_order:
+        # d_i R_n^m = sum of coef * R_{n-1}^k, for i = x, y, z: {i: [(k - m, coef)]}
+        derivative = (((1, 0.5), (-1, -0.5)), ((1, -0.5j), (-1, -0.5j)), ((0, 1.0),))
+        shell, _ = generate_mappings(source_order, sp.symbols("x y z"), source_order=source_order)
+        for n in range(source_order, p + 1):
             sg = -1.0 if n % 2 else 1.0
-            for m in range(n + 1):
-                # d_i R_n^m = sum of coef * R_{n-1}^k; coef is (real, imaginary)
-                for b, k, cr, ci in ((0, m + 1, 0.5, 0.0), (0, m - 1, -0.5, 0.0),
-                                     (1, m + 1, 0.0, -0.5), (1, m - 1, 0.0, -0.5), (2, m, 1.0, 0.0)):
-                    if abs(k) > n - 1:
-                        continue
-                    re, im = cget(n - 1, k)
+            for m, (powers, b) in itertools.product(range(n + 1), shell.items()):
+                found, degree = {m: 1.0 + 0.0j}, n
+                for i in (i for i, power in enumerate(powers) for _ in range(power)):
+                    found, before, degree = {}, found, degree - 1
+                    for (k, coef), (step, more) in itertools.product(before.items(), derivative[i]):
+                        if abs(k + step) <= degree:
+                            found[k + step] = found.get(k + step, 0.0) + coef * more
+                for k, coef in found.items():
+                    cr, ci = coef.real, coef.imag
+                    re, im = cget(degree, k)
                     # conjugate of (cr + i ci)(re + i im)
                     parts = [(ire(n, m), cr, re), (ire(n, m), -ci, im)]
                     if m > 0:

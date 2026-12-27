@@ -56,12 +56,25 @@ struct Octree {
   std::vector<uint32_t> target_original;
   std::vector<std::array<double, 3>> target;
 
+  /*! Bodies of several kinds, such as charges and dipoles, come one kind after another in each leaf. */
+  uint32_t kinds = 1;
+  std::vector<uint32_t> ends;            // where each kind ends in each cell, if there are several
+  Span part(uint32_t cell, uint32_t kind) const {
+    if (kinds == 1) return cells[cell].bodies;
+    const uint32_t *end = &ends[(size_t)cell * kinds];
+    return {kind ? end[kind - 1] : cells[cell].bodies.begin, end[kind]};
+  }
+  //! For the solvers, which count the kinds from 1: 0 is for bodies that have the numbers of all kinds.
+  uint32_t kind(uint32_t k) const { return kinds == 1 ? 0 : k + 1; }
+
   uint32_t depth() const { return (uint32_t)levels.size() - 2; }
 };
 
 /*! Split cells that hold more than ncrit of the n bodies at x (three coordinates each) and the m targets
-    at y. Without y, the bodies are the targets. */
-Octree build_octree(const double *x, size_t n, size_t ncrit, const double *y = nullptr, size_t m = 0);
+    at y. Without y, the bodies are the targets. counts: how many bodies there are of each kind, in the order of x, if
+    they are not all alike. */
+Octree build_octree(const double *x, size_t n, size_t ncrit, const double *y = nullptr, size_t m = 0,
+                    const std::vector<size_t> &counts = {});
 
 //! Row i holds values[offsets[i]] up to values[offsets[i + 1]].
 template <typename T>
@@ -95,7 +108,8 @@ Lists build_lists(const Octree &tree, uint32_t direct);
     fewer. The trees that `cost` sees have cells but no bodies yet. */
 std::pair<Octree, Lists> cheapest_octree(const double *x, size_t n, size_t most, uint32_t direct,
                                          const std::function<double(const Octree &, const Lists &)> &cost,
-                                         const double *y = nullptr, size_t m = 0);
+                                         const double *y = nullptr, size_t m = 0,
+                                         const std::vector<size_t> &counts = {});
 
 /*! No particles closer than this act on each other through expansions, in the units of H. Infinite if none do.
     Cells that do not touch have at least the width of the smaller one between them. */

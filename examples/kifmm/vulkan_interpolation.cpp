@@ -9,7 +9,7 @@ using namespace kifmm;
 
 namespace {
 
-constexpr Shape SHAPE{1, FMMGEN_INTERPOLATION_SOURCES, FMMGEN_INTERPOLATION_SOURCE_ORDER,
+constexpr Shape SHAPE{1, FMMGEN_INTERPOLATION_SOURCES, fmmgen_interpolation_source_orders,
                       FMMGEN_INTERPOLATION_HOMOGENEOUS, FMMGEN_INTERPOLATION_OUTPUTS};
 
 // As the shaders declare them.
@@ -25,11 +25,12 @@ struct VulkanInterpolationFMM::Impl : VulkanSolver {
   double factor = 1.0;                // that brings the kernel into the range of single precision
   const FmmgenInterpolationOrder *shaders = nullptr;
 
-  Impl(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t m, bool accurate)
+  Impl(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t m, bool accurate,
+       const std::vector<size_t> &counts)
       : VulkanSolver(SHAPE, accurate), p((uint32_t)order), points(p * p * p) {
     for (const FmmgenInterpolationOrder &o : fmmgen_interpolation_orders) if (o.order == (int)order) shaders = &o;
     if (!shaders) throw std::runtime_error("no interpolation shaders were generated for this order");
-    begin(x, n, ncrit, y, m, p, points, 1.4 * points);
+    begin(x, n, ncrit, y, m, p, points, 1.4 * points, counts);
     factor = kernel_factor(tree.H, fmmgen_interpolation_size);
     std::vector<double> values(FMMGEN_INTERPOLATION_CONSTANTS + 1);
     fmmgen_interpolation_constants(tree.H, factor, values.data());
@@ -151,13 +152,16 @@ struct VulkanInterpolationFMM::Impl : VulkanSolver {
       for (uint32_t row = 0; row < lists.cells.size(); row++)
         patches.push_back({lists.cells[row], lists.local.offsets[row], lists.local.offsets[row + 1],
                            (float)tree.cells[lists.cells[row]].h()});
-      const Pipeline &p2l = compile(code(shaders->to_points), 5);
-      const VkDescriptorSet set = bind(p2l, {table(patches), table(blocks(lists.local, lists.cells)), sources, grid, down});
+      Buffer patch_table = table(patches);
+      Passes p2l;
+      for (uint32_t k = 0; k < tree.kinds; k++) {
+        const Pipeline &one = compile(code(shaders->to_points), 5, tree.kind(k) << 2);
+        p2l.push_back({&one, bind(one, {patch_table, table(blocks(lists.local, lists.cells, k)), sources, grid, down})});
+      }
       record("P2L", [&](VkCommandBuffer c) {
-        use(c, p2l, set);
         Push push{};
         push.alpha = 1.0f;
-        dispatch(c, p2l, push, 0, patches.size() * points);
+        run_passes(c, p2l, push, 0, patches.size() * points);
       });
     }
 
@@ -183,8 +187,8 @@ struct VulkanInterpolationFMM::Impl : VulkanSolver {
 };
 
 VulkanInterpolationFMM::VulkanInterpolationFMM(const double *x, size_t n, size_t ncrit, size_t order, const double *y,
-                                               size_t m, bool accurate)
-    : impl(new Impl(x, n, ncrit, order, y, m, accurate)) {}
+                                               size_t m, bool accurate, const std::vector<size_t> &counts)
+    : impl(new Impl(x, n, ncrit, order, y, m, accurate, counts)) {}
 VulkanInterpolationFMM::~VulkanInterpolationFMM() = default;
 void VulkanInterpolationFMM::solve(const double *q, double *F) { impl->solve(q, F); }
 double VulkanInterpolationFMM::shortest_far() const { return impl->shortest; }

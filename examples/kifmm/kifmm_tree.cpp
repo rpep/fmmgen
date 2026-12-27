@@ -174,8 +174,10 @@ struct Bodies {
   const double *x, *y;
   double H = 1.0, centre[3];
   std::vector<Keyed> keys, target_keys;
+  const std::vector<size_t> &counts;
 
-  Bodies(const double *bodies, size_t n, const double *targets, size_t m) : x(bodies), y(targets) {
+  Bodies(const double *bodies, size_t n, const double *targets, size_t m, const std::vector<size_t> &of_each_kind)
+      : x(bodies), y(targets), counts(of_each_kind) {
     if (n == 0 || n >= NONE || (y && (m == 0 || m >= NONE))) throw std::runtime_error("unsupported number of particles");
     double extent = 0.0;
     for (int d = 0; d < 3; d++) {
@@ -240,10 +242,23 @@ struct Bodies {
     tree.body.resize(keys.size());
     tree.target_original.resize(target_keys.size());
     tree.target.resize(target_keys.size());
+    std::vector<Keyed> by_kind;
+    if (counts.size() > 1) {
+      tree.kinds = (uint32_t)counts.size();
+      tree.ends.assign(tree.cells.size() * tree.kinds, 0);
+      by_kind.resize(keys.size());
+    }
     #pragma omp parallel for schedule(dynamic, 64)
     for (size_t c = 0; c < tree.cells.size(); c++) {
       const OctreeCell &cell = tree.cells[c];
       if (!cell.leaf()) continue;
+      uint32_t end = cell.bodies.begin;
+      size_t first = 0;
+      for (uint32_t kind = 0; tree.kinds > 1 && kind < tree.kinds; first += counts[kind++]) {
+        for (uint32_t k = cell.bodies.begin; k < cell.bodies.end; k++)
+          if (keys[k].index >= first && keys[k].index < first + counts[kind]) by_kind[end++] = keys[k];
+        tree.ends[c * tree.kinds + kind] = end;
+      }
       const auto fill = [&](const double *at, const std::vector<Keyed> &sorted, Span span,
                             std::vector<uint32_t> &original, std::vector<std::array<double, 3>> &offset) {
         for (uint32_t k = span.begin; k < span.end; k++) {
@@ -251,7 +266,7 @@ struct Bodies {
           for (int d = 0; d < 3; d++) offset[k][d] = (at[3*(size_t)i + d] - centre[d]) / H - cell.centre(d);
         }
       };
-      fill(x, keys, cell.bodies, tree.original, tree.body);
+      fill(x, tree.kinds > 1 ? by_kind : keys, cell.bodies, tree.original, tree.body);
       if (y) fill(y, target_keys, cell.targets, tree.target_original, tree.target);
     }
     if (!y) {
@@ -263,8 +278,9 @@ struct Bodies {
 
 }  // namespace
 
-Octree build_octree(const double *x, size_t n, size_t ncrit, const double *y, size_t m) {
-  const Bodies bodies(x, n, y, m);
+Octree build_octree(const double *x, size_t n, size_t ncrit, const double *y, size_t m,
+                    const std::vector<size_t> &counts) {
+  const Bodies bodies(x, n, y, m, counts);
   Octree tree = bodies.split(ncrit);
   bodies.place(tree);
   return tree;
@@ -278,8 +294,8 @@ Lists build_lists(const Octree &tree, uint32_t direct) {
 
 std::pair<Octree, Lists> cheapest_octree(const double *x, size_t n, size_t most, uint32_t direct,
                                          const std::function<double(const Octree &, const Lists &)> &cost,
-                                         const double *y, size_t m) {
-  const Bodies bodies(x, n, y, m);
+                                         const double *y, size_t m, const std::vector<size_t> &counts) {
+  const Bodies bodies(x, n, y, m, counts);
   std::pair<Octree, Lists> best;
   double least = std::numeric_limits<double>::infinity();
   size_t cells = 0;

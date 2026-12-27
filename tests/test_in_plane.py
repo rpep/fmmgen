@@ -121,7 +121,7 @@ def test_the_shape_decides(monkeypatch):
     np.testing.assert_array_equal(first, np.column_stack(tree(m)))
     np.testing.assert_allclose(first, np.column_stack(fmm(x, m)), rtol=1e-12)
     assert built == [True, "in-plane"]
-    fmmgen.FMM(3, domain=fmmgen.Plane())
+    fmmgen.FMM(3, domain=fmmgen.Plane(), source_order=0)
     assert built[2:] == ["in-plane"]   # charges have no direction
 
 

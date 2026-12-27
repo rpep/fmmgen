@@ -63,13 +63,13 @@ template <int D>
 void evaluate_P2P_lazy(std::vector<Cell<D>> &cells,
                     const double *tx, const double *ty, const double *tz, bool separate,
                     const double *bx, const double *by, const double *bz,
-                    const double *body_S,
+                    const double *body_S, const SourceKinds &kinds,
                     std::vector<Interaction> &P2P_list,
                     std::vector<size_t> &P2P_group, double *F);
 
 template <int D>
 void evaluate_M2P_and_P2P(const double *tx, const double *ty, const double *tz, bool separate,
   const double *bx, const double *by, const double *bz,
-  const double *bS, unsigned int p, size_t m,
+  const double *bS, const SourceKinds &kinds, unsigned int p, size_t m,
   std::vector<Cell<D>> &cells, double *F, unsigned int n_crit, double theta,
   unsigned int exporder);

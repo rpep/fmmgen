@@ -7,7 +7,7 @@ import pytest
 
 import fmmgen
 from fmmgen import runtime
-from fmmgen.kernel import yukawa
+from fmmgen.kernel import laplace_2d, power_law, softened_power, yukawa
 
 pytestmark = pytest.mark.skipif(not fmmgen.available_targets()["cpu"], reason="no C++ compiler")
 N = 3000
@@ -113,6 +113,215 @@ def test_accurate_backends_with_their_own_tree(backend):
             errors[accurate, name] = error(tree(q)[1], tree(q, method="direct")[1])
     assert errors[True, "own"] < 1e-6 and errors[True, "others"] < 2e-6
     assert errors[False, "own"] > 5 * errors[True, "own"]
+
+
+@pytest.mark.parametrize("target", ["cpu", "vulkan"])
+@pytest.mark.parametrize("backend, kernel", [("kernel-independent", None), ("kernel-independent", "helmholtz"),
+                                             ("interpolation", None), ("interpolation", "yukawa")])
+def test_charges_and_dipoles_together(backend, kernel, target):
+    status = fmmgen.available_targets()[target]
+    if not status:
+        pytest.skip(status.detail)
+    kernel = getattr(fmmgen.kernel, kernel)(1.5) if kernel else None
+    n, y = 1500, points(n=200) + 0.01
+    # Far from unit size, where charges and dipoles scale differently.
+    x, y = 30 * points(n=n), 30 * y
+    s = np.random.default_rng(1).normal(size=(n, 4))
+    s[:, 1:] *= 30
+    both, charges, dipoles = (fmmgen.FMM(order=6, kernel=kernel, backend=backend, target=target, source_order=o)
+                              for o in ((0, 1), 0, 1))
+    assert (both.source_size, dipoles.source_size) == (4, 3)
+    copies = [fmmgen.FMM(order=6, backend=backend, target=target, source_order=o, domain=fmmgen.Space((40.0, 40.0)))
+              for o in ((0, 1), 0, 1)] if kernel is None else None
+    for fmms, option in (((both, charges, dipoles), {}), ((both, charges, dipoles), dict(targets=y)), (copies, {})):
+        for method in ("fmm", "direct") if fmms else ():
+            got = fmms[0].build(x, **option)(s, method)
+            parts = [f.build(x, **option)(q, method) for f, q in zip(fmms[1:], (s[:, 0], s[:, 1:]))]
+            for a, b, c in zip(got, *parts):
+                np.testing.assert_allclose(a, b + c, rtol=0, atol=(2e-5 if target == "vulkan" else 1e-12)
+                                           * max(abs(b).max(), abs(c).max()))
+
+
+@pytest.mark.parametrize("target", ["cpu", "vulkan"])
+@pytest.mark.parametrize("backend", ["kernel-independent", "interpolation"])
+def test_charges_and_dipoles_at_different_points(backend, target):
+    status = fmmgen.available_targets()[target]
+    if not status:
+        pytest.skip(status.detail)
+    rng = np.random.default_rng(2)
+    x, y, z = rng.uniform(-1, 1, (1200, 3)), rng.uniform(-1, 0.5, (700, 3)), rng.uniform(-1, 1, (150, 3))
+    y[:50] = x[:50]   # some are at the same point, where neither acts
+    q, p = rng.normal(size=1200), rng.normal(size=(700, 3))
+    both, charges, dipoles = (fmmgen.FMM(order=6, backend=backend, target=target, source_order=o)
+                              for o in ((0, 1), 0, 1))
+    for method in ("fmm", "direct"):
+        for targets in (None, z):
+            at = np.concatenate([x, y]) if targets is None else targets
+            got = both.build((x, y), targets=targets)((q, p), method)
+            parts = charges.build(x, targets=at)(q, "direct"), dipoles.build(y, targets=at)(p, "direct")
+            for a, b, c in zip(got, *parts):
+                assert a.shape == b.shape and error(a, b + c) < (1e-4 if method == "fmm" else 2e-5)
+    with pytest.raises(ValueError, match="tuple of 2 arrays"):
+        both.build((x, y))(q)
+    with pytest.raises(ValueError, match="order 1 must have shape"):
+        both.build((x, y))((q, p[:, :2]))
+    with pytest.raises(ValueError, match="tuple of positions"):
+        charges.build((x, y))
+
+
+def test_source_orders():
+    for wrong in ((), (1, 0), (0, 0), (0, -1), "01"):
+        with pytest.raises(ValueError, match="source_order"):
+            fmmgen.FMM(source_order=wrong, backend="kernel-independent")
+    with pytest.raises(ValueError, match="charges, dipoles and quadrupoles"):
+        fmmgen.FMM(source_order=3, backend="spherical")
+
+
+NAMES = ("charges", "dipoles", "quadrupoles")
+TARGETS = [("cartesian", "cpu"), ("cartesian", "vulkan"), ("spherical", "cpu"), ("spherical", "vulkan"),
+           ("kernel-independent", "cpu"),
+("kernel-independent", "vulkan"), ("interpolation", "cpu"), ("interpolation", "vulkan")]
+
+
+def coulomb(at, x, name, s):
+    """Potential and field of the sources, straight from the derivatives of 1/r."""
+    d = at[:, None] - x
+    r = np.linalg.norm(d, axis=2)
+    r[r == 0] = np.inf
+    if name == "charges":
+        return (s / r).sum(1), (s[..., None] * d / r[..., None]**3).sum(1)
+    if name == "dipoles":
+        sd = np.einsum("mnk,nk->mn", d, s)
+        return (-sd / r**3).sum(1), (s / r[..., None]**3 - 3 * sd[..., None] * d / r[..., None]**5).sum(1)
+    xx, xy, xz, yy, yz, zz = s.T
+    q = np.array([[2 * xx, xy, xz], [xy, 2 * yy, yz], [xz, yz, 2 * zz]]) / 2   # symmetric: phi = q_ij d_i d_j (1/r)
+    qd, trace = np.einsum("ijn,mnj->mni", q, d), xx + yy + zz
+    qdd = np.einsum("mni,mni->mn", qd, d)
+    field = (15 * qdd / r**7 - 3 * trace / r**5)[..., None] * d - 6 * qd / r[..., None]**5
+    return (3 * qdd / r**5 - trace / r**3).sum(1), field.sum(1)
+
+
+@pytest.mark.parametrize("backend, target", TARGETS)
+def test_named_sources(backend, target):
+    status = fmmgen.available_targets()[target]
+    if not status:
+        pytest.skip(status.detail)
+    rng, scale = np.random.default_rng(3), 20.0   # far from unit size, where the kinds scale differently
+    n = dict(charges=900, dipoles=700, quadrupoles=500)
+    x = {name: rng.uniform(-scale, scale, (n[name], 3)) for name in NAMES}
+    x["dipoles"][:40] = x["quadrupoles"][:40] = x["charges"][:40]   # nothing acts on what is at the same point
+    s = dict(charges=rng.normal(size=900), dipoles=scale * rng.normal(size=(700, 3)),
+             quadrupoles=scale**2 * rng.normal(size=(500, 6)))
+    everywhere, others = np.concatenate(list(x.values())), rng.uniform(-scale, scale, (150, 3))
+    fmm = fmmgen.FMM(order=6, backend=backend, target=target)
+    limit = 2e-3 if backend == "interpolation" else 3e-4
+    for targets, at in ((None, everywhere), (others, others)):
+        parts = {name: coulomb(at, x[name], name, s[name]) for name in NAMES}
+        tree = fmm.build(**x, targets=targets)
+        for used in (NAMES, ("charges", "quadrupoles"), ("dipoles",)):
+            want = [sum(parts[name][k] for name in used) for k in (0, 1)]
+            for method, tolerance in (("fmm", limit), ("direct", 1e-12 if target == "cpu" else 1e-5)):
+                got = tree(**{name: s[name] for name in used}, method=method)
+                for a, b in zip(got, want):
+                    assert a.shape == b.shape and error(a, b) < tolerance, (used, method)
+    # All at the same points: each is the sum of what the kinds do alone.
+    m = 500
+    tree = fmm.build(x["charges"][:m])
+    s = {name: v[:m] for name, v in s.items()}
+    want = [sum(v) for v in zip(*(coulomb(x["charges"][:m], x["charges"][:m], name, v) for name, v in s.items()))]
+    for a, b in zip(tree(**s), want):
+        assert error(a, b) < limit
+    for a, b in zip(tree(s["charges"]), tree(charges=s["charges"])):
+        assert np.array_equal(a, b)
+
+
+def test_named_sources_other_kernel_and_plane():
+    rng = np.random.default_rng(4)
+    q, p = rng.normal(size=800), rng.normal(size=(800, 3))
+    for target in ("cpu", "vulkan"):
+        if not fmmgen.available_targets()[target]:
+            continue
+        for options in (dict(kernel=yukawa(0.1)), dict(domain=fmmgen.Plane()),
+                        dict(domain=fmmgen.Plane(), kernel=yukawa(0.1))):
+            fmm = fmmgen.FMM(order=5, target=target, **options)
+            tree = fmm.build(10 * points(fmm.domain.dim, 800))
+            together, apart = tree(charges=q, dipoles=p), (tree(charges=q), tree(dipoles=p))
+            exact = tree(charges=q, dipoles=p, method="direct")
+            for got, a, b, e in zip(together, *apart, exact):
+                assert error(got, a + b) < 1e-4 and error(got, e) < 1e-3
+
+
+@pytest.mark.parametrize("backend, target", TARGETS)
+@pytest.mark.parametrize("options", ["plane", "gradient", "far_kernel", "2D"])
+def test_named_sources_with_other_options(backend, target, options):
+    status = fmmgen.available_targets()[target]
+    if not status:
+        pytest.skip(status.detail)
+    if options == "2D" and backend != "cartesian":
+        pytest.skip("Cartesian only")
+    fmm = fmmgen.FMM(6, backend=backend, target=target, **{
+        "plane": dict(domain=fmmgen.Plane()), "gradient": dict(gradient=True), "2D": dict(kernel=laplace_2d()),
+        "far_kernel": dict(kernel=softened_power(1e-4), far_kernel=power_law(1))}[options])
+    dim, sizes = fmm.domain.dim, (1, 2, 3) if options == "2D" else (1, 3, 6)
+    rng = np.random.default_rng(5)
+    x = {name: 3 * rng.uniform(-1, 1, (n, dim)) for name, n in zip(NAMES, (700, 500, 300))}
+    s = {name: rng.normal(size=(len(x[name]), size)) for name, size in zip(NAMES, sizes)}
+    s["charges"] = s["charges"][:, 0]
+    at = rng.uniform(-1, 1, (200, dim))
+    alone = [fmm.build(x[name], targets=at)(**{name: s[name]}, method="direct") for name in NAMES]
+    want = [sum(v) for v in zip(*alone)]
+    tree = fmm.build(**x, targets=at)
+    for method, tolerance in (("fmm", 2e-3), ("direct", 1e-12)):
+        for a, b in zip(tree(**s, method=method), want):
+            assert a.shape == b.shape and error(a, b) < tolerance, method
+    # Three sets of sources, and sources that lie in the plane.
+    three = {name: np.stack([v, 2 * v, -v], axis=1) for name, v in s.items()}
+    for a, b in zip(tree(**three), tree(**s)):
+        assert a.shape == (200, 3, *b.shape[1:]) and error(a[:, 1], 2 * b) < 2e-5
+    if options == "plane":
+        full = dict(charges=s["charges"], dipoles=s["dipoles"] * [1, 1, 0])
+        for a, b in zip(tree(charges=s["charges"], dipoles=s["dipoles"][:, :2]), tree(**full)):
+            assert error(a, b) < 1e-3
+
+
+def test_named_sources_in_a_film():
+    x, y, q, p = points(n=900), points(n=900)[:400] * 0.5 + 0.01, sources(n=900)[:, 0], sources(3, 400)
+    fmm = fmmgen.FMM(order=8, backend="kernel-independent", domain=fmmgen.Space(period=(2.5, 2.5)))
+    q -= q.mean()
+    tree, at = fmm.build(charges=x, dipoles=y), np.concatenate([x, y])
+    alone = [fmm.build(x, targets=at)(q), fmm.build(y, targets=at)(dipoles=p)]
+    for got, a, b in zip(tree(charges=q, dipoles=p), *alone):
+        assert error(got, a + b) < 1e-6
+    for got, want in zip(tree(dipoles=p), alone[1]):
+        assert error(got, want) < 1e-6
+
+
+def test_one_call_and_errors_with_names():
+    x, y, q, p = points(n=300), points(n=300)[:200] + 0.01, sources(n=300)[:, 0], sources(3, 200)
+    fmm = fmmgen.FMM(order=3)
+    want = fmm.build(charges=x, dipoles=y)(charges=q, dipoles=p)
+    for a, b in zip(fmm(charges=(x, q), dipoles=(y, p)), want):
+        assert np.array_equal(a, b)
+    for call, message in ((lambda: fmm.build(), "positions are needed"),
+                          (lambda: fmm.build(x, charges=x), "not both"),
+                          (lambda: fmm.build(x)(), "give sources"),
+                          (lambda: fmm.build(x)(q, charges=q), "not both"),
+                          (lambda: fmm.build(charges=x)(charges=q, dipoles=p), "no positions of these"),
+                          (lambda: fmm(charges=q), "named pairs"),
+                          (lambda: fmm.build(x)(dipoles=q), "dipoles must have shape"),
+                          (lambda: fmmgen.FMM(order=2).build(x)(quadrupoles=sources(6, 300)), "at least 3")):
+        with pytest.raises(ValueError, match=message):
+            call()
+
+
+def test_only_what_is_used_is_compiled(monkeypatch):
+    used = []
+    monkeypatch.setattr(runtime, "_library", lambda kernel, near, options, vulkan: used.append(options["source_order"]))
+    fmm = fmmgen.FMM(order=4)
+    fmm.build(points())
+    assert used == []
+    fmmgen.FMM(order=4, source_order=(0, 1))
+    assert used == [(0, 1)]
 
 
 @pytest.mark.parametrize("target", ["cpu", "vulkan"])
