@@ -16,6 +16,9 @@ What it needs, besides [uv](https://docs.astral.sh/uv/):
   `/etc/vulkan/icd.d` should have an `nvidia_icd.json`. In a container, set `NVIDIA_DRIVER_CAPABILITIES=all`.
   `FMMGEN_VK_DEVICE=1` picks another GPU than the first.
 
+`uv run benchmarks/sizes.py` times solves with each method from 10,000 to 1,000,000 charges, and writes
+`benchmarks/results/<cpu>-sizes.csv`. It does not measure errors.
+
 ## What it measures
 
 - **Direct sums on the GPU in each precision**: single, doubles emulated with pairs of floats, and the GPU's own

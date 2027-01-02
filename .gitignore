@@ -38,4 +38,4 @@ examples/.vulkan-*
 docs/_build/
 
 benchmarks/.cache/
-benchmarks/results/
+benchmarks/results/*-quick.json
