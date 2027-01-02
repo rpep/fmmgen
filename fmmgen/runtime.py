@@ -26,6 +26,7 @@ import functools
 import hashlib
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -151,13 +152,25 @@ def _homebrew(*formulae):
     return [r / "opt" / f for f in formulae for r in roots if (r / "opt" / f).exists()]
 
 
+def _versioned_gxx():
+    """The names g++-N on the PATH with N at least 9, the newest first."""
+    found = set()
+    for directory in os.get_exec_path():
+        try:
+            names = os.listdir(directory or ".")
+        except OSError:
+            continue
+        found.update((int(m[1]), name) for name in names if (m := re.fullmatch(r"g\+\+-(\d+)", name)))
+    return [name for version, name in sorted(found, reverse=True) if version >= 9]
+
+
 @functools.lru_cache(maxsize=None)
 def _find_compiler():
     """The first C++17 compiler that works, preferring one with OpenMP. None if there is none."""
     if sys.platform == "win32":
         return None
     chosen = shlex.split(os.environ.get("CXX", ""))
-    names = chosen[:1] or [f"g++-{v}" for v in range(20, 8, -1)] + ["g++", "clang++", "c++"]
+    names = chosen[:1] or [*_versioned_gxx(), "g++", "clang++", "c++"]
     paths = list(dict.fromkeys(p for p in map(shutil.which, names) if p))
     openmp = [(("-fopenmp",), ("-fopenmp",))]
     for prefix in _homebrew("libomp"):   # Apple's clang has OpenMP, but not the runtime
