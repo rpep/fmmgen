@@ -171,7 +171,8 @@ force = fmmgen.FMM(8, yukawa_2d(1 / depth), potential=False)(x, np.ones(len(x)))
 ## Boundary elements
 
 In a boundary element method, a layer of charge on a surface becomes charges at its quadrature points, and a double layer becomes
-dipoles along the normals. `targets` evaluates somewhere else than at the sources. The integrals over elements that touch, or
+dipoles along the normals. `targets` evaluates somewhere else than at the sources, and
+[several sets of sources](accuracy.md#several-sets-of-sources) can be solved for at once, as for the components of a current. The integrals over elements that touch, or
 nearly do, need a correction of your own, as they are not sums over points.
 
 ## What is missing

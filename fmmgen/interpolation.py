@@ -18,10 +18,10 @@ import sympy as sp
 
 from . import kifmm
 from .kernel import R, _ops_P2P, near_field, shell_indices
-from .kifmm import vectorisable
+from .kifmm import coefficient_names, vectorisable
 from .printers import CCodePrinter
-from .utils import GCC_15
-from .vulkan import _CONSTANT, _Constants, _functions, _glsl_body, _printer, _scaled
+from .utils import GCC_15, coefficients
+from .vulkan import _CONSTANT, _Constants, _functions, _glsl_body, _printer, _scaled, for_sets
 
 # Interpolation on many evenly spaced points amplifies rounding: beyond order 12 the error grows again.
 # In single precision, on the GPU, that already happens beyond order 8.
@@ -46,14 +46,22 @@ def homogeneous_degree(kernel):
     return float(d)
 
 
-def _function(head, exprs, names, variables, result=""):
+def _function(head, exprs, names, variables, group=False):
     temporaries, exprs = sp.cse(exprs, symbols=(sp.Symbol(f"t{i}") for i in range(10000)))
     printer = CCodePrinter(minpow=64)
     x, y, z = variables
     lines = [f"  const double {R} = sqrt({x}*{x} + {y}*{y} + {z}*{z});"]
     lines += [f"  const double {t} = {printer.doprint(e)};" for t, e in temporaries]
-    lines += [f"  {n}{printer.doprint(e)};" for n, e in zip(names, exprs)]
+    values = [f"({printer.doprint(e)})" if group else printer.doprint(e) for e in exprs]
+    lines += [f"  {n}{v};" for n, v in zip(names, values)]
     return "\n".join([f"static inline {head} {{", *lines, f"  (void){R};", "}", ""])
+
+
+def coefficient_function(head, exprs, source_order, names):
+    """C code for what each number of a source is multiplied by in the potential and field `exprs`."""
+    S = sp.MatrixSymbol("S", len(shell_indices(3, source_order)), 1)
+    out = [e for row in coefficients(exprs, list(S)) for e in row]
+    return _function(head, out, coefficient_names(out), names, group=True)
 
 
 def write_interpolation(kernel, name, orders, source_order, out_dir, targets=("cpu",), near_kernel=None,
@@ -163,6 +171,12 @@ _P2P = kifmm._P2P.replace("ADD(part, sourceField(d, source));", """\
 bool skip = SEPARATE ? d == vec3(0.0) : s == t;
       d.x = skip ? 1.0 : d.x;  // nothing times something finite is faster than a branch
       part += sourceField(d, source) * float(!skip);""")
+
+_P2P_SETS = kifmm._P2P_SETS.replace("      sourceCoefficients(d, g);\n", """\
+      bool skip = SEPARATE ? d == vec3(0.0) : s == t;
+      d.x = skip ? 1.0 : d.x;
+      sourceCoefficients(d, g);
+""").replace("@LOAD@", "@LOAD@\n@SKIP@")
 
 _POLYNOMIAL = """\
 const float WEIGHT[ORDER] = float[ORDER](@WEIGHTS@);
@@ -420,9 +434,22 @@ def _with_inverse(code):
     return out if n == 1 else code
 
 
-def direct_shader(kernel, source_order, head, function, gradient=False):
+def direct_shader(kernel, source_order, head, function, gradient=False, vectors=1):
     """(GLSL for P2P with any kernel, the C function for the constants in it, their number)"""
     constants = _Constants()
+    if vectors > 1:
+        numbers, variables = len(shell_indices(3, source_order)), list(kernel.variables)
+        ops = _ops_P2P(kernel, True, True, source_order)
+        ops = [constants.extract(_scaled(e, source_order + 1 + (k > 0), variables)) for k, e in enumerate(ops)]
+        rows = coefficients(ops, list(sp.MatrixSymbol("S", numbers, 1)))
+        code = _glsl_body(_printer(), "g", sp.Matrix([e for row in rows for e in row]), variables, operator="=")
+        code = re.sub(r"\bconstants\[(\d+)\]", rf"{_CONSTANT}\1", _with_inverse(code))
+        text = "\n".join([
+            *(f"layout(constant_id = {i + 2}) const float {_CONSTANT}{i} = 1.0;" for i in range(len(constants.found))),
+            _functions(code), f"void sourceCoefficients(vec3 d, out float g[{4 * numbers}]) {{",
+            *(f"  float {v} = d.{c};" for v, c in zip(variables, "xyz")), code, "}", ""])
+        text += kifmm._several(_P2P_SETS, vectors, numbers, 1)
+        return for_sets(head + text, vectors), constants.c_function(function), len(constants.found)
     particles = _particles(kernel, kernel, source_order, constants, gradient)[0]
     return (head + particles(len(constants.found)) + _P2P, constants.c_function(function), len(constants.found))
 

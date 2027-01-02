@@ -3,18 +3,25 @@
 #include "utils.hpp"
 #include <stdexcept>
 
+// Of these many sets of sources at once, side by side in every array.
+#ifndef FMMGEN_VECTORS
+#define FMMGEN_VECTORS 1
+#endif
+
 // Set by operators that are not Taylor expansions, which have tables of their sizes.
 #if defined FMMGEN_SPHERICAL || defined FMMGEN_OWN_SIZES
-static size_t full_msize(size_t order) { return FMMGEN_MULTIPOLESIZE[order]; }
-static size_t full_lsize(size_t order) { return FMMGEN_LOCALSIZE[order]; }
+static size_t full_msize(size_t order) { return FMMGEN_VECTORS * FMMGEN_MULTIPOLESIZE[order]; }
+static size_t full_lsize(size_t order) { return FMMGEN_VECTORS * FMMGEN_LOCALSIZE[order]; }
 #elif defined FMMGEN_DIM && FMMGEN_DIM == 2
-static size_t full_msize(size_t order) { return (order + 1) * (order + 2) / 2 - FMMGEN_SOURCESIZE * FMMGEN_SOURCEORDER / 2; }
+static size_t full_msize(size_t order) {
+  return FMMGEN_VECTORS * (order + 1) * (order + 2) / 2 - FMMGEN_SOURCESIZE * FMMGEN_SOURCEORDER / 2;
+}
 static size_t full_lsize(size_t order) {
-  return (order - FMMGEN_SOURCEORDER + 1) * (order - FMMGEN_SOURCEORDER + 2) / 2;
+  return FMMGEN_VECTORS * (order - FMMGEN_SOURCEORDER + 1) * (order - FMMGEN_SOURCEORDER + 2) / 2;
 }
 #else
-static size_t full_msize(size_t order) { return Msize(order, FMMGEN_SOURCEORDER); }
-static size_t full_lsize(size_t order) { return Lsize(order, FMMGEN_SOURCEORDER); }
+static size_t full_msize(size_t order) { return FMMGEN_VECTORS * Msize(order, FMMGEN_SOURCEORDER); }
+static size_t full_lsize(size_t order) { return FMMGEN_VECTORS * Lsize(order, FMMGEN_SOURCEORDER); }
 #endif
 
 #if defined FMMGEN_DIM && FMMGEN_DIM == 2
@@ -34,8 +41,8 @@ static const FMMVariant kFull = {
 #ifdef FMMGEN_COMPRESSED
 // The generated tables, rather than a local (order+1)*(order+1): the header is
 // the single source of truth for sizes the caller cannot otherwise derive.
-static size_t comp_msize(size_t order) { return FMMGEN_MULTIPOLESIZE[order]; }
-static size_t comp_lsize(size_t order) { return FMMGEN_LOCALSIZE[order]; }
+static size_t comp_msize(size_t order) { return FMMGEN_VECTORS * FMMGEN_MULTIPOLESIZE[order]; }
+static size_t comp_lsize(size_t order) { return FMMGEN_VECTORS * FMMGEN_LOCALSIZE[order]; }
 
 static const FMMVariant kCompressed = {
     S2Mc, M2Mc, M2Lc, L2Lc, L2Pc, M2Pc, comp_msize, comp_lsize, "harmonic-compressed",
@@ -43,8 +50,8 @@ static const FMMVariant kCompressed = {
 #endif
 
 #ifdef FMMGEN_PLANAR
-static size_t planar_msize(size_t order) { return FMMGEN_PLANAR_MULTIPOLESIZE[order]; }
-static size_t planar_lsize(size_t order) { return FMMGEN_PLANAR_LOCALSIZE[order]; }
+static size_t planar_msize(size_t order) { return FMMGEN_VECTORS * FMMGEN_PLANAR_MULTIPOLESIZE[order]; }
+static size_t planar_lsize(size_t order) { return FMMGEN_VECTORS * FMMGEN_PLANAR_LOCALSIZE[order]; }
 
 static const FMMVariant kPlanar = {
     S2Mxy, M2Mxy, M2Lxy, L2Lxy, L2Pxy, M2Pxy, planar_msize, planar_lsize, "planar",

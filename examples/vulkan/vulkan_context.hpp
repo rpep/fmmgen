@@ -74,6 +74,7 @@ public:
   VkQueue queue = VK_NULL_HANDLE;
   VkCommandPool commands = VK_NULL_HANDLE;
   uint32_t timestamp_bits = 0;   // of the queue; 0 if it has no timestamps
+  bool doubles = false;          // whether shaders can use them
 
   Context() {
     try { create(); } catch (...) { destroy(); throw; }
@@ -311,6 +312,12 @@ private:
     check(vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, device_ext.data()), "listing device extensions");
     enabled.clear();
     if (has_extension(device_ext, "VK_KHR_portability_subset")) enabled.push_back("VK_KHR_portability_subset");
+    // Lets a shader ask for exact arithmetic with floats, as emulating doubles needs.
+    if (has_extension(device_ext, "VK_KHR_shader_float_controls")) enabled.push_back("VK_KHR_shader_float_controls");
+    VkPhysicalDeviceFeatures supported{}, features{};
+    vkGetPhysicalDeviceFeatures(physical, &supported);
+    features.shaderFloat64 = supported.shaderFloat64;
+    doubles = supported.shaderFloat64;
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qi.queueFamilyIndex = family;
@@ -321,6 +328,7 @@ private:
     di.pQueueCreateInfos = &qi;
     di.enabledExtensionCount = (uint32_t)enabled.size();
     di.ppEnabledExtensionNames = enabled.data();
+    di.pEnabledFeatures = &features;
     check(vkCreateDevice(physical, &di, nullptr, &device), "vkCreateDevice");
     vkGetDeviceQueue(device, family, 0, &queue);
     VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};

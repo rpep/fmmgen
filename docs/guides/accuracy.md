@@ -51,6 +51,47 @@ print(fmmgen.compare(x, q, order=6, backend=["cartesian", "spherical", "interpol
 Both take 1000 points unless you say `samples=`, or `samples=None` for all of them. A sample gives a good mean, but can miss
 the worst particles. `compare` takes any options of `FMM` and `build`, and tries every value of those that are lists.
 
+## Several sets of sources
+
+When several sets of sources have the same positions, such as the three components of a current, or many right-hand sides of a
+linear system, solve for them together:
+
+```python
+phi, field = tree(Q)       # Q: (n, sets) charges, or (n, sets, 3) dipoles
+```
+
+The Cartesian and kernel-independent backends then share the geometry of up to eight sets, on the CPU and the GPU. How many
+times faster that was than one set after the other, on an Apple M2 Pro. With the Cartesian backend on the CPU, for 30,000
+random points in a cube:
+
+| | 2 sets | 3 | 4 | 8 |
+|---|---|---|---|---|
+| 1/r, order 4 | 1.5 | 1.6 | 2.1 | 2.7 |
+| 1/r, order 8 | 1.6 | 1.6 | 2.1 | 2.4 |
+| 1/r, dipoles, order 6 | 1.5 | 1.5 | 2.1 | 2.4 |
+| Yukawa, order 6 | 2.0 | 2.5 | 3.4 | 5.2 |
+
+With the kernel-independent one at order 6, and on the GPU for 200,000 points:
+
+| | 2 sets | 4 | 8 |
+|---|---|---|---|
+| kernel-independent, CPU, 1/r | 1.7 | 2.7 | 3.9 |
+| Helmholtz | 1.9 | 3.2 | 4.2 |
+| dipoles | 1.25 | 2.1 | 2.85 |
+| kernel-independent, GPU, 1/r | 1.2 | 1.3 | 1.6 |
+| Helmholtz | 1.3 | 1.5 | 1.8 |
+| dipoles | 1.1 | 1.25 | 1.6 |
+| Cartesian, GPU, 1/r | 1.3 | 1.65 | 1.8 |
+| Yukawa | 1.2 | 1.5 | 1.7 |
+| dipoles | 1.2 | 1.7 | 1.9 |
+
+Kernels that take longer to compute than 1/r gain more. The errors are the same. The first use compiles operators for 2, 4 or 8
+sets, whichever is enough, and `Tree` keeps another tree for them, so if there will only be several sets, `fmm(x, Q)` builds
+one tree rather than two.
+
+The spherical and interpolation backends solve for one set after the other, and so does the kernel-independent one with
+`gradient=True`.
+
 ## What the errors are
 
 | | |

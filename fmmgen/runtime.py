@@ -52,7 +52,7 @@ _SOURCES = ("tree.cpp", "calculate.cpp", "utils.cpp", "variant.cpp")
 _HEADERS = ("tree.hpp", "calculate.hpp", "utils.hpp", "variant.hpp")
 _VULKAN = ("vulkan/vulkan_fmm.cpp", "vulkan/vulkan_fmm.hpp", "vulkan/vulkan_context.hpp")
 _KIFMM_HEADERS = ("kifmm/kifmm.hpp", "kifmm/kifmm_tree.hpp", "kifmm/kifmm_operators.hpp", "kifmm/vulkan_kifmm.hpp",
-                  "kifmm/fft_factors.hpp", "kifmm/fft_m2l.hpp", "kifmm/interpolation.hpp",
+                  "kifmm/fft_factors.hpp", "kifmm/several.hpp", "kifmm/fft_m2l.hpp", "kifmm/interpolation.hpp",
                   "kifmm/vulkan_solver.hpp", "kifmm/vulkan_interpolation.hpp")
 # Let the compiler vectorise loops over particles; unlike -ffast-math these change no results.
 _VECTOR = ("-O3", "-fopenmp-simd", "-fno-math-errno", "-fno-trapping-math")
@@ -276,6 +276,8 @@ def _compile(d, kernel, near, options, cc, vulkan):
     backend = get_backend(options["backend"])
     grid = backend.driver == "grid"
     kw = dict(compress=options["compress"]) if options["compress"] else {}
+    if options["vectors"] > 1:
+        kw["vectors"] = options["vectors"]
     if vulkan:
         kw["targets"] = ("vulkan",) if grid else ("cpu", "vulkan")
     kw["gradient"] = options["gradient"]
@@ -289,7 +291,7 @@ def _compile(d, kernel, near, options, cc, vulkan):
                  planar=options["planar"], src_dir=str(d), include_dir=str(d), manifest=False, **kw)
 
     sources = [_cpp(n) for n in (backend.sources if grid else (*_SOURCES, "capi.cpp"))]
-    flags = [*cc.flags, *backend.compile_flags(), f"-I{d}", f"-I{_cpp('tree.hpp').parent}",
+    flags = [*backend.compile_flags(), *cc.flags, f"-I{d}", f"-I{_cpp('tree.hpp').parent}",
              f"-I{_cpp('guarded.hpp').parent}"]
     link = list(cc.link)
     if vulkan:
@@ -492,10 +494,14 @@ class FMM:
         self._in_plane = domain.dim == 2 and source_order == 0
         planar = not self._grid and domain.dim < self._dim and ("in-plane" if self._in_plane else True)
         options = dict(order=order, source_order=source_order, potential=wanted[0], field=wanted[1],
-                       gradient=wanted[2], planar=planar, compress=self._compress, backend=backend)
+                       gradient=wanted[2], planar=planar, compress=self._compress, backend=backend, vectors=1)
         self._library = _library(kernel, near, options, target == "vulkan")
-        self._flat = None   # this solver for sources that lie in the plane, once there are any
-        self._flat_library = lambda: _library(kernel, near, {**options, "planar": "in-plane"}, target == "vulkan")
+        self._vectors = 1   # sets of sources that the library does at once
+        # This solver for sources that lie in the plane, and for several sets of them, once there are any
+        self._variants = {(self._in_plane, 1): self}
+        given = self._in_plane
+        self._variant_library = lambda flat, vectors: _library(kernel, near, {
+            **options, "planar": "in-plane" if flat and not given else planar, "vectors": vectors}, target == "vulkan")
 
     @property
     def source_size(self):
@@ -505,20 +511,30 @@ class FMM:
             return self.source_order + 1
         return (self.source_order + 1) * (self.source_order + 2) // 2
 
+    def _sets(self, sources):
+        """How many sets of sources these are, or None for one without an axis for them."""
+        shape = np.shape(sources)
+        if len(shape) == 3 or (len(shape) == 2 and self.source_order == 0 and shape[1] != 1):
+            return shape[1]
+        return None
+
     def _lie_flat(self, sources):
         """Whether these are sources without components out of the plane."""
         return (self.domain.dim < self._dim and self.source_order > 0
-                and np.ndim(sources) == 2 and np.shape(sources)[1] == self.source_order + 1)
+                and np.ndim(sources) in (2, 3) and np.shape(sources)[-1] == self.source_order + 1)
 
     def _for(self, sources):
-        """This solver, or the faster one for sources that lie in the plane, if they do and there is one."""
-        if self._grid or self._in_plane or not self._lie_flat(sources):
-            return self
-        if self._flat is None:
-            flat = copy.copy(self)
-            flat._library, flat._in_plane = self._flat_library(), True
-            self._flat = flat
-        return self._flat
+        """This solver, or a faster one for these sources, if there is one: for those that lie in the plane, and for
+        several sets of them, two, four or eight at once."""
+        flat = self._in_plane or (self._lie_flat(sources) and not self._grid)
+        sets, vectors = self._sets(sources) or 1, 1
+        if self.target in self._method.vector_targets and not (self._grid and self.gradient):
+            vectors = next((v for v in (1, 2, 4) if sets <= v), 8)
+        if (flat, vectors) not in self._variants:
+            other = copy.copy(self)
+            other._library, other._in_plane, other._vectors = self._variant_library(flat, vectors), flat, vectors
+            self._variants[flat, vectors] = other
+        return self._variants[flat, vectors]
 
     def build(self, positions, *, targets=None, theta=None, ncrit=None):
         """Build a tree over `positions`, (n, 3), or (n, 2) in a `Plane`, to solve for many sets of sources.
@@ -565,7 +581,7 @@ class Tree:
             raise ValueError("theta must be positive and ncrit at least 1")
         self.fmm, self.size, self.targets = fmm, len(x), len(x if y is None else y)
         self._built_from = x.copy(), None if y is None else y.copy(), theta, ncrit   # to build another one
-        self._lattice, self._lattice_order, self._flat = None, lattice_order, None
+        self._lattice, self._lattice_order, self._variants = None, lattice_order, {}
         if fmm.domain.period is not None:
             period, copies = check_lattice(fmm.domain.period, fmm.domain.copies, fmm.domain.dim)
             self._ends = [_pad(p) for p in (x, x if y is None else y)]
@@ -611,6 +627,10 @@ class Tree:
         """Sum over the sources, (n,) or (n, source_size), at every position, leaving out self-interaction,
         or at every target. In a `Plane`, dipoles that lie in it can be (n, 2), and quadrupoles (n, 3), which is faster.
 
+        For k sets of sources at the same positions, give charges as (n, k) and others as (n, k, source_size), with
+        results of (n, k) and (n, k, 3). The Cartesian and kernel-independent backends do up to eight sets at once,
+        faster than one after the other. The others take as long as k solves.
+
         method: "fmm", "barnes-hut", or "direct" for the exact sum. The last two always run on the CPU.
         Of periodic copies, it adds up the closest exactly.
         Returns the potential (n,), the field (n, 3) and its gradient (n, 3, 3), as chosen in `FMM`: a tuple if there
@@ -621,43 +641,67 @@ class Tree:
             raise ValueError(f"method must be one of {sorted(_METHODS)}")
         if method == "barnes-hut" and self.fmm._grid:
             raise ValueError(f"the {self.fmm.backend} backend has no Barnes-Hut method")
-        fmm = self.fmm._for(sources)
-        if fmm is not self.fmm:
-            if self._flat is None:
-                x, y, theta, ncrit = self._built_from
-                self._flat = Tree(fmm, x, theta, ncrit, y, self._lattice_order, warn=False)
-            return self._flat(sources, method)
-        number = np.complex128 if fmm._complex else np.float64
+        number = np.complex128 if self.fmm._complex else np.float64
         s = np.ascontiguousarray(sources, dtype=number)
-        flat, size = fmm._lie_flat(s), fmm.source_size
+        flat, size, sets = self.fmm._lie_flat(s), self.fmm.source_size, self.fmm._sets(s)
         if s.shape != (self.size, size) and not (size == 1 and s.shape == (self.size,)) and not (
+                sets and s.shape[0] == self.size and (s.ndim == 2 or s.shape[2] == size)) and not (
                 flat and len(s) == self.size):
-            also = f", or ({self.size}, {fmm.source_order + 1}) if they lie in the plane" * (
-                fmm.domain.dim < fmm._dim and size > 1)
-            raise ValueError(f"sources must have shape ({self.size}, {size}){also}, not {s.shape}")
-        s = full = s.reshape(self.size, -1)
+            also = f", or ({self.size}, {self.fmm.source_order + 1}) if they lie in the plane" * (
+                self.fmm.domain.dim < self.fmm._dim and size > 1)
+            several = f"({self.size}, k)" if size == 1 else f"({self.size}, k, {size})"
+            raise ValueError(f"sources must have shape ({self.size}, {size}){also}, or {several} for k sets of them, "
+                             f"not {s.shape}")
+        fmm = self.fmm._for(s)
+        if fmm is not self.fmm:
+            if fmm not in self._variants:
+                x, y, theta, ncrit = self._built_from
+                self._variants[fmm] = Tree(fmm, x, theta, ncrit, y, self._lattice_order, warn=False)
+            return self._variants[fmm](s, method)
+        s = full = s.reshape(self.size, sets or 1, -1)
         if flat:   # with the components out of the plane, which are 0
             shell = shell_indices(3, fmm.source_order)
-            full = np.zeros((self.size, size), dtype=number)
-            full[:, [i for i, n in enumerate(shell) if n[2] == 0]] = s
+            full = np.zeros((*s.shape[:2], size), dtype=number)
+            full[:, :, [i for i, n in enumerate(shell) if n[2] == 0]] = s
             s = s if fmm._in_plane else full
-        out = np.zeros((self.targets, self.fmm._columns), dtype=number)
-        near = s if self._lattice is None else np.tile(s, (len(self._lattice.near_shifts), 1))
-        self.fmm._library.call("fmmgen_solve", self._handle, near.view(np.float64),
-                               out.view(np.float64), _METHODS[method])
+        out = np.zeros((self.targets, s.shape[1], fmm._columns), dtype=number)
+        for v in range(0, s.shape[1], fmm._vectors):
+            self._solve(s[:, v:v + fmm._vectors], out[:, v:v + fmm._vectors], method)
         if self._lattice is not None:
-            self._lattice.add(self.fmm._library.lib, *self._ends, full, out, self.fmm._computed)
+            for v in range(s.shape[1]):
+                far = np.zeros((self.targets, fmm._columns), dtype=number)
+                self._lattice.add(fmm._library.lib, *self._ends, np.ascontiguousarray(full[:, v]), far, fmm._computed)
+                out[:, v] += far
+        if sets is None:
+            out = out[:, 0]
         potential, field, _ = fmm._computed
         d, results = fmm._dim, []
         if fmm.potential:
-            results.append(out[:, 0])
+            results.append(out[..., 0])
         if fmm.field:
-            results.append(out[:, int(potential):][:, :d])
+            results.append(out[..., int(potential):][..., :d])
         if fmm.gradient:
             pairs = np.zeros((d, d), dtype=int)
             pairs[np.triu_indices(d)] = np.arange(d * (d + 1) // 2)
-            results.append(out[:, output_size(d, potential, field):][:, np.maximum(pairs, pairs.T)])
+            results.append(out[..., output_size(d, potential, field):][..., np.maximum(pairs, pairs.T)])
         return results[0] if len(results) == 1 else tuple(results)
+
+    def _solve(self, s, out, method):
+        """One run for as many sets of sources as the library does at once, or fewer, (n, sets, numbers), into `out`."""
+        together, sets = self.fmm._vectors, s.shape[1]
+        if together > 1:   # the sets go next to each other, and those missing are 0
+            packed = np.zeros((self.size, s.shape[2], together), dtype=s.dtype)
+            packed[:, :, :sets] = s.transpose(0, 2, 1)
+            s = packed
+        s = np.ascontiguousarray(s.reshape(self.size, -1))
+        if self._lattice is not None:
+            s = np.tile(s, (len(self._lattice.near_shifts), 1))
+        result = out if out.flags.c_contiguous and together == 1 else np.zeros(
+            (self.targets, self.fmm._columns, together), dtype=out.dtype)
+        self.fmm._library.call("fmmgen_solve", self._handle, s.view(np.float64),
+                               result.reshape(self.targets, -1).view(np.float64), _METHODS[method])
+        if result is not out:
+            out[:] = result[:, :, :sets].transpose(0, 2, 1)
 
     def errors(self, sources, method="fmm", *, samples=1000, seed=0):
         """How far a solve is from direct sums, which are done at some of the points only, picked at random.

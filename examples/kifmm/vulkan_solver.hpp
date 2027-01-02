@@ -2,6 +2,7 @@
 // What the GPU solvers on the octree of kifmm_tree.hpp share: buffers, the recording of work, P2P, and M2L by FFT.
 #include "fft_factors.hpp"
 #include "kifmm_tree.hpp"
+#include "several.hpp"
 #include "vulkan/vulkan_context.hpp"
 
 #include <algorithm>
@@ -24,7 +25,10 @@ struct Block { float shift[3]; uint32_t begin, end; };                   // bodi
 struct Patch { uint32_t row, begin, end; float h; };                     // points of a cell, and their range of blocks
 struct Entry { float shift[3]; float h; uint32_t row; };                 // points of a cell, seen from a leaf
 struct FamilyOut { uint32_t child; float scale; };
-struct Push { uint32_t first, last; union { float alpha; uint32_t offset; }; uint32_t terms, add; };
+struct Push { uint32_t first, last; union { float alpha; uint32_t offset; }; uint32_t terms, add, from, to; };
+
+// Time for one more set of sources, relative to that of the first: of direct sums, and of matrix products.
+constexpr double MORE_PAIRS = 0.5, MORE_PRODUCTS = 0.25;
 
 struct Shader { const uint32_t *spirv; size_t bytes; };
 
@@ -79,6 +83,9 @@ protected:
     for (auto &p : pipelines) vk->free_pipeline(*p);
     for (Buffer &b : owned) vk->free_buffer(b);
   }
+
+  //! Floats per source. For several sets, a vec4 for the position and an array of vec2, vec4 or mat2x4.
+  size_t source_floats() const { return SETS == 1 ? 3 + NQ : 4 + (NQ * SETS + 3) / 4 * 4; }
 
   // -- resources --------------------------------------------------------------
 
@@ -162,7 +169,8 @@ protected:
   //! those of a target of each leaf.
   template <typename Body>
   void record_bodies(const char *stage, const std::vector<double> &cost, Body body) {
-    const double most = 4e9 / (1 + shape.source_order);   // see P2P_PER_SUBMIT in vulkan_fmm.cpp
+    // See P2P_PER_SUBMIT in vulkan_fmm.cpp. More sets take less than that many times longer.
+    const double most = 4e9 / (1 + shape.source_order) / (1.0 + (double)(SETS - 1) / 8);
     size_t first = 0, last = 0;
     double work = 0.0;
     for (size_t row = 0; row < lists.leaves.size(); row++) {
@@ -230,8 +238,10 @@ protected:
     for (uint32_t c : l.local.values) through += t.cells[c].bodies.size();
     const bool complex = shape.components == 2;
     const double pair = 0.0083 * (0.55 + 0.45 * shape.source_size) * (complex ? 3.5 : 1.0) * (accurate ? 1.35 : 1.0);
-    const double far = (3.6 * std::pow(order, 4) * l.families.size() + leaf * l.leaves.size()) * shape.components;
-    return pair * (pairs + 1.7 * points * through) + far;
+    const double more = (double)(SETS - 1);
+    const double far = (3.6 * std::pow(order, 4) * l.families.size() * (double)SETS
+                        + leaf * l.leaves.size() * (1.0 + MORE_PRODUCTS * more)) * shape.components;
+    return pair * (1.0 + MORE_PAIRS * more) * (pairs + 1.7 * points * through) + far;
   }
 
   /*! The tree and its lists, and buffers for what goes in and out. ncrit: 0 picks the fastest. points: per cell;
@@ -260,8 +270,8 @@ protected:
         targets.as<uint32_t>()[4 * (size_t)t + 3] = row;
       }
     }
-    sources = buffer(4 * n * (3 + NQ), Memory::Upload);
-    results = buffer(4 * row() * nt * shape.components, Memory::ReadBack);
+    sources = buffer(4 * n * source_floats(), Memory::Upload);
+    results = buffer(4 * row() * nt * shape.components * SETS, Memory::ReadBack);
   }
 
   //! Forget what was only needed to record.
@@ -296,7 +306,8 @@ protected:
   }
 
   //! From cells to the targets of the leaves that have them in their W list. alpha: where their points are.
-  void record_m2p(const Pipeline &p, const Buffer &points, uint32_t per_cell, const Buffer &up, double alpha) {
+  void record_m2p(const Pipeline &p, const Buffer &points, uint32_t per_cell, const Buffer &up, double alpha,
+                  uint32_t between_sets = 0) {
     if (lists.far.values.empty()) return;
     std::vector<Entry> entries;
     std::vector<double> cost;
@@ -310,15 +321,17 @@ protected:
       use(c, p, m2p);
       Push push{};
       push.alpha = (float)alpha;
+      push.terms = between_sets;
       dispatch(c, p, push, first, last);
     });
   }
 
   /*! M2L acts on families of eight siblings. Each batch transforms what is in `up` for its source
-      families, multiplies it, and transforms it back to `down` for its targets, times scale(level). */
+      families, multiplies it, and transforms it back to `down` for its targets, times scale(level).
+      Several sets of sources are as many more cells: `cells` for each. */
   template <typename Scale>
   void record_m2l(const Shader &forward_code, const Shader &product_code, const Shader &inverse_code,
-                  const M2LTables &m, const Buffer &up, const Buffer &down, const Scale &scale) {
+                  const M2LTables &m, const Buffer &up, const Buffer &down, const Scale &scale, uint32_t cells = 0) {
     if (lists.families.empty()) return;
     const size_t family_bytes = (size_t)m.frequencies() * 8 * 2 * 4;
     const VkPhysicalDeviceLimits &limit = vk->properties.limits;
@@ -328,9 +341,12 @@ protected:
     const M2LPlan plan = plan_m2l(tree, lists.families, most, !shape.one_set);
     std::vector<uint32_t> source_families;
     std::vector<FamilyOut> target_families;
-    for (uint32_t b : plan.parents) source_families.push_back(tree.cells[b].child);
-    for (const Family &f : lists.families)
-      target_families.push_back({tree.cells[f.parent].child, (float)scale(tree.cells[f.parent].level + 1)});
+    for (uint32_t set = 0; set < SETS; set++) {
+      for (uint32_t b : plan.parents) source_families.push_back(set * cells + tree.cells[b].child);
+      for (const Family &f : lists.families)
+        target_families.push_back({set * cells + tree.cells[f.parent].child, (float)scale(tree.cells[f.parent].level + 1)});
+    }
+    const uint32_t all_sources = count32(plan.parents.size()), all_targets = count32(lists.families.size());
     Buffer source_spectra = buffer(plan.max_sources * family_bytes, Memory::Device);
     Buffer target_spectra = buffer(plan.max_targets * family_bytes, Memory::Device);
     Buffer twiddles = table(m.twiddles), neighbour_table = table(plan.neighbours);
@@ -348,17 +364,17 @@ protected:
     for (const auto &f : m.factors)
       product_sets.push_back(bind(product, {neighbour_table, table(f), source_spectra, target_spectra}));
 
-    for (const Batch &b : plan.batches) record("M2L", [&](VkCommandBuffer c) {
+    for (const Batch &b : plan.batches) for (uint32_t set = 0; set < SETS; set++) record("M2L", [&](VkCommandBuffer c) {
       use(c, forward, forward_set);
-      groups(c, forward, Push{b.source, b.sources, {}, 0, 0}, 8 * b.sources, m.modes);
+      groups(c, forward, Push{set * all_sources + b.source, b.sources, {}, 0, 0, 0, 0}, 8 * b.sources, m.modes);
       barrier(c);
       use(c, product, product_sets[set_of(b.level)]);
-      Push push{b.target, b.targets, {}, 0, 0};
+      Push push{b.target, b.targets, {}, 0, 0, 0, 0};
       push.offset = b.sources;
       groups(c, product, push, (b.targets + LOCAL_SIZE - 1) / LOCAL_SIZE, m.frequencies());
       barrier(c);
       use(c, inverse, inverse_set);
-      groups(c, inverse, Push{b.target, b.targets, {}, 0, 0}, 8 * b.targets);
+      groups(c, inverse, Push{set * all_targets + b.target, b.targets, {}, 0, 0, 0, 0}, 8 * b.targets);
     });
   }
 
@@ -367,16 +383,23 @@ protected:
   void run(const double *q, double *F, double factor = 1.0) {
     timers.start();
     const size_t n = tree.original.size();
-    double most = 0.0;
+    const uint32_t NC = shape.components;
+    double most[SETS] = {};   // of each set, as one may be much larger than another
     #pragma omp parallel for reduction(max:most)
-    for (size_t i = 0; i < n * NQ; i++) most = std::max(most, std::abs(q[i]));
-    if (most == 0.0) most = 1.0;
+    for (size_t i = 0; i < n * NQ * SETS; i++) most[i / NC % SETS] = std::max(most[i / NC % SETS], std::abs(q[i]));
+    for (double &v : most) if (v == 0.0) v = 1.0;
     float *const s = sources.as<float>();
     #pragma omp parallel for
     for (size_t m = 0; m < n; m++) {
-      float *to = s + m * (3 + NQ);
+      float *to = s + m * source_floats();
+      const double *from = q + (size_t)NQ * SETS * tree.original[m];
       for (int d = 0; d < 3; d++) to[d] = (float)tree.body[m][d];
-      for (uint32_t k = 0; k < NQ; k++) to[3 + k] = (float)(q[NQ * (size_t)tree.original[m] + k] / most);
+      if (SETS == 1) {
+        for (uint32_t k = 0; k < NQ; k++) to[3 + k] = (float)(from[k] / most[0]);
+      } else {
+        for (uint32_t k = 0; k < NQ; k++) for (size_t v = 0; v < SETS; v++)
+          to[4 + k * SETS + v] = (float)(from[(k / NC * SETS + v) * NC + k % NC] / most[v]);
+      }
     }
 
     // One submission per command buffer: the driver's time limit applies to each.
@@ -391,15 +414,16 @@ protected:
     check(vkResetFences(vk->device, 1, &fence), "vkResetFences");
     timers.cpu("wait for the GPU");
 
-    const double potential = most / factor * std::pow(tree.H, -1 - (int)shape.source_order), field = potential / tree.H;
+    const double potential = 1.0 / factor * std::pow(tree.H, -1 - (int)shape.source_order), field = potential / tree.H;
     const double scale[3] = {potential, field, field / tree.H};
-    const uint32_t NC = shape.components, OUT = shape.outputs;
+    const uint32_t OUT = shape.outputs;
     const float *const r = results.as<float>();
     #pragma omp parallel for
     for (size_t m = 0; m < tree.target.size(); m++)
       for (uint32_t k = 0; k < OUT; k++)
-        for (uint32_t c = 0; c < NC; c++)
-          F[(OUT * (size_t)tree.target_original[m] + k) * NC + c] = r[(m * NC + c) * row() + k] * scale[(k > 0) + (k > 3)];
+        for (uint32_t c = 0; c < NC; c++) for (size_t v = 0; v < SETS; v++)
+          F[((OUT * (size_t)tree.target_original[m] + k) * SETS + v) * NC + c] = most[v] * scale[(k > 0) + (k > 3)] *
+              (SETS == 1 ? r[(m * NC + c) * row() + k] : r[((4 * m + k) * NC + c) * SETS + v]);
     timers.cpu("download");
     timers.report();
   }

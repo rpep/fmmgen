@@ -47,7 +47,9 @@ on the GPU pick what should be fastest for these positions.
 
 ## Solving and measuring
 
-A tree is called with the sources:
+A tree is called with the sources: charges are `(n,)`, others `(n, numbers of each)`. For
+[several sets of them](guides/accuracy.md#several-sets-of-sources) at once, charges are `(n, sets)` and others
+`(n, sets, numbers of each)`.
 
 | Option | Default | |
 |---|---|---|
@@ -74,7 +76,7 @@ passes on to the backend.
 | `backend` | `"cartesian"` | a name, or `{order: name, "default": name}` for different ones at different orders |
 | `far_kernel` | `None` | another kernel for everything but the direct sums |
 | `source_order` | 0 | as for `FMM` |
-| `nchannels` | 1 | sets of sources that are solved together, with one derivative tensor (Cartesian only) |
+| `nchannels` | 1 | sets of sources that are solved together, with one derivative tensor (Cartesian only). One set after the other in every array, and any number of them, but slower than `vectors` |
 | `orders` | all up to `order` | a list of the orders to write |
 | `language` | `"c"` | or `"c++"` or `"fortran"`. [Which backend writes which](guides/generating-code.md) |
 | `manifest` | `True` | whether to write `name.json`, a list of what was generated |
@@ -86,6 +88,7 @@ These work with the Cartesian backend, and those marked * with the spherical one
 | `potential`*, `field`* | `True` | what the operators compute. The spherical ones always include the potential |
 | `targets` | `("cpu",)` | with `"vulkan"` as well, also GPU shaders. This one the kernel-independent and interpolation backends have too. `"cuda"` on its own writes CUDA functions |
 | `planar`* | `False` | also write operators for points in the plane z = 0. `"in-plane"`: the same for dipoles in it, which are then two numbers in every function |
+| `vectors` | 1 | [sets of sources that every function does at once](guides/generating-code.md#several-sets-of-sources-at-once), a power of two (C, C++ and Fortran, and up to 8 for shaders). The kernel-independent backend has it too |
 | `compress` | `False` | also write trace-free operators, with (p+1)² coefficients (1/r only, charges and dipoles) |
 | `include_dir`*, `src_dir`* | here | folders for the header and the sources. All backends |
 | `prefix`* | none | put before the name of every function, to use several sets in one program (C and C++) |
@@ -147,7 +150,7 @@ The spherical backend, `fmmgen.sh.generate_sh_code`, has these:
 | | |
 |---|---|
 | `FMMGEN_CACHE_DIR` | where compiled libraries are kept. By default `fmmgen` in the user's cache directory |
-| `CXX` | the C++ compiler, with any flags |
+| `CXX` | the C++ compiler, with any flags, such as `-DFMMGEN_LANES=8` for [another SIMD width](guides/generating-code.md#several-sets-of-sources-at-once) |
 | `GLSLC` | the compiler for shaders |
 | `EIGEN3_INCLUDE_DIR` | the headers of Eigen, instead of those that come with fmmgen |
 | `FMMGEN_VK_DEVICE` | which GPU, by its index from 0 |
