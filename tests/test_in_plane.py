@@ -155,8 +155,6 @@ def test_sizes(order, source_order):
 @pytest.mark.parametrize("backend, kernel", [("cartesian", power_law(1)), ("cartesian", yukawa(1.0)),
                                              ("spherical", power_law(1))])
 def test_generated_code_takes_two_numbers(tmp_path, backend, kernel, language):
-    if backend == "spherical" and language == "fortran":
-        pytest.skip("this backend writes no Fortran")
     man = fmmgen.generate(kernel, 3, "operators", backend=backend, orders=[3], source_order=1, language=language,
                           planar="in-plane", src_dir=str(tmp_path), include_dir=str(tmp_path))
     assert man.layouts[3]["source"] == man.variants["planar"][3]["source"] == 2

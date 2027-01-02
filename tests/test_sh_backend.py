@@ -33,7 +33,7 @@ def test_only_laplace_charges_and_dipoles_are_supported(tmp_path):
     with pytest.raises(ValueError, match="compressed"):
         generate(power_law(1), 3, "s", compress=True, **kw)
     with pytest.raises(ValueError, match="language"):
-        generate(power_law(1), 3, "s", language="fortran", **{k: v for k, v in kw.items()})
+        generate(power_law(1), 3, "s", language="pascal", **kw)
     assert not list(tmp_path.glob("s.*"))  # nothing is written for a refused request
     # recommend lists it for Laplace charges and says why not otherwise
     rows = {n: why for n, _, why in fmmgen.recommend(Problem(power_law(1)), [4])[4]}
