@@ -14,6 +14,7 @@ What to compute, and how. Each combination is compiled once, and then kept.
 | `source_order` | 0 | 0 for charges, 1 for dipoles, 2 for quadrupoles, and so on |
 | `potential` | `True` | whether to compute the potential |
 | `field` | `True` | whether to compute the field. Without it a solve is faster |
+| `gradient` | `False` | whether to compute the [gradient of the field](getting-started.md#the-gradient-of-the-field) too. It takes up to twice as long, and an `order` of at least `source_order + 2` |
 | `domain` | that of the kernel | where the particles are: `fmmgen.Space()`, or `fmmgen.Plane()` for [points in a plane](guides/plane.md). A two-dimensional kernel is always in a `Plane()`. Either can [repeat them](guides/periodic.md). See [below](#domains) |
 | `backend` | `"cartesian"` | or `"spherical"`, `"kernel-independent"`, `"interpolation"`, or one [of your own](adding-a-method.md). See [choosing a backend](guides/backends.md) |
 | `target` | `"cpu"` | or `"vulkan"`, for [a GPU](guides/gpu.md) |

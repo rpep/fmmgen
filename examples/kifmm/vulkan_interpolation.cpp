@@ -10,7 +10,7 @@ using namespace kifmm;
 namespace {
 
 constexpr Shape SHAPE{1, FMMGEN_INTERPOLATION_SOURCES, FMMGEN_INTERPOLATION_SOURCE_ORDER,
-                      FMMGEN_INTERPOLATION_HOMOGENEOUS};
+                      FMMGEN_INTERPOLATION_HOMOGENEOUS, FMMGEN_INTERPOLATION_OUTPUTS};
 
 // As the shaders declare them.
 struct Leaf { uint32_t cell, begin, end; float inverse; };   // inverse: of the half-width

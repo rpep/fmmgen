@@ -218,6 +218,11 @@ def generate_L_shift_operators(order, symbols, L_dict, source_order=0):
     return L_shift_operators
 
 
+def _second_derivatives(symbols):
+    """Pairs of coordinates, in the order of the outputs: xx, xy, xz, yy, yz, zz."""
+    return [(a, b) for i, a in enumerate(symbols) for b in symbols[i:]]
+
+
 def generate_M2P_operators(
     order,
     symbols,
@@ -226,6 +231,7 @@ def generate_M2P_operators(
     field=True,
     source_order=0,
     harmonic_derivs=False,
+    gradient=False,
 ):
     """
     generate_M2L_operators(order, symbols, index_dict)
@@ -253,10 +259,13 @@ def generate_M2P_operators(
         terms.append(Fy)
         terms.append(Fz)
 
+    if gradient:
+        terms += [-sp.diff(V, a, b).subs(1 / R, "Rinv") for a, b in _second_derivatives(symbols)]
+
     return terms
 
 
-def generate_L2P_operators(order, symbols, L_dict, potential=True, field=True):
+def generate_L2P_operators(order, symbols, L_dict, potential=True, field=True, gradient=False):
     """
     generate_L2P_operators(order, symbols, index_dict):
 
@@ -301,10 +310,14 @@ def generate_L2P_operators(order, symbols, L_dict, potential=True, field=True):
         terms.append(Fx)
         terms.append(Fy)
         terms.append(Fz)
+    if gradient:
+        for a, b in _second_derivatives(range(3)):
+            deriv = tuple((a == d) + (b == d) for d in range(3))
+            terms.append(-phi_deriv(order, symbols, L_dict, deriv=deriv))
     return terms
 
 
-def generate_P2P_operators(symbols, M_dict, potential=True, field=True, source_order=0):
+def generate_P2P_operators(symbols, M_dict, potential=True, field=True, source_order=0, gradient=False):
     order = source_order
     M_dict, _ = generate_mappings(source_order, symbols, "grevlex", source_order=source_order)
     x, y, z = sp.symbols("x y z")
@@ -337,6 +350,8 @@ def generate_P2P_operators(symbols, M_dict, potential=True, field=True, source_o
         terms.append(Fx)
         terms.append(Fy)
         terms.append(Fz)
+    if gradient:
+        terms += [-sp.diff(V, a, b).subs(1 / R, "Rinv") for a, b in _second_derivatives((x, y, z))]
     return terms
 
 
@@ -567,7 +582,8 @@ def generate_M2L_compressed(order, symbols, M_dict, L_dict, keep_M, keep_L,
 # This is verified by direct construction in tests/test_planar.py, not just
 # asserted here.
 #
-# The local array's retained set is n_z <= 1 if the field is wanted, else
+# The local array's retained set is n_z <= 2 if the gradient of the field is
+# wanted, n_z <= 1 if the field is, else
 # n_z <= 0: L2P only ever reads L at n_z = 0 for the potential/Fx/Fy (the
 # evaluation point's z-offset is 0, killing any n_z >= 1 term) and at n_z = 1
 # for Fz (one extra z-derivative before evaluating at dz = 0). This is a
@@ -585,20 +601,21 @@ def generate_M2L_compressed(order, symbols, M_dict, L_dict, keep_M, keep_L,
 # to reconstruct excluded entries that are NOT zero.
 # --------------------------------------------------------------------------
 
-def _planar_keep(order, symbols, source_order, max_nz):
+def _planar_keep(order, symbols, source_order, max_nz, even=False):
     """Retained indices {n : |n| <= order, n_z <= max_nz}, contiguously
     reindexed in the same relative order as generate_mappings.
 
     Deliberately independent of fmmgen.harmonic.keep_mappings, which fixes
     max_nz = 1 unconditionally (the trace-free relation does not depend on
     source_order). Here max_nz is source_order for the multipole array, or
-    0/1 for the local array depending on whether the field is wanted -- see
-    the module-level note above.
+    0, 1 or 2 for the local array depending on what is wanted -- see the
+    module-level note above. even: leave out odd n_z, which are zero when
+    nothing breaks the symmetry between the two sides of the plane.
     """
     if order < 0:
         return {}
     full, _ = generate_mappings(order, symbols, source_order=source_order)
-    kept = [n for n in full if n[2] <= max_nz]
+    kept = [n for n in full if n[2] <= max_nz and not (even and n[2] % 2)]
     return {n: i for i, n in enumerate(kept)}
 
 
@@ -647,17 +664,19 @@ def Nterms_planar_M(order, source_order, max_nz=None):
     return sum(tri(order - j) - tri(s - j - 1) for j in range((s if max_nz is None else max_nz) + 1))
 
 
-def _keep_sets_planar(order, symbols, source_order, field=True, in_plane=False):
+def _keep_sets_planar(order, symbols, source_order, field=True, in_plane=False, gradient=False):
     """Retained index sets for the planar multipole and local arrays.
 
     Mirrors _keep_sets' asymmetry (the multipole spans s <= |n| <= p while
     the local spans |m| <= p - s) but with planar's own, source_order- and
     field-dependent cutoffs rather than harmonic's fixed n_z <= 1.
 
-    in_plane: moments, and so the field, are in the plane too. Then nothing has a z part, and n_z = 0 for both.
+    in_plane: moments, and so the field, are in the plane too. Then nothing has a z part, and n_z = 0 for both,
+    besides n_z = 2 of the local array for the gradient of the field.
     """
     keep_M = _planar_keep(order, symbols, source_order, max_nz=0 if in_plane else source_order)
-    keep_L = _planar_keep(order - source_order, symbols, 0, max_nz=1 if field and not in_plane else 0)
+    most = 2 if gradient else 1 if field and not in_plane else 0
+    keep_L = _planar_keep(order - source_order, symbols, 0, max_nz=most, even=in_plane)
     return keep_M, keep_L
 
 

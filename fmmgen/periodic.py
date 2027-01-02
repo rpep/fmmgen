@@ -20,6 +20,7 @@ import sympy as sp
 
 from .bessel import NUMPY
 from .kernel import shell_indices
+from .utils import output_size
 
 _TABLE = 26            # Chebyshev points per axis for F
 _BLOCKS = (5, 7, 10, 14, 20, 28, 40)   # sizes of the blocks of copies for the extrapolation
@@ -211,17 +212,18 @@ class Lattice:
         """Sources for the FMM: every close copy, the original included."""
         return (positions[None] + self.near_shifts[:, None, :positions.shape[1]]).reshape(-1, positions.shape[1])
 
-    def add(self, library, positions, targets, S, out):
+    def add(self, library, positions, targets, S, out, computed):
         """Add what the distant copies of sources S, (n, source size), do at the targets to `out`.
 
-        Its columns are the potential, the field, or both. library: the compiled one of any `FMM`.
+        computed: which of the potential, the field and its gradient are its columns.
+        library: the compiled one of any `FMM`.
         """
         if self.matrix is None:
             return
         shell = shell_indices(self.dim, self.source_order)
         powers = np.array([(*n, 0)[:3] for n in sorted(shell, key=shell.get)], dtype=np.int32)
         if self.dim == 2:   # the grids are three-dimensional, but nothing depends on z
-            out, wanted = np.zeros((len(out), {1: 1, 2: 3, 3: 4}[out.shape[1]])), out
+            out, wanted = np.zeros((len(out), output_size(3, *computed))), out
         parts = 2 if np.iscomplexobj(S) else 1
         node = _points(self.p)
         apart = node[:, None] - node + np.eye(self.p)
@@ -237,7 +239,8 @@ class Lattice:
         library.fmmgen_spread(self.p, node, weight, self.centre[1], self.half[1], targets, len(targets),
                               np.ascontiguousarray(grid), parts, out.shape[1], out.view(np.float64))
         if self.dim == 2:
-            wanted += out[:, :wanted.shape[1]]
+            kept = [k for part, k in zip(computed, ([1], [1, 1, 0], [1, 1, 0, 1, 0, 0])) if part]
+            wanted += out[:, np.concatenate(kept) == 1]
 
 
 def check_lattice(period, copies, dim):

@@ -16,7 +16,10 @@ using namespace kifmm;
 namespace {
 
 constexpr size_t NS = FMMGEN_INTERPOLATION_SOURCES, SO = FMMGEN_INTERPOLATION_SOURCE_ORDER;
-constexpr size_t DERIVATIVES = (SO > 1 ? SO : 1) + 1;   // of the interpolating polynomials, from the 0th
+constexpr size_t OUT = FMMGEN_INTERPOLATION_OUTPUTS;     // potential, field and maybe the gradient of the field
+constexpr size_t AT_TARGETS = OUT > 4 ? 3 : 2;           // derivatives of the interpolating polynomials, from the 0th
+constexpr size_t DERIVATIVES = SO + 1 > AT_TARGETS ? SO + 1 : AT_TARGETS;
+constexpr bool wanted(size_t k) { return k == 0 ? WANT_POTENTIAL : k < 4 ? WANT_FIELD : true; }
 
 //! Particles, as one array per component.
 struct Bodies {
@@ -27,18 +30,17 @@ struct Bodies {
   //! exactly there do not act.
   template <bool SKIP>
   void act(size_t begin, size_t end, double px, double py, double pz, double *sum) const {
-    double a = 0, b = 0, c = 0, d = 0;
-    #pragma omp simd reduction(+:a, b, c, d)
+    double total[OUT] = {};
+    #pragma omp simd reduction(+:total)
     for (size_t j = begin; j < end; j++) {
-      double S[NS], f[4];
+      double S[NS], f[OUT];
       for (size_t k = 0; k < NS; k++) S[k] = q[k][j];
       const double dx = px - x[j], dy = py - y[j], dz = pz - z[j];
       fmmgen_interpolation_sources(dx, dy, dz, S, f);
       const bool acts = !SKIP || dx != 0.0 || dy != 0.0 || dz != 0.0;
-      if (WANT_POTENTIAL) a += acts ? f[0] : 0.0;
-      if (WANT_FIELD) b += acts ? f[1] : 0.0, c += acts ? f[2] : 0.0, d += acts ? f[3] : 0.0;
+      for (size_t k = 0; k < OUT; k++) if (wanted(k)) total[k] += acts ? f[k] : 0.0;
     }
-    sum[0] += a; sum[1] += b; sum[2] += c; sum[3] += d;
+    for (size_t k = 0; k < OUT; k++) sum[k] += total[k];
   }
 
   double potential(size_t begin, size_t end, double px, double py, double pz) const {
@@ -114,14 +116,14 @@ void InterpolationFMM::direct(const double *x, size_t n, const double *q, double
   }
   #pragma omp parallel for
   for (size_t i = 0; i < (y ? m : n); i++) {
-    double sum[4] = {};
+    double sum[OUT] = {};
     if (y) {
       all.act<true>(0, n, y[3*i], y[3*i + 1], y[3*i + 2], sum);
     } else {
       all.act<false>(0, i, x[3*i], x[3*i + 1], x[3*i + 2], sum);
       all.act<false>(i + 1, n, x[3*i], x[3*i + 1], x[3*i + 2], sum);
     }
-    std::copy(sum, sum + 4, F + 4*i);
+    std::copy(sum, sum + OUT, F + OUT*i);
   }
 }
 
@@ -207,15 +209,19 @@ struct InterpolationFMM::Impl {
     }
   }
 
-  //! Interpolate the potential of a leaf, and minus its gradient, at its particles.
+  //! Interpolate the potential of a leaf at its particles, with its derivatives.
   void l2p(uint32_t leaf, double *l, double *out) {
     const Span span = tree.cells[leaf].targets;
     const double inverse = 1.0 / half_width(tree.cells[leaf].level), *L = potentials(leaf);
-    double *lx = l, *ly = l + 2 * p, *lz = l + 4 * p;
-    for (uint32_t m = span.begin; m < span.end; m++, out += 4) {
-      nodes.evaluate<2>(inverse * targets[m][0], lx);
-      nodes.evaluate<2>(inverse * targets[m][1], ly);
-      nodes.evaluate<2>(inverse * targets[m][2], lz);
+    double *lx = l, *ly = l + AT_TARGETS * p, *lz = l + 2 * AT_TARGETS * p;
+    for (uint32_t m = span.begin; m < span.end; m++, out += OUT) {
+      nodes.evaluate<AT_TARGETS>(inverse * targets[m][0], lx);
+      nodes.evaluate<AT_TARGETS>(inverse * targets[m][1], ly);
+      nodes.evaluate<AT_TARGETS>(inverse * targets[m][2], lz);
+      if constexpr (OUT > 4) {
+        interpolate_gradient(L, lx, ly, lz, inverse, out);
+        continue;
+      }
       double sum[4] = {};
       for (size_t z = 0; z < p; z++) {
         double value = 0.0, dx = 0.0, dy = 0.0;
@@ -234,6 +240,28 @@ struct InterpolationFMM::Impl {
     }
   }
 
+  //! The same with the gradient of the field.
+  void interpolate_gradient(const double *L, const double *lx, const double *ly, const double *lz, double inverse,
+                            double *out) const {
+    double sum[10] = {};
+    for (size_t z = 0; z < p; z++) {
+      double t[6] = {};   // 1, x, y, xx, xy, yy derivatives
+      for (size_t y = 0; y < p; y++) {
+        const double *line = L + (z * p + y) * p;
+        double a = 0.0, b = 0.0, c = 0.0;
+        #pragma omp simd reduction(+:a, b, c)
+        for (size_t i = 0; i < p; i++) { a += lx[i] * line[i]; b += lx[p + i] * line[i]; c += lx[2*p + i] * line[i]; }
+        t[0] += ly[y] * a; t[1] += ly[y] * b; t[2] += ly[p + y] * a;
+        t[3] += ly[y] * c; t[4] += ly[p + y] * b; t[5] += ly[2*p + y] * a;
+      }
+      const double v = lz[z], d = lz[p + z], dd = lz[2*p + z];
+      sum[0] += v * t[0]; sum[1] += v * t[1]; sum[2] += v * t[2]; sum[3] += d * t[0];
+      sum[4] += v * t[3]; sum[5] += v * t[4]; sum[6] += d * t[1]; sum[7] += v * t[5]; sum[8] += d * t[2]; sum[9] += dd * t[0];
+    }
+    out[0] += sum[0];
+    for (int k = 1; k < 10; k++) out[k] -= (k < 4 ? inverse : inverse * inverse) * sum[k];
+  }
+
   //! Potential of the sources of `leaf` at the points of `cell`.
   void p2l(uint32_t leaf, uint32_t cell) {
     const Span from = tree.cells[leaf].bodies;
@@ -248,18 +276,17 @@ struct InterpolationFMM::Impl {
   //! Potential and field of the charges at the points of `cell` at one particle, relative to its centre.
   void m2p(uint32_t cell, double x, double y, double z, double *out) {
     const double h = half_width(tree.cells[cell].level), *M = charges(cell);
-    double a = 0, b = 0, c = 0, d = 0;
+    double total[OUT] = {};
     for (size_t k = 0; k < p2; k++) {
       const double dy = y - h * nodes.node[k % p], dz = z - h * nodes.node[k / p];
-      #pragma omp simd reduction(+:a, b, c, d)
+      #pragma omp simd reduction(+:total)
       for (size_t i = 0; i < p; i++) {
-        double f[4];
+        double f[OUT];
         fmmgen_interpolation_charge(x - h * nodes.node[i], dy, dz, &M[k * p + i], f);
-        if (WANT_POTENTIAL) a += f[0];
-        if (WANT_FIELD) b += f[1], c += f[2], d += f[3];
+        for (size_t j = 0; j < OUT; j++) if (wanted(j)) total[j] += f[j];
       }
     }
-    out[0] += a; out[1] += b; out[2] += c; out[3] += d;
+    for (size_t j = 0; j < OUT; j++) out[j] += total[j];
   }
 
   std::array<const double *, 3> axes(const std::vector<double> *matrix, uint32_t octant) const {
@@ -324,19 +351,19 @@ struct InterpolationFMM::Impl {
     }
     #pragma omp parallel
     {
-      std::vector<double> l(6 * p), out;
+      std::vector<double> l(3 * AT_TARGETS * p), out;
       #pragma omp for schedule(dynamic, 4)
       for (size_t i = 0; i < lists.leaves.size(); i++) {
         const uint32_t leaf = lists.leaves[i];
         const Span to = tree.cells[leaf].targets;
-        out.assign((size_t)4 * to.size(), 0.0);
+        out.assign(OUT * to.size(), 0.0);
         for (uint32_t j = lists.near.offsets[i]; j < lists.near.offsets[i + 1]; j++) {
           const uint32_t from = lists.near.values[j];
           const Span span = tree.cells[from].bodies;
           const double s[3] = {shift(leaf, from, 0), shift(leaf, from, 1), shift(leaf, from, 2)};
           for (uint32_t m = to.begin; m < to.end; m++) {
             const double x = targets[m][0] + s[0], y = targets[m][1] + s[1], z = targets[m][2] + s[2];
-            double *sum = &out[(size_t)4 * (m - to.begin)];
+            double *sum = &out[OUT * (m - to.begin)];
             if (tree.separate) {
               bodies.act<true>(span.begin, span.end, x, y, z, sum);
             } else if (from == leaf) {   // all but itself
@@ -351,11 +378,11 @@ struct InterpolationFMM::Impl {
           const uint32_t from = lists.far.values[j];
           const double s[3] = {shift(leaf, from, 0), shift(leaf, from, 1), shift(leaf, from, 2)};
           for (uint32_t m = to.begin; m < to.end; m++)
-            m2p(from, targets[m][0] + s[0], targets[m][1] + s[1], targets[m][2] + s[2], &out[(size_t)4 * (m - to.begin)]);
+            m2p(from, targets[m][0] + s[0], targets[m][1] + s[1], targets[m][2] + s[2], &out[OUT * (m - to.begin)]);
         }
         if (far && tree.cells[leaf].level >= FAR_LEVEL) l2p(leaf, l.data(), out.data());
         for (uint32_t m = to.begin; m < to.end; m++)
-          std::copy_n(&out[(size_t)4 * (m - to.begin)], 4, F + 4 * (size_t)tree.target_original[m]);
+          std::copy_n(&out[OUT * (m - to.begin)], OUT, F + OUT * (size_t)tree.target_original[m]);
       }
     }
   }

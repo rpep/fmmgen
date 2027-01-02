@@ -4,4 +4,3 @@
   `__device__` functions, but they have only been compiled as C++, never with nvcc or on an NVIDIA GPU.
 - `backend="auto"` with a tolerance, which needs measured errors and timings of each backend, as orders are not
   comparable between them.
-- `backend="spherical"` with `target="vulkan"`.

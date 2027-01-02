@@ -42,7 +42,7 @@ def error(got, expected):
     ("spherical", "cpu", dict(source_order=1)),
     ("spherical", "cpu", dict(source_order=1, kernel=softened_power(1e-3), far_kernel=power_law(1))),
     *((b, "cpu", dict(source_order=1)) for b in GRID),
-    *(pytest.param(b, "vulkan", dict(source_order=1), marks=vulkan) for b in ["cartesian", *GRID]),
+    *(pytest.param(b, "vulkan", dict(source_order=1), marks=vulkan) for b in ["cartesian", "spherical", *GRID]),
     pytest.param("cartesian", "vulkan", dict(source_order=1, kernel=yukawa(1.0), accurate=True), marks=vulkan)])
 def test_same_results_as_in_space(backend, target, options):
     s = options["source_order"]

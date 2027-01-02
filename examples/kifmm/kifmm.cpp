@@ -16,14 +16,48 @@ namespace {
 constexpr int NC = FMMGEN_KIFMM_COMPONENTS;
 constexpr int NQ = FMMGEN_KIFMM_SOURCES * NC;        // numbers per source
 constexpr int SOURCE_ORDER = FMMGEN_KIFMM_SOURCE_ORDER;
+constexpr int OUT = FMMGEN_KIFMM_OUTPUTS;            // potential, field and maybe the gradient of the field
+constexpr bool WANT_GRADIENT = OUT > 4;
 
 //! Charges at points, or densities on a surface, as separate arrays. q[1] is only used if NC is 2.
 struct Sources { const double *x, *y, *z, *q[2]; };
 
-/*! Add the potential of sources [begin, end), and the field if asked for, at
+#if FMMGEN_KIFMM_OUTPUTS > 4
+/*! Add the potential, the field and its gradient (xx, xy, xz, yy, yz, zz) of sources [begin, end) at (x, y, z) to
+    `sum`, with the kernel s G(s r). A coincident source does not act. */
+inline void evaluate_gradient(const Sources &from, size_t begin, size_t end, double x, double y, double z, double s,
+                              double *sum) {
+  double total[OUT * NC] = {};
+  const double *const qr = from.q[0], *const qi = from.q[NC - 1];
+  #pragma omp simd reduction(+:total)
+  for (size_t j = begin; j < end; j++) {
+    const double d[3] = {x - from.x[j], y - from.y[j], z - from.z[j]};
+    const double r2 = d[0]*d[0] + d[1]*d[1] + d[2]*d[2], apart = r2 > 0.0 ? 1.0 : 0.0, r = std::sqrt(r2 + (1.0 - apart));
+    double g[2] = {0.0, 0.0}, f[2] = {0.0, 0.0}, b[2] = {0.0, 0.0};
+    fmmgen_kifmm_kernel(r, s, g, f);
+    fmmgen_kifmm_bend(r, s, b);
+    const double re = apart * qr[j], im = NC == 2 ? apart * qi[j] : 0.0, u = 1.0 / (r * r);
+    for (int c = 0; c < NC; c++) {
+      const double value = c ? g[0]*im + g[1]*re : g[0]*re - g[1]*im, slope = c ? f[0]*im + f[1]*re : f[0]*re - f[1]*im;
+      const double bend = u * (c ? b[0]*im + b[1]*re : b[0]*re - b[1]*im);
+      total[c] += value;
+      total[NC + c] += d[0]*slope; total[2*NC + c] += d[1]*slope; total[3*NC + c] += d[2]*slope;
+      total[4*NC + c] += slope + bend*d[0]*d[0]; total[5*NC + c] += bend*d[0]*d[1]; total[6*NC + c] += bend*d[0]*d[2];
+      total[7*NC + c] += slope + bend*d[1]*d[1]; total[8*NC + c] += bend*d[1]*d[2];
+      total[9*NC + c] += slope + bend*d[2]*d[2];
+    }
+  }
+  for (int k = 0; k < OUT * NC; k++) sum[k] += total[k];
+}
+#endif
+
+/*! Add the potential of sources [begin, end), and the field and its gradient if asked for, at
     (x, y, z) to `sum`, with the kernel s G(s r). A coincident source does not act. */
-template <bool Potential, bool Field>
+template <bool Potential, bool Field, bool Gradient = false>
 inline void evaluate(const Sources &from, size_t begin, size_t end, double x, double y, double z, double s, double *sum) {
+#if FMMGEN_KIFMM_OUTPUTS > 4
+  if (Gradient) return evaluate_gradient(from, begin, end, x, y, z, s, sum);
+#endif
   double pr = 0, pi = 0, xr = 0, xi = 0, yr = 0, yi = 0, zr = 0, zi = 0;
   const double *const qr = from.q[0], *const qi = from.q[NC - 1];
   #pragma omp simd reduction(+:pr, pi, xr, xi, yr, yi, zr, zi)
@@ -54,23 +88,23 @@ struct Bodies {
 };
 
 //! The same for particles, which may be multipoles, instead of charges.
-template <bool Potential, bool Field>
+template <bool Potential, bool Field, bool Gradient = false>
 inline void evaluate(const Bodies &from, size_t begin, size_t end, double x, double y, double z, double s, double *sum) {
   if constexpr (SOURCE_ORDER == 0) {
     const Sources charges{from.x.data(), from.y.data(), from.z.data(), {from.q[0].data(), from.q[NC - 1].data()}};
-    evaluate<Potential, Field>(charges, begin, end, x, y, z, s, sum);
+    evaluate<Potential, Field, Gradient>(charges, begin, end, x, y, z, s, sum);
   } else {
-    double total[4 * NC] = {};
+    double total[OUT * NC] = {};
     #pragma omp simd reduction(+:total)
     for (size_t j = begin; j < end; j++) {
       const double dx = x - from.x[j], dy = y - from.y[j], dz = z - from.z[j];
       const double r2 = dx*dx + dy*dy + dz*dz, apart = r2 > 0.0 ? 1.0 : 0.0;
-      double S[NQ], out[4 * NC];
+      double S[NQ], out[OUT * NC];
       for (int k = 0; k < NQ; k++) S[k] = apart * from.q[k][j];
       fmmgen_kifmm_source(dx, dy, dz, std::sqrt(r2 + (1.0 - apart)), s, S, out);
-      for (int k = Potential ? 0 : NC; k < (Field ? 4 : 1) * NC; k++) total[k] += out[k];
+      for (int k = Potential ? 0 : NC; k < (Gradient ? 10 : Field ? 4 : 1) * NC; k++) total[k] += out[k];
     }
-    for (int k = Potential ? 0 : NC; k < (Field ? 4 : 1) * NC; k++) sum[k] += total[k];
+    for (int k = Potential ? 0 : NC; k < (Gradient ? 10 : Field ? 4 : 1) * NC; k++) sum[k] += total[k];
   }
 }
 
@@ -80,26 +114,24 @@ inline void direct_sum(const Bodies &from, size_t begin, size_t end, size_t self
                        double *sum) {
 #ifdef FMMGEN_KIFMM_NEAR
   const bool separate = self == (size_t)-1;
-  double pot = 0, fx = 0, fy = 0, fz = 0;
-  #pragma omp simd reduction(+:pot, fx, fy, fz)
+  double total[OUT] = {};
+  #pragma omp simd reduction(+:total)
   for (size_t j = begin; j < end; j++) {
     const double dx = x - from.x[j], dy = y - from.y[j], dz = z - from.z[j];
     const bool skip = separate ? dx == 0.0 && dy == 0.0 && dz == 0.0 : j == self;
-    double S[NQ], out[4];
+    double S[NQ], out[OUT];
     for (int k = 0; k < NQ; k++) S[k] = from.q[k][j];
     fmmgen_kifmm_near(s * (skip ? 1.0 : dx), s * dy, s * dz, S, out);
-    pot += skip ? 0.0 : out[0];
-    fx += skip ? 0.0 : out[1]; fy += skip ? 0.0 : out[2]; fz += skip ? 0.0 : out[3];
+    for (int k = 0; k < OUT; k++) total[k] += skip ? 0.0 : out[k];
   }
   // The caller expects the units of the kernel s G(s r).
   double unit = s;
   for (int k = 0; k < SOURCE_ORDER; k++) unit *= s;
-  sum[0] += unit * pot;
-  unit *= s;
-  sum[1] += unit * fx; sum[2] += unit * fy; sum[3] += unit * fz;
+  sum[0] += unit * total[0];
+  for (int k = 1; k < OUT; k++) sum[k] += unit * (k < 4 ? s : s * s) * total[k];
 #else
   (void)self;
-  evaluate<WANT_POTENTIAL, WANT_FIELD>(from, begin, end, x, y, z, s, sum);
+  evaluate<WANT_POTENTIAL, WANT_FIELD, WANT_GRADIENT>(from, begin, end, x, y, z, s, sum);
 #endif
 }
 
@@ -115,9 +147,9 @@ void KIFMM::direct(const double *x, size_t n, const double *q, double *F, const 
   }
   #pragma omp parallel for
   for (size_t i = 0; i < m; i++) {
-    double sum[4 * NC] = {};
+    double sum[OUT * NC] = {};
     direct_sum(all, 0, n, separate ? (size_t)-1 : i, y[3*i], y[3*i + 1], y[3*i + 2], 1.0, sum);
-    std::copy(sum, sum + 4 * NC, F + 4 * NC * i);
+    std::copy(sum, sum + OUT * NC, F + OUT * NC * i);
   }
 }
 
@@ -219,8 +251,8 @@ struct KIFMM::Impl {
     const Span to = tree.cells[leaf].targets;
     const double s[3] = {shift(leaf, cell, 0), shift(leaf, cell, 1), shift(leaf, cell, 2)};
     for (uint32_t m = to.begin; m < to.end; m++)
-      evaluate<WANT_POTENTIAL, WANT_FIELD>(from, 0, n, tree.target[m][0] + s[0], tree.target[m][1] + s[1], tree.target[m][2] + s[2], tree.H,
-                     &out[(size_t)4 * NC * (m - to.begin)]);
+      evaluate<WANT_POTENTIAL, WANT_FIELD, WANT_GRADIENT>(from, 0, n, tree.target[m][0] + s[0], tree.target[m][1] + s[1], tree.target[m][2] + s[2], tree.H,
+                     &out[(size_t)OUT * NC * (m - to.begin)]);
   }
 
   void upward() {
@@ -285,7 +317,7 @@ struct KIFMM::Impl {
     }
 
     // The kernel is H G(H d), and all derivatives are with respect to d = r / H.
-    const double potential = std::pow(tree.H, -1 - SOURCE_ORDER), field = potential / tree.H;
+    const double potential = std::pow(tree.H, -1 - SOURCE_ORDER), field = potential / tree.H, gradient = field / tree.H;
     #pragma omp parallel
     {
       const size_t values = far ? op->stride * NC : 0;
@@ -295,14 +327,14 @@ struct KIFMM::Impl {
       for (size_t i = 0; i < lists.leaves.size(); i++) {
         const uint32_t leaf = lists.leaves[i], level = tree.cells[leaf].level;
         const Span to = tree.cells[leaf].targets;
-        out.assign((size_t)4 * NC * to.size(), 0.0);
+        out.assign((size_t)OUT * NC * to.size(), 0.0);
         for (uint32_t j = lists.near.offsets[i]; j < lists.near.offsets[i + 1]; j++) {
           const uint32_t from = lists.near.values[j];
           const Span span = tree.cells[from].bodies;
           const double s[3] = {shift(leaf, from, 0), shift(leaf, from, 1), shift(leaf, from, 2)};
           for (uint32_t m = to.begin; m < to.end; m++)
             direct_sum(bodies, span.begin, span.end, tree.separate ? (size_t)-1 : m, tree.target[m][0] + s[0],
-                       tree.target[m][1] + s[1], tree.target[m][2] + s[2], tree.H, &out[(size_t)4 * NC * (m - to.begin)]);
+                       tree.target[m][1] + s[1], tree.target[m][2] + s[2], tree.H, &out[(size_t)OUT * NC * (m - to.begin)]);
         }
         for (uint32_t j = lists.far.offsets[i]; far && j < lists.far.offsets[i + 1]; j++)
           to_points(lists.far.values[j], leaf, 0, row(up, lists.far.values[j]), parts, out);
@@ -313,9 +345,9 @@ struct KIFMM::Impl {
           to_points(leaf, leaf, 1, density.data(), parts, out);
         }
         for (uint32_t m = to.begin; m < to.end; m++)
-          for (int k = 0; k < 4 * NC; k++)
-            F[(size_t)4 * NC * tree.target_original[m] + k] = out[(size_t)4 * NC * (m - to.begin) + k]
-                                                       * (k < NC ? potential : field);
+          for (int k = 0; k < OUT * NC; k++)
+            F[(size_t)OUT * NC * tree.target_original[m] + k] = out[(size_t)OUT * NC * (m - to.begin) + k]
+                                                       * (k < NC ? potential : k < 4 * NC ? field : gradient);
       }
     }
   }

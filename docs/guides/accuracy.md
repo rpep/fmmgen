@@ -60,7 +60,7 @@ the worst particles. `compare` takes any options of `FMM` and `build`, and tries
 | `worst` | the largest error at any point, relative to the root mean square of the exact values |
 | `points` | how many points were compared |
 
-`errors` returns these for `"potential"` and `"field"`. `compare` returns a list with, for each combination, its `settings`,
+`errors` returns these for `"potential"`, `"field"` and `"gradient"`, those of them that the `FMM` computes. `compare` returns a list with, for each combination, its `settings`,
 the times to `build` and to `solve` in seconds, and `errors`, or in `problem` why it could not be run. Printing the list gives
 a table.
 

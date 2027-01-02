@@ -43,6 +43,7 @@ from .accuracy import at, errors_of, pick
 from .domain import Domain, Plane, Space
 from .kernel import shell_indices
 from .periodic import Lattice, _function, check_lattice
+from .utils import output_size
 
 __all__ = ["FMM", "Tree", "Target", "available_targets", "cache_directory"]
 
@@ -277,6 +278,7 @@ def _compile(d, kernel, near, options, cc, vulkan):
     kw = dict(compress=options["compress"]) if options["compress"] else {}
     if vulkan:
         kw["targets"] = ("vulkan",) if grid else ("cpu", "vulkan")
+    kw["gradient"] = options["gradient"]
     if not grid:
         kw.update(potential=options["potential"], field=options["field"])
     if near is not None:
@@ -304,6 +306,7 @@ def _compile(d, kernel, near, options, cc, vulkan):
         r = subprocess.run([str(c) for c in command], cwd=d, capture_output=True, text=True)
         if r.returncode:
             raise RuntimeError(f"compilation failed: {shlex.join(map(str, command))}\n{r.stderr[-4000:]}")
+        return r.stderr
 
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
         if vulkan:
@@ -315,7 +318,10 @@ def _compile(d, kernel, near, options, cc, vulkan):
         if not grid:
             # As in examples/Makefile: long straight-line code gains nothing from -O3.
             jobs.append((_VECTOR if backend.loops else ("-O1",), d / "operators.cpp", d / "operators.o"))
-        list(pool.map(lambda j: run([cc.path, *flags, *j[0], "-c", j[1], "-o", j[2]]), jobs))
+        messages = list(pool.map(lambda j: run([cc.path, *flags, *j[0], "-c", j[1], "-o", j[2]]), jobs))
+    if any("PR124802" in m for m in messages):   # see utils.GCC_15
+        warnings.warn(f"{cc.version} miscompiles some FMA code (gcc.gnu.org/PR124802), so fmmgen turned FMA off, which "
+                      "is slower. Choose another compiler with $CXX, such as GCC 14 or 15.3.", stacklevel=2)
     run([cc.path, *cc.flags, "-shared", *(j[2] for j in jobs), "-o", "library.so", *link])
 
 
@@ -396,6 +402,8 @@ class FMM:
     source_order: 0 for charges, 1 for dipoles, 2 for quadrupoles, ...
     potential, field: what to compute; the field is minus the gradient of the potential. Leaving one out saves time,
         most of all the field.
+    gradient: also compute the gradient of the field, at some cost. A dipole m feels the force `gradient @ m`. The order
+        must be at least two more than that of the sources.
     domain: by default that of the kernel, `fmmgen.Space()` for a three-dimensional one and `fmmgen.Plane()` for a
         two-dimensional one. A three-dimensional kernel can also have its points in a `Plane()`, z = 0, which is faster.
         Either can repeat the particles, `Plane(period=(Lx, Ly))`. See `fmmgen.domain`.
@@ -404,7 +412,8 @@ class FMM:
         field of particles that are much closer to each other than a leaf is wide, as on a surface.
     backend: how a cell is represented.
         "cartesian": Taylor expansions, for any kernel and source order.
-        "spherical": spherical harmonics, for Laplace with charges or dipoles on the CPU. Better at high accuracy.
+        "spherical": spherical harmonics, for Laplace with charges or dipoles. Better at high accuracy. Its order
+        runs to 16 with target="vulkan", where single precision limits the accuracy much earlier.
         "kernel-independent": densities on a surface, for Laplace, `fmmgen.kernel.yukawa` and
         `fmmgen.kernel.helmholtz`, with any source order. Its order means something else: it runs from 2 to 16,
         or to 10 with target="vulkan", and 6 gives about 1e-6. With `helmholtz`, which is complex, so are the results.
@@ -416,8 +425,8 @@ class FMM:
     minutes, growing quickly with the order; after that they are loaded from `cache_directory()`.
     """
 
-    def __init__(self, order=6, kernel=None, *, source_order=0, potential=True, field=True, domain=None,
-                 target="cpu", accurate=False, backend="cartesian", far_kernel=None):
+    def __init__(self, order=6, kernel=None, *, source_order=0, potential=True, field=True, gradient=False,
+                 domain=None, target="cpu", accurate=False, backend="cartesian", far_kernel=None):
         from .backend import Problem, _is_laplace, backends
         from .kernel import Kernel
 
@@ -438,8 +447,8 @@ class FMM:
             raise TypeError("domain must be fmmgen.Space(...) or fmmgen.Plane(...)")
         if domain.dim > self._dim:
             raise ValueError("a two-dimensional kernel is for points in a Plane: it is not defined in Space")
-        if not (potential or field):
-            raise ValueError("at least one of potential and field is needed")
+        if not (potential or field or gradient):
+            raise ValueError("at least one of potential, field and gradient is needed")
         if order < source_order + 1:
             raise ValueError(f"order must be at least {source_order + 1} for source_order={source_order}")
         if target not in ("cpu", "vulkan"):
@@ -453,11 +462,13 @@ class FMM:
         self._method = backends()[backend]
         self._grid = self._method.driver == "grid"
         # What the generated code computes, which can be more than what is wanted
-        computed = self._method.outputs(potential, field)
+        computed = self._computed = self._method.outputs(potential, field, gradient)
         problem = Problem(kernel or _laplace(), source_order, 1, *computed)
         ok, why = self._method.supports(problem, order, target)
         if ok and near is not None and not self._method.supports_near_kernel:
             ok, why = False, "it has no far_kernel"
+        if ok and gradient and not computed[2]:
+            ok, why = False, "it does not compute the gradient of the field"
         if not ok:
             raise ValueError(f"backend='{backend}': {why}")
         if target == "vulkan":
@@ -468,19 +479,20 @@ class FMM:
         self.order, self.kernel, self.source_order = order, near or kernel, source_order
         self.domain = domain
         self._expanded = kernel
-        self.potential, self.field, self.target, self.accurate = potential, field, target, accurate
+        self.potential, self.field, self.gradient = potential, field, gradient
+        self.target, self.accurate = target, accurate
         # The trace-free operators are the faster ones, where they exist.
         self._compress = domain.dim == 3 and self._method.compressed(problem)
-        self._columns = int(computed[0]) + self._dim * int(computed[1])
+        self._columns = output_size(self._dim, *computed)
         self.backend, self._complex = backend, kernel is not None and kernel.expr.has(sp.I)
         # A solver on a grid can leave out what is not wanted, and gives zeros for it.
-        wanted = (potential, field) if self._grid else computed
+        wanted = (potential, field, gradient) if self._grid else computed
         # The trees of the solvers on a grid are three-dimensional, and take points in the plane as they are.
         # Charges have no part out of the plane, so they need no more than sources that lie in it.
         self._in_plane = domain.dim == 2 and source_order == 0
         planar = not self._grid and domain.dim < self._dim and ("in-plane" if self._in_plane else True)
         options = dict(order=order, source_order=source_order, potential=wanted[0], field=wanted[1],
-                       planar=planar, compress=self._compress, backend=backend)
+                       gradient=wanted[2], planar=planar, compress=self._compress, backend=backend)
         self._library = _library(kernel, near, options, target == "vulkan")
         self._flat = None   # this solver for sources that lie in the plane, once there are any
         self._flat_library = lambda: _library(kernel, near, {**options, "planar": "in-plane"}, target == "vulkan")
@@ -601,8 +613,9 @@ class Tree:
 
         method: "fmm", "barnes-hut", or "direct" for the exact sum. The last two always run on the CPU.
         Of periodic copies, it adds up the closest exactly.
-        Returns the potential (n,), the field (n, 3), or (n, 2) for a two-dimensional kernel, or both
-        as a tuple, as chosen in `FMM`.
+        Returns the potential (n,), the field (n, 3) and its gradient (n, 3, 3), as chosen in `FMM`: a tuple if there
+        is more than one. With a two-dimensional kernel the last two are (n, 2) and (n, 2, 2). The gradient is
+        symmetric: [i, j] is the derivative along i of component j of the field.
         """
         if method not in _METHODS:
             raise ValueError(f"method must be one of {sorted(_METHODS)}")
@@ -633,18 +646,25 @@ class Tree:
         self.fmm._library.call("fmmgen_solve", self._handle, near.view(np.float64),
                                out.view(np.float64), _METHODS[method])
         if self._lattice is not None:
-            self._lattice.add(self.fmm._library.lib, *self._ends, full, out)
-        if not self.fmm.field:
-            return out[:, 0]
-        if not self.fmm.potential:
-            return out[:, -self.fmm._dim:]
-        return out[:, 0], out[:, 1:]
+            self._lattice.add(self.fmm._library.lib, *self._ends, full, out, self.fmm._computed)
+        potential, field, _ = fmm._computed
+        d, results = fmm._dim, []
+        if fmm.potential:
+            results.append(out[:, 0])
+        if fmm.field:
+            results.append(out[:, int(potential):][:, :d])
+        if fmm.gradient:
+            pairs = np.zeros((d, d), dtype=int)
+            pairs[np.triu_indices(d)] = np.arange(d * (d + 1) // 2)
+            results.append(out[:, output_size(d, potential, field):][:, np.maximum(pairs, pairs.T)])
+        return results[0] if len(results) == 1 else tuple(results)
 
     def errors(self, sources, method="fmm", *, samples=1000, seed=0):
         """How far a solve is from direct sums, which are done at some of the points only, picked at random.
 
         samples: how many. None for all of them, which takes a time that grows as the square of their number.
-        Returns {"potential": errors, "field": errors}, of those chosen in `FMM`; see `fmmgen.accuracy.Errors`.
+        Returns {"potential": errors, "field": errors, "gradient": errors}, of those chosen in `FMM`; see
+        `fmmgen.accuracy.Errors`.
         """
         sample = pick(self.targets, samples, seed)
         return errors_of(self.fmm, at(self(sources, method), sample), self._direct(sample, sources))

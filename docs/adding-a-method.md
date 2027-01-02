@@ -55,7 +55,7 @@ level, such as matrices or Fourier transforms.
 | `driver` | `"free"` | as above |
 | `sources`, `gpu_sources` | none | C++ files of a `"grid"` solver, and more of them for the GPU |
 | `compile_flags()` | none | flags for the C++ compiler; raise `RuntimeError` if something it needs is missing |
-| `outputs(potential, field)` | the same | what the code computes when these are wanted, if it needs one for the other |
+| `outputs(potential, field, gradient)` | the same | what the code computes when these are wanted, if it needs one for the other |
 | `leaf_size(order, target)` | 64 | most particles in a leaf, or 0 if the solver decides |
 | `compressed(problem)` | `False` | whether there are operators with shorter expansions, `S2Mc`, `M2Mc` and so on, that `FMM` should use |
 | `loops` | `False` | whether the code is loops, which gain from more compiler optimisation |

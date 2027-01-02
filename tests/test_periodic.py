@@ -134,7 +134,7 @@ def test_lattice_to_many_digits(Lx, Ly, order):
     lattice = Lattice(None, order, x, y, (Lx, Ly, None), None, 14)
     phi, field = pairs(lattice.tile(x), y, np.concatenate([q] * len(lattice.near_shifts)))
     out = np.column_stack([phi, field])
-    lattice.add(fmmgen.FMM(4)._library.lib, x, y, q.reshape(30, -1), out)
+    lattice.add(fmmgen.FMM(4)._library.lib, x, y, q.reshape(30, -1), out, (True, True, False))
     assert error((out[:, 0], out[:, 1:]), film_series(x, y, q, Lx, Ly)) < 1e-8
 
 

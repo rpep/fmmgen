@@ -68,8 +68,8 @@ class TotalCharge(Backend):
             return False, "charges with 1/r only"
         return target != "vulkan", "no shaders"
 
-    def outputs(self, potential, field):
-        return True, True
+    def outputs(self, potential, field, gradient):
+        return True, True, False
 
     def layout(self, problem, p, variant="full"):
         return Layout(multipole=1, local=4, source=1, output=4)

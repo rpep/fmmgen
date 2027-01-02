@@ -1,6 +1,6 @@
 # Spherical harmonics
 
-*`backend="spherical"`. The kernel 1/r, on the CPU. For charges and dipoles.*
+*`backend="spherical"`. The kernel 1/r, on the CPU and the GPU. For charges and dipoles.*
 
 ## The idea
 
@@ -41,7 +41,7 @@ A dipole only changes S2M: a derivative of $R_n^m$ is again one harmonic, or a s
 
 ## Two ways to do M2L
 
-- **Plain**, the sum above, in $O(p^4)$. `fmmgen.FMM` uses it.
+- **Plain**, the sum above, in $O(p^4)$. `fmmgen.FMM` uses it on the CPU.
 - **By rotation**, in $O(p^3)$: turn the expansion so that the other cell is along z, where only equal $m$ interact, move it, and
   turn back. This is due to White and Head-Gordon (1996) and Cheng, Greengard and Rokhlin (1999). The rotation matrices come
   from the recurrence of Ivanic and Ruedenberg (1996).
@@ -49,6 +49,11 @@ A dipole only changes S2M: a derivative of $R_n^m$ is again one harmonic, or a s
 Making a rotation costs as much as it saves until an order of about 20. It pays off earlier if cells sit on a grid, so that one
 rotation serves many pairs. Then use `m2l="rotation"` with the functions `M2Lrot_setup_p` and `M2Lrot_apply_p` of the
 [generated code](../guides/generating-code.md).
+
+On the GPU M2L is always by rotation, and needs no matrix for each pair of cells. If $P$ swaps y and z, the rotation that puts
+the other cell on z is $P R_z(\theta) P R_z(-\varphi)$. $R_z$ only mixes $m$ and $-m$, by a cosine and a sine, and the matrices of
+$P$ are constants, three quarters of them zeros, that are written into the shader. The expansions are those of orthonormal
+harmonics there, as the numbers above grow beyond what single precision holds.
 
 ## Order, accuracy and cost
 
@@ -59,11 +64,12 @@ operators of the same order. That is why it is more accurate at the same order, 
 ## Limits
 
 - Only the kernel 1/r.
-- No GPU version, and no Fortran.
+- No Fortran.
+- Orders to 16 on the GPU. Single precision gains nothing from about 8 on.
 
 ## Where it is
 
-`fmmgen/sh.py` writes the C and C++ code. `fmmgen/sh_math.py` does the same in NumPy, to read and to test against.
+`fmmgen/sh.py` writes the C and C++ code, and `fmmgen/sh_vulkan.py` the shaders. `fmmgen/sh_math.py` does the same in NumPy, to read and to test against.
 
 ## References
 

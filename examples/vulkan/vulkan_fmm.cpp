@@ -63,6 +63,7 @@ struct VulkanFMM<D>::Impl {
   std::shared_ptr<Context> vk = shared_context();
   Timers timers{*vk};
   const FmmgenVulkanM2L *op = nullptr;
+  const double *into = nullptr, *out_of = nullptr;   // factors on M and L, if the shader's basis is another one
   double H;                      // half-width of the root cell
   std::vector<double> h;         // of each cell, relative to H
   std::vector<double> H_pow;     // H^k
@@ -96,6 +97,12 @@ struct VulkanFMM<D>::Impl {
     const int variant = D == 2 ? flat
                         : std::strcmp(fmm->name, "harmonic-compressed") == 0 ? FMMGEN_VK_COMPRESSED : FMMGEN_VK_FULL;
     for (const auto &e : fmmgen_vulkan_m2l) if (e.variant == variant && e.order == (int)tree.order) op = &e;
+#ifdef FMMGEN_VULKAN_SCALES
+    if (op) {
+      const auto &scales = fmmgen_vulkan_scales[op - fmmgen_vulkan_m2l];
+      into = scales[0], out_of = scales[1];
+    }
+#endif
     const FmmgenVulkanP2P *near = nullptr;
     for (const auto &e : fmmgen_vulkan_p2p)
       if (e.variant == (D == 2 ? flat : FMMGEN_VK_FULL) && (e.accurate != 0) == accurate) near = &e;
@@ -106,7 +113,7 @@ struct VulkanFMM<D>::Impl {
 
     H = tree.cells[0].r;
     if (!(H > 0)) H = 1.0;
-    for (size_t k = 0; k <= tree.order + FMMGEN_SOURCEORDER + 2; k++) H_pow.push_back(std::pow(H, (double)k));
+    for (size_t k = 0; k <= tree.order + FMMGEN_SOURCEORDER + 3; k++) H_pow.push_back(std::pow(H, (double)k));
     h.resize(nc);
     if (near->size) factor = kernel_factor(H, near->size);
 
@@ -237,7 +244,8 @@ struct VulkanFMM<D>::Impl {
         double scale[64];   // by degree
         scale[0] = H_pow[s] / Smax;
         for (int k = 1; k <= (int)t.order; k++) scale[k] = scale[k - 1] / (H * h[c]);
-        for (size_t k = 0; k < ms; k++) M.as<float>()[c*ms + k] = (float)(t.cells[c].M[k] * scale[op->mdegree[k]]);
+        for (size_t k = 0; k < ms; k++)
+          M.as<float>()[c*ms + k] = (float)(t.cells[c].M[k] * scale[op->mdegree[k]] * (into ? into[k] : 1.0));
       }
     }
     timers.cpu("P2M, M2M, upload M");
@@ -246,8 +254,9 @@ struct VulkanFMM<D>::Impl {
     vk->wait(m2l);
     timers.cpu("wait for the GPU");
 
-    // Without a field the output is the potential alone, and without a potential it is the field alone.
-    const double unscaled = Smax / factor, potential = unscaled / H_pow[s + 1], field = unscaled / H_pow[s + 2];
+    const double unscaled = Smax / factor;
+    double output[FMMGEN_OUTPUTSIZE];
+    for (int k = 0; k < FMMGEN_OUTPUTSIZE; k++) output[k] = unscaled / H_pow[s + 1 + fmmgen_vulkan_outputs[k]];
     #pragma omp parallel
     {
       #pragma omp for
@@ -255,14 +264,14 @@ struct VulkanFMM<D>::Impl {
         double scale[64];
         scale[0] = unscaled / (H_pow[s + 1] * h[c]);
         for (int k = 1; k <= (int)t.order; k++) scale[k] = scale[k - 1] / (H * h[c]);
-        for (size_t k = 0; k < ls; k++) t.cells[c].L[k] = L.as<float>()[c*ls + k] * scale[op->ldegree[k]];
+        for (size_t k = 0; k < ls; k++)
+          t.cells[c].L[k] = L.as<float>()[c*ls + k] * scale[op->ldegree[k]] * (out_of ? out_of[k] : 1.0);
       }
       evaluate_L2L<D>(t.cells, t.levels, t.order);
       #pragma omp for
       for (size_t m = 0; m < t.ntargets(); m++)
         for (int k = 0; k < FMMGEN_OUTPUTSIZE; k++)
-          t.Fm[FMMGEN_OUTPUTSIZE*m + k] = F.as<float>()[FMMGEN_OUTPUTSIZE*m + k]
-                                          * (FMMGEN_OUTPUTSIZE % kernel_dim == 1 && k == 0 ? potential : field);
+          t.Fm[FMMGEN_OUTPUTSIZE*m + k] = F.as<float>()[FMMGEN_OUTPUTSIZE*m + k] * output[k];
       evaluate_L2P<D>(t.cells, tx, ty, tz, t.Fm.data(), t.ncrit, t.order);
     }
     t.scatter_output(t.Fm.data(), out);
