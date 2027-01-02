@@ -430,25 +430,11 @@ def in_plane_sources(ops, source_order, nchannels=1):
 # different index sets of different sizes. Passing one for both was what
 # previously limited this to source_order = 0.
 #
-# source_order >= 2 is still rejected, for a different and real reason: at
-# degree k the retained count is 2k+1 against (k+1)(k+2)/2 monomials, equal
-# only for k <= 1. So a monopole or dipole source shell survives compression
-# untouched (1 = 1, 3 = 3) and generate_S2M_operators' assumption that the
-# shell indexes directly into the caller's S array still holds, whereas a
-# quadrupole's six components compress to five -- physically right, since the
-# trace of a quadrupole moment contributes nothing to a Laplace field, but it
-# makes S2M a genuine projection and changes the caller's ABI.
+# At degree k the retained count is 2k+1 against (k+1)(k+2)/2 monomials, equal
+# only for k <= 1. So a quadrupole's six numbers compress to five in the
+# multipole array: the trace contributes nothing to a Laplace field. S2M still
+# takes all six, as it is the projection of the uncompressed S2M.
 # --------------------------------------------------------------------------
-
-def _reject_source_order(source_order):
-    if source_order > 1:
-        raise NotImplementedError(
-            "compressed operators support source_order 0 or 1; got "
-            f"{source_order}. At degree >= 2 the source shell itself "
-            "compresses (6 monomials -> 5 retained at s=2), so S2M would have "
-            "to project the caller's moment array. Use compress=False."
-        )
-
 
 def _keep_sets(order, symbols, M_dict, L_dict, source_order):
     """Retained index sets and decompression maps for the two arrays."""
@@ -459,7 +445,6 @@ def _keep_sets(order, symbols, M_dict, L_dict, source_order):
 
 def generate_S2M_operators_compressed(order, symbols, M_dict, keep_M, source_order=0,
                                       dec_M=None, ops=None):
-    _reject_source_order(source_order)
     if ops is None:
         ops = generate_S2M_operators(order, symbols, M_dict, source_order=source_order)
     return project_multipole(ops, M_dict, keep_M, dec_M or decompress_for(M_dict))
@@ -467,7 +452,6 @@ def generate_S2M_operators_compressed(order, symbols, M_dict, keep_M, source_ord
 
 def generate_M_shift_operators_compressed(order, symbols, M_dict, keep_M, source_order=0,
                                           dec_M=None, ops=None):
-    _reject_source_order(source_order)
     dec_M = dec_M or decompress_for(M_dict)
     if ops is None:
         ops = generate_M_shift_operators(order, symbols, M_dict, source_order=source_order)
@@ -478,7 +462,6 @@ def generate_M_shift_operators_compressed(order, symbols, M_dict, keep_M, source
 
 def generate_L_operators_compressed(order, symbols, M_dict, L_dict, keep_M, keep_L,
                                     source_order=0, ops=None):
-    _reject_source_order(source_order)
     if ops is None:
         ops = generate_L_operators(order, symbols, M_dict, L_dict, source_order=source_order)
     subs = lift_multipole_subs("M", Nterms(order), len(keep_M), M_dict, keep_M)
@@ -488,7 +471,6 @@ def generate_L_operators_compressed(order, symbols, M_dict, L_dict, keep_M, keep
 
 def generate_L_shift_operators_compressed(order, symbols, L_dict, keep_L, source_order=0,
                                           dec_L=None, ops=None):
-    _reject_source_order(source_order)
     dec_L = dec_L or decompress_for(L_dict)
     if ops is None:
         ops = generate_L_shift_operators(order, symbols, L_dict, source_order=source_order)
@@ -510,7 +492,6 @@ def generate_M2P_operators_compressed(
     order, symbols, M_dict, keep_M, potential=True, field=True,
     source_order=0, harmonic_derivs=False, ops=None,
 ):
-    _reject_source_order(source_order)
     if ops is None:
         ops = generate_M2P_operators(
             order, symbols, M_dict, potential=potential, field=field,
@@ -537,7 +518,6 @@ def generate_M2L_compressed(order, symbols, M_dict, L_dict, keep_M, keep_L,
     earlier slot than the entry that depends on them. Where a target falls
     outside the used set the derivative is computed directly instead.
     """
-    _reject_source_order(source_order)
 
     L_ops = generate_L_operators_compressed(
         order, symbols, M_dict, L_dict, keep_M, keep_L, source_order=source_order, ops=ops

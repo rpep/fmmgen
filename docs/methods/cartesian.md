@@ -52,7 +52,7 @@ from the others.
 All operators are then simplified by finding common subexpressions, and printed as straight-line code: one function for each
 order. Coles and Bieri (2020) take a similar approach.
 
-## The trace-free form
+## Compressed expansions
 
 For 1/r the full expansion holds more than it needs to. Since $\nabla^2 G = 0$,
 
@@ -61,14 +61,25 @@ $$D_{k + (0,0,2)} = -D_{k + (2,0,0)} - D_{k + (0,2,0)},$$
 and every term with $n_z \ge 2$ can be replaced by ones with $n_z \le 1$. That leaves $(p+1)^2$ numbers rather than
 $(p+1)(p+2)(p+3)/6$, which is as many as spherical harmonics need. At order 8, 81 instead of 165.
 
-It is exact, not an approximation, and `fmmgen.FMM` uses it whenever it applies: 1/r, with charges or dipoles, in three
-dimensions. The identity is old, see Applequist (1989) and Hinsen and Felderhof (1992). Its use to compress expansions for any
-such equation is due to Fernando, Lin and Klöckner (2023).
+This is exact, and is called the trace-free form. The identity is old, see Applequist (1989) and Hinsen and Felderhof (1992).
+
+The same works for any kernel that obeys a linear equation with constant coefficients, as Fernando, Lin and Klöckner (2023)
+showed. Yukawa has $\nabla^2 G = \lambda^2 G$, which gives
+
+$$D_{k + (0,0,2)} = -D_{k + (2,0,0)} - D_{k + (0,2,0)} + \lambda^2 D_k,$$
+
+and again $(p+1)^2$ numbers. The last term mixes degrees, and where one of those is cut off at order $p$ the result differs from that of a full
+expansion, by about as much as cutting off costs anyway. With an equation of fourth order, as for the biharmonic kernel $r$, more
+terms are left, but still far fewer than all.
+
+`fmmgen.FMM` uses it in three dimensions for 1/r and every kernel that has a `pde`, with sources of any order. Those in the
+library that satisfy one have it. For [your own](../guides/kernels.md), give it: `Kernel(..., pde={(2, 0, 0): 1, (0, 2, 0): 1, (0, 0, 2): 1, (0, 0, 0): -4})`
+says that the second derivatives add up to $4G$.
 
 ## Order, accuracy and cost
 
 `order` is the highest $|n|$ kept. Accuracy also depends on `theta`, as [the traversal](trees.md) decides how close two cells may
-be. The work of an M2L is $\binom{p+6}{6}$ products in the full form, so it grows as $p^6$, and as $p^4$ in the trace-free one.
+be. The work of an M2L is $\binom{p+6}{6}$ products in the full form, so it grows as $p^6$, and as $p^4$ in the compressed one.
 
 ## Limits
 
@@ -78,7 +89,7 @@ be. The work of an M2L is $\binom{p+6}{6}$ products in the full form, so it grow
 
 ## Where it is
 
-`fmmgen/writer.py`, `expansions.py` and `generator.py` for 1/r, `fmmgen/kernel.py` for any other kernel, `fmmgen/harmonic.py` for
+`fmmgen/writer.py`, `expansions.py` and `generator.py` for 1/r, `fmmgen/kernel.py` for any other kernel and its compressed form, `fmmgen/harmonic.py` for
 the trace-free form and `fmmgen/vulkan.py` for the GPU.
 
 ## References

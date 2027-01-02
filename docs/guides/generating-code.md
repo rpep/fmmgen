@@ -78,8 +78,9 @@ harmonic_derivs = True
 # compression") basis, which has (p+1)^2 coefficients rather than the
 # Nterms(p) = C(p+3,3) of the uncompressed form. This substantially reduces
 # the cost of M2L, the dominant operator at high expansion order, at the
-# cost of extra work in S2M/M2M/L2P. Currently supports source_order 0 or 1
-# only. See fmmgen.harmonic for the underlying identity, and REFERENCES.md.
+# cost of extra work in S2M/M2M/L2P. See fmmgen.harmonic for the underlying
+# identity, and REFERENCES.md. `generate` does the same for any kernel with a
+# `pde`, such as Yukawa's.
 compress = False
 
 # Where the operators should run. "cuda" writes CUDA '__device__' functions instead of plain
@@ -232,7 +233,8 @@ for, and listed with their layouts under `variants` in the manifest:
   also an option of `generate_code` and `generate_kernel_code`, and so of vector and separable kernels.
 - `planar="in-plane"`: the same for moments in the plane too, so that n_z = 0 is enough. Every function, also the ones
   not for the plane, takes sources without components out of it: two numbers for a dipole.
-- `compress=True` (the Laplace kernel only): trace-free operators `S2Mc_p`, ... with (p+1)^2 coefficients.
+- `compress=True` (1/r, and kernels with a `pde`): [compressed](../methods/cartesian.md#compressed-expansions) operators `S2Mc_p`, ... with
+  (p+1)^2 coefficients if the equation is of second order.
 
 With `far_kernel`, the direct sums, `P2P` and `P2P_batch`, use `kernel` and everything else uses `far_kernel`:
 

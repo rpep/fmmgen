@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 import sympy as sp
 
-from fmmgen.kernel import (Kernel, gaussian_screened_coulomb, generate_kernel_code, nterms, power_law, shell_indices,
-                           source_indices, yukawa)
+from fmmgen.kernel import (Kernel, compressed_sizes, gaussian_screened_coulomb, generate_kernel_code, nterms, power_law,
+                           shell_indices, source_indices, yukawa)
 from kernel_util import Lib
 from test_kernel_library import LIB
 
@@ -48,14 +48,21 @@ CHAIN_CASES = [
     ("erf", lambda: gaussian_screened_coulomb(0.7), 0, 1),  # Piecewise radial recurrence -> merge()
     ("dipole2", lambda: yukawa(1.0), 1, 2),  # order-1 sources, two channels: the array layouts differ
     ("quad", lambda: power_law(3), 2, 1),
+    ("compressed", lambda: yukawa(1.0), 1, 2),
 ]
 
 
-def _chain_driver(lang, p, s, nch):
+def _compressed_driver(lang, p, s, nch):
+    text = _chain_driver(lang, p, s, nch, compressed_sizes(yukawa(1.0), p, s, nch))
+    return re.sub(r"\b(S2M|M2M|M2L|L2L|L2P)(?=[_(])", r"\1c", text)
+
+
+def _chain_driver(lang, p, s, nch, sizes=None):
     """Same calls in Fortran and C++: S2M, M2M, M2L, L2L, L2P and P2P, printing every array."""
     d = 3
     shell = len(shell_indices(d, s)) * nch
     nm, nl, nf = len(source_indices(d, p, s)) * nch, nterms(d, p - s) * nch, 4 * nch  # F: phi and 3 field terms/channel
+    nm, nl = sizes or (nm, nl)
     pts = [(0.3, -0.2, 0.1), (-0.5, 0.4, 0.2), (2.0, -1.5, 3.0), (0.4, 0.1, -0.3), (0.2, -0.1, 0.3), (1.1, 0.7, -0.9)]
     if lang == "f90":
         c = [", ".join(f"{v}d0" for v in pt) for pt in pts]
@@ -98,11 +105,13 @@ int main() {{
 @pytest.mark.skipif(gfortran is None or shutil.which("g++") is None, reason="needs gfortran and g++")
 @pytest.mark.parametrize("name,make,s,nch", CHAIN_CASES, ids=[c[0] for c in CHAIN_CASES])
 def test_fortran_and_cpp_agree(tmp_path, name, make, s, nch):
-    p = 4
+    p, small = 4, name == "compressed"
+    driver = _compressed_driver if small else _chain_driver
     for lang, ext in (("fortran", "f90"), ("c++", "cpp")):
         generate_kernel_code(make(), p, f"k_{ext}", language=lang, orders=[p], source_order=s, nchannels=nch,
-                             src_dir=str(tmp_path), include_dir=str(tmp_path))
-        (tmp_path / f"d.{ext}").write_text(_chain_driver(ext, p, s, nch))
+                             src_dir=str(tmp_path), include_dir=str(tmp_path), compress=small)
+        (tmp_path / f"d.{ext}").write_text(driver(ext, p, s, nch))
+    assert f"FMMGEN_SOURCESIZE = {len(shell_indices(3, s)) * nch}\n" in (tmp_path / "k_f90.f90").read_text()
     subprocess.run([gfortran, "-O1", "k_f90.f90", "d.f90", "-o", "df"], cwd=tmp_path, check=True)
     subprocess.run(["g++", "-O1", "k_cpp.cpp", "d.cpp", "-o", "dc"], cwd=tmp_path, check=True)
     f90, cpp = (list(map(float, subprocess.run([f"./{e}"], cwd=tmp_path, capture_output=True, text=True,

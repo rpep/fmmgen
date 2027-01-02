@@ -818,12 +818,8 @@ def generate_code(
         With compress=False nothing above is altered, so the output is
         byte-identical to that of a build without this option.
 
-        Supports source_order 0 and 1. The multipole and local arrays then have
-        different retained sets -- s <= |n| <= p against |m| <= p - s -- which
-        is handled, but at source_order >= 2 the source shell itself compresses
-        (a quadrupole's 6 monomials to 5 retained, since the trace of a
-        quadrupole moment contributes nothing to a Laplace field) and S2M would
-        have to project the caller's moment array. Rejected rather than guessed.
+        Supports any source_order. The multipole and local arrays have different
+        retained sets: s <= |n| <= p against |m| <= p - s.
 
     planar, bool:
         Sources (and, for the local array's retained set, evaluation points)
@@ -1019,13 +1015,6 @@ def generate_code(
     assert precision in ["double", "float"], "Precision must be float or double"
     logger.info(f"Precision = {precision}")
 
-    if compress and source_orders(source_order)[0] > 1:
-        raise NotImplementedError(
-            "compress=True supports source_order 0 or 1; got "
-            f"{source_order}. At degree >= 2 the source shell itself compresses "
-            "(6 monomials -> 5 retained), so S2M would have to project the "
-            "caller's moment array. See fmmgen.generator."
-        )
     if compress:
         logger.info("Harmonic compression enabled")
     if CSE:

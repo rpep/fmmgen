@@ -46,7 +46,7 @@ At order 6, a dipole expansion then has this many coefficients:
 | moments | 83 | 48 | 27 |
 | local | 56 | 36 | 21 |
 
-With 1/r, `Space()` uses trace-free expansions instead, of 48 and 36 coefficients. For [spherical harmonics](../methods/spherical.md), in-plane dipoles, like charges, need the half with even $n + m$. The kernel-independent and
+With 1/r, and other kernels with a `pde`, `Space()` uses compressed expansions instead, of 48 and 36 coefficients. For [spherical harmonics](../methods/spherical.md), in-plane dipoles, like charges, need the half with even $n + m$. The kernel-independent and
 interpolation backends treat the plane as part of space, so they gain nothing.
 
 One solve for 100,000 random in-plane dipoles takes, in ms on an M2 Pro:

@@ -617,7 +617,7 @@ class _Operators:
 
     def __init__(self, fmm, orders, in_plane, vectors):
         self.orders, self.in_plane, self.vectors = orders, in_plane, vectors
-        # The trace-free operators are the faster ones, where they exist.
+        # The compressed operators are the faster ones, where they exist.
         self.compress = fmm.domain.dim == 3 and fmm._method.compressed(fmm._problem(orders))
         # A solver on a grid can leave out what is not wanted, and gives zeros for it.
         wanted = (fmm.potential, fmm.field, fmm.gradient) if fmm._grid else fmm._computed

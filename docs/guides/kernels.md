@@ -129,7 +129,7 @@ multi-indices of that order, derived from the kernel's derivative tensor for any
 are kernel-independent Taylor shifts. The kernel enters only through the derivative tensor, which is
 evaluated by a recurrence in r^2 for radial kernels (no symbolic differentiation of the full kernel),
 or by `sp.diff` for non-radial ones. A `pde=` dictionary lets Laplace-, Helmholtz-, Yukawa- and
-biharmonic-type kernels get the higher derivatives from lower ones, and a `derivs=` callable replaces
+biharmonic-type kernels get the higher derivatives from lower ones, and [shortens the expansions](../methods/cartesian.md#compressed-expansions), and a `derivs=` callable replaces
 the derivative scheme entirely.
 
 Kernel parameters are baked in at generation time.
