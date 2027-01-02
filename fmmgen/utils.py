@@ -163,3 +163,11 @@ GCC_15 = """\
 #pragma GCC optimize ("fp-contract=off")
 #endif
 """
+
+
+def coefficients(exprs, S):
+    """What each of the numbers S is multiplied by in each of exprs, which are sums over them: [expression][number]."""
+    rows = [[e.xreplace({v: sp.Integer(int(v == wanted)) for v in S}) for wanted in S] for e in exprs]
+    left = {str(a) for row in rows for e in row for a in e.atoms(sp.Symbol, sp.MatrixSymbol)}
+    assert not any(name == "S" or name.startswith("S[") for name in left), "S is declared in another way in exprs"
+    return rows

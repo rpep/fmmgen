@@ -143,6 +143,38 @@ one can enable or disable optimisations, which affects the run time significantl
 some compilers. `examples/fortran` holds the same example in Fortran 90, which uses
 `language='fortran'` to generate its operators.
 
+## Several sets of sources at once
+
+With `vectors=4`, every function does four sets of sources at the same points in one call:
+
+```python
+fmmgen.generate(kernel, 6, "operators", language="c++", vectors=4)
+```
+
+The numbers of the sets lie next to each other in every array, so what was `M[i]` is `M[4*i + v]` for set `v`, and the same goes
+for `S`, `L` and `F`. In Fortran the arrays are `M(4, *)`. Only `P2P_batch` takes them as one long list, in the same order.
+
+Operators are linear in these arrays, so the geometry is computed once, and the rest with SIMD instructions across the sets. In
+C and C++ this needs GCC or Clang, whose vector types it uses. The header defines:
+
+| | |
+|---|---|
+| `FMMGEN_VECTORS` | the number of sets |
+| `FMMGEN_SOURCESIZE`, `FMMGEN_OUTPUTSIZE` | numbers for each source and each target, of all sets together |
+| `FMMGEN_MULTIPOLESIZE` and the other tables | numbers in an array for one set |
+| `FMMGEN_LANES` | how many sets one SIMD instruction does |
+
+Which width is fastest depends on the processor, so that is chosen when you compile: two numbers in double precision, or four
+if the compiler targets AVX. Define `FMMGEN_LANES` yourself for another power of two. Eight suits AVX-512, which some processors
+slow down for, so it is not used unless you ask:
+
+```bash
+g++ -O3 -march=native -DFMMGEN_LANES=8 -c operators.cpp
+```
+
+With `targets=("cpu", "vulkan")` the shaders take the same arrays, for 2, 4 or 8 sets. P2P does all sets in one invocation, and M2L
+has one for each cell and set, as the expansions of several do not fit in the registers of a GPU.
+
 ## Faster generation and compilation
 
 Generating and compiling high orders is expensive: both grow by roughly 2x per order, and order 8

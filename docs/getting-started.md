@@ -39,6 +39,18 @@ phi, field = tree(q)
 phi, field = tree(2 * q)
 ```
 
+## Several sets of charges at once
+
+For several sets of charges at the same positions, give them as columns:
+
+```python
+Q = rng.uniform(-1, 1, (100_000, 4))
+phi, field = tree(Q)      # (100_000, 4) and (100_000, 4, 3)
+```
+
+Dipoles are then `(n, sets, 3)`. This gives the same as one set after the other, but
+[faster](guides/accuracy.md#several-sets-of-sources). The first use compiles more code.
+
 ## Check the error
 
 `method="direct"` adds up every pair, which is exact up to rounding, but slow for many particles:

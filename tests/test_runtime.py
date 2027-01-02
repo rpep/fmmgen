@@ -140,7 +140,7 @@ def test_bad_input_is_rejected():
         with pytest.raises(ValueError):
             fmm.build(bad)
     with pytest.raises(ValueError, match="sources must have shape"):
-        fmm(points(), sources(3))
+        fmm(points(), sources(3, N - 1))
     with pytest.raises(ValueError, match="backend must be"):
         fmmgen.FMM(order=3, backend="multipole")
     with pytest.raises(ValueError):
