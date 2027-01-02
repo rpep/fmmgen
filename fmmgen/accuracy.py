@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-_BUILD = ("theta", "ncrit", "targets")
+_BUILD = ("theta", "ncrit", "targets", "tree")
 _EXACT = ("kernel", "source_order", "domain", "potential", "field", "gradient", "targets")   # change the result
 
 

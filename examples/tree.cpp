@@ -169,9 +169,92 @@ static void check_grouped(const std::vector<Interaction> &list, const char *name
   }
 }
 
+/*! A tree whose cells fit the particles in them, for thin or uneven systems. A cell is cut across the middle of its
+    longest side, and the parts again, up to D times for up to 2^D children, so cells stay close to cubes, and there
+    are as many ways to split as the particles there have dimensions. */
+template <int D>
+struct Bisection {
+  const std::vector<Particle<D>> &particles;
+  std::vector<Cell<D>> &cells;
+  size_t ncrit;
+  std::vector<uint32_t> index;       // particles, those of each cell next to each other
+
+  struct Box {
+    std::array<double, D> low, high;
+  };
+
+  Box bounds(size_t begin, size_t end) const {
+    Box b;
+    b.low.fill(INFINITY);
+    b.high.fill(-INFINITY);
+    for (size_t i = begin; i < end; i++)
+      for (int d = 0; d < D; d++) {
+        b.low[d] = std::min(b.low[d], particles[index[i]].r[d]);
+        b.high[d] = std::max(b.high[d], particles[index[i]].r[d]);
+      }
+    return b;
+  }
+
+  size_t halve(size_t begin, size_t end) {
+    const Box b = bounds(begin, end);
+    int d = 0;
+    for (int e = 1; e < D; e++) if (b.high[e] - b.low[e] > b.high[d] - b.low[d]) d = e;
+    const auto at = [&](uint32_t i) { return particles[i].r[d]; };
+    const auto first = index.begin() + begin, last = index.begin() + end;
+    const double middle = 0.5 * (b.low[d] + b.high[d]);
+    const size_t cut = std::partition(first, last, [&](uint32_t i) { return at(i) <= middle; }) - index.begin();
+    return cut < end ? cut : begin + (end - begin) / 2;   // all of them are at one point
+  }
+
+  void add(size_t begin, size_t end, size_t parent, size_t level) {
+    const size_t c = cells.size();
+    const Box b = bounds(begin, end);
+    std::array<double, D> centre;
+    for (int d = 0; d < D; d++) {
+      centre[d] = 0.5 * (b.low[d] + b.high[d]);
+      if (c) {   // where it is exact in single precision, in units of the root
+        const double H = cells[0].r, o = cells[0].centre[d];
+        if (H > 0) centre[d] = o + H * (double)(float)((centre[d] - o) / H);
+      }
+    }
+    double r = 0.0, far = 0.0;
+    for (size_t i = begin; i < end; i++) {
+      double s = 0.0;
+      for (int d = 0; d < D; d++) {
+        const double x = std::abs(particles[index[i]].r[d] - centre[d]);
+        r = std::max(r, x);
+        s += x * x;
+      }
+      far = std::max(far, s);
+    }
+    cells.push_back(Cell<D>(centre, r, parent, level, 0));
+    cells[c].rmax = std::sqrt(far);
+    cells[c].nleaf = end - begin;
+    if (end - begin < ncrit) {
+      std::sort(index.begin() + begin, index.begin() + end);
+      cells[c].leaf.assign(index.begin() + begin, index.begin() + end);
+      return;
+    }
+    std::vector<size_t> cuts{begin, end};
+    for (int round = 0; round < D; round++) {
+      std::vector<size_t> next{begin};
+      for (size_t k = 0; k + 1 < cuts.size(); k++) {
+        if (cuts[k + 1] - cuts[k] >= ncrit) next.push_back(halve(cuts[k], cuts[k + 1]));
+        next.push_back(cuts[k + 1]);
+      }
+      cuts.swap(next);
+    }
+    for (size_t k = 0; k + 1 < cuts.size(); k++) {
+      cells[c].child[k] = cells.size();
+      cells[c].nchild |= (size_t)1 << k;
+      add(cuts[k], cuts[k + 1], c, level + 1);
+    }
+  }
+};
+
 template <int D>
 Tree<D> build_tree(double *pos, double *S, size_t nparticles, size_t ncrit, size_t order, double theta,
-                   double *targets, size_t ntargets, const std::vector<size_t> &counts) {
+                   double *targets, size_t ntargets, const std::vector<size_t> &counts, bool fitted) {
   // Create particles list for convenience. Targets of their own come after the sources, without strengths.
 
   std::vector<Particle<D>> particles(nparticles + (targets ? ntargets : 0));
@@ -188,6 +271,13 @@ Tree<D> build_tree(double *pos, double *S, size_t nparticles, size_t ncrit, size
   std::vector<Cell<D>> cells;
   size_t curr, octant;
 
+  if (fitted) {
+    if (ncrit < 2) throw std::runtime_error("ncrit must be at least 2");
+    Bisection<D> b{particles, cells, ncrit, {}};
+    b.index.resize(particles.size());
+    for (size_t i = 0; i < particles.size(); i++) b.index[i] = (uint32_t)i;
+    b.add(0, particles.size(), 0, 0);
+  } else {
   // Compute average position
   std::array<double, D> avg{};
   for(size_t i = 0; i < particles.size(); i++) {
@@ -233,6 +323,7 @@ Tree<D> build_tree(double *pos, double *S, size_t nparticles, size_t ncrit, size
     if (cells[curr].nleaf >= ncrit) {
       split_cell<D>(cells, particles, curr, ncrit);
     }
+  }
   }
 
 
@@ -525,5 +616,5 @@ template void add_child<2>(std::vector<Cell<2>> &, size_t, size_t, size_t);
 template void add_child<3>(std::vector<Cell<3>> &, size_t, size_t, size_t);
 template void split_cell<2>(std::vector<Cell<2>> &, std::vector<Particle<2>> &, size_t, size_t);
 template void split_cell<3>(std::vector<Cell<3>> &, std::vector<Particle<3>> &, size_t, size_t);
-template Tree<2> build_tree<2>(double *, double *, size_t, size_t, size_t, double, double *, size_t, const std::vector<size_t> &);
-template Tree<3> build_tree<3>(double *, double *, size_t, size_t, size_t, double, double *, size_t, const std::vector<size_t> &);
+template Tree<2> build_tree<2>(double *, double *, size_t, size_t, size_t, double, double *, size_t, const std::vector<size_t> &, bool);
+template Tree<3> build_tree<3>(double *, double *, size_t, size_t, size_t, double, double *, size_t, const std::vector<size_t> &, bool);

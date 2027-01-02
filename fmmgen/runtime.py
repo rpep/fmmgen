@@ -338,7 +338,7 @@ class _Library:
         self.lib.fmmgen_create.argtypes = [
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, array, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
             ctypes.c_double, ctypes.c_int, ctypes.c_int, array, ctypes.c_size_t,
-            np.ctypeslib.ndpointer(np.uintp, flags="C_CONTIGUOUS"), ctypes.c_size_t, *error]
+            np.ctypeslib.ndpointer(np.uintp, flags="C_CONTIGUOUS"), ctypes.c_size_t, ctypes.c_int, *error]
         self.lib.fmmgen_solve.argtypes = [ctypes.c_void_p, array, array, ctypes.c_int, *error]
         size, powers = ctypes.c_size_t, np.ctypeslib.ndpointer(np.int32, flags="C_CONTIGUOUS")
         self.lib.fmmgen_gather.argtypes = [size, *[array] * 5, size, array, size, powers, size, array]
@@ -525,7 +525,7 @@ class FMM:
         return source_size(self._source_orders, dim=self._dim)
 
     def build(self, positions=None, *, charges=None, dipoles=None, quadrupoles=None, targets=None, theta=None,
-              ncrit=None):
+              ncrit=None, tree="octree"):
         """Build a tree over `positions`, (n, 3), or (n, 2) in a `Plane`, to solve for many sets of sources.
 
         charges, dipoles, quadrupoles: positions of each, instead of `positions`, if they are not the same. Without
@@ -534,15 +534,23 @@ class FMM:
         also be a tuple of one array for each, and then the sources are a tuple as well.
         targets: points at which to evaluate instead of at the positions. A source exactly at one
         does not act on it.
-        theta: opening angle, 0.4 by default; smaller is more accurate and slower. The kernel-independent
-        and interpolation backends have none. ncrit: most particles in a leaf, by default 64. Those backends
-        use 128 or 256 on the CPU, depending on the order, and on the GPU whatever should be fastest for these
-        positions.
+        tree: "octree", or "kd" for cells that fit the points in them, and are cut in two across their longest side.
+        That is up to twice as fast for films, wires, surfaces and other uneven systems, and much the same for a
+        filled cube. The kernel-independent and interpolation backends need an octree.
+        theta: opening angle; smaller is more accurate and slower. By default 0.4, or 0.34 for "kd", which gives
+        about the same accuracy in most systems. The kernel-independent and interpolation backends have none.
+        ncrit: most particles in a leaf, by default 64, or 32 for "kd", but 64 with the spherical backend on the CPU.
+        The kernel-independent and interpolation backends use 128 or 256 on the CPU, depending on the order, and on
+        the GPU whatever should be fastest for these positions.
         """
-        return self._tree(positions, charges, dipoles, quadrupoles, targets, theta, ncrit)
+        return self._tree(positions, charges, dipoles, quadrupoles, targets, theta, ncrit, tree)
 
     def _tree(self, positions, charges=None, dipoles=None, quadrupoles=None, targets=None, theta=None, ncrit=None,
-              set_up=True):
+              tree="octree", set_up=True):
+        if tree not in ("octree", "kd"):
+            raise ValueError("tree must be 'octree' or 'kd'")
+        if tree == "kd" and self._grid:
+            raise ValueError(f"the {self.backend} backend needs an octree, as its cells must be on a grid")
         if self._grid and theta is not None:
             raise ValueError(f"the {self.backend} backend has no opening angle: change the order instead")
         named = _named(charges, dipoles, quadrupoles)
@@ -557,8 +565,12 @@ class FMM:
             raise ValueError("a tuple of positions needs a source_order of several orders")
         if positions is None and not named:
             raise ValueError("positions are needed")
-        return Tree(self, named or positions, 0.4 if theta is None else theta,
-                    ncrit or self._method.leaf_size(self.order, self.target), targets, set_up=set_up)
+        if theta is None:
+            theta = 0.34 if tree == "kd" else 0.4
+        if not ncrit and tree == "kd":   # its leaves are fuller than those of an octree
+            ncrit = 64 if self.backend == "spherical" and self.target == "cpu" else 32
+        return Tree(self, named or positions, theta, ncrit or self._method.leaf_size(self.order, self.target), targets,
+                    tree=tree, set_up=set_up)
 
     def __call__(self, positions=None, sources=None, *, charges=None, dipoles=None, quadrupoles=None, **options):
         """Build a tree and solve once: `fmm(x, q)`, `fmm(x, charges=q, dipoles=p)`, or, for sources at different
@@ -612,7 +624,8 @@ class Tree:
     Each combination of source orders has a solver, which is set up when it is first used.
     """
 
-    def __init__(self, fmm, positions, theta, ncrit, targets=None, lattice_order=None, set_up=True, warn=True):
+    def __init__(self, fmm, positions, theta, ncrit, targets=None, lattice_order=None, tree="octree", set_up=True,
+                 warn=True):
         """positions: an array, or {source order: array}. set_up: prepare for the sources that are expected."""
         def points(values, name):
             x = np.array(values, dtype=np.float64, order="C")   # a copy, as solvers are set up later
@@ -640,7 +653,10 @@ class Tree:
             self._lattice = Lattice(fmm._expanded, fmm.source_order, _pad(everything),
                                     _pad(everything if y is None else y), period, copies,
                                     lattice_order or min(max(fmm.order + 4, 8), 14))
-        _check_coincident(fmm, everything, y, ncrit)
+        if tree == "kd" and ncrit < 2:
+            raise ValueError("ncrit must be at least 2")
+        self._kind = tree
+        _check_coincident(fmm, everything, y, ncrit, tree)
         if set_up and (fmm._given or self._separate):
             self._solver(fmm._operators(tuple(self._positions) if self._separate else fmm._source_orders))
 
@@ -650,7 +666,7 @@ class Tree:
             if self._separate:
                 counts = [len(x[s]) for s in orders] if len(orders) > 1 else []
                 x = np.concatenate([x[s] for s in orders])
-            solver = _Solver(self.fmm, operators, x, self._targets, *self._options, self._lattice, counts)
+            solver = _Solver(self.fmm, operators, x, self._targets, *self._options, self._lattice, counts, self._kind)
             if self.fmm.far_kernel is not None and self._warn:
                 self._warn = False
                 self._check_far(solver)
@@ -798,13 +814,13 @@ class Tree:
     def _direct(self, sample, sources, **named):
         """Direct sums at some of the points."""
         points = (self._positions if self._targets is None else self._targets)[sample]
-        return Tree(self.fmm, self._positions, *self._options, points, 14, set_up=False, warn=False)(
-            sources, method="direct", **named)
+        return Tree(self.fmm, self._positions, *self._options, points, 14, self._kind, set_up=False,
+                    warn=False)(sources, method="direct", **named)
 
 
-def _check_coincident(fmm, x, y, ncrit):
-    # The tree splits a cell until it holds fewer than ncrit particles, which never happens if that many coincide.
-    if not fmm._grid and np.unique(
+def _check_coincident(fmm, x, y, ncrit, tree):
+    # An octree splits a cell until it holds fewer than ncrit particles, which never happens if that many coincide.
+    if tree == "octree" and not fmm._grid and np.unique(
             x if y is None else np.concatenate([x, y]), axis=0, return_counts=True)[1].max() >= ncrit:
         raise ValueError("ncrit must exceed the number of particles at any one position")
 
@@ -815,7 +831,7 @@ class _Solver:
 
     _handle = _order = None
 
-    def __init__(self, fmm, operators, x, y, theta, ncrit, lattice, counts):
+    def __init__(self, fmm, operators, x, y, theta, ncrit, lattice, counts, tree):
         self.fmm, self._operators, self._lattice = fmm, operators, lattice
         self.size, self.targets, self._library = len(x), len(x if y is None else y), operators.library
         if lattice is not None:
@@ -826,14 +842,15 @@ class _Solver:
                 kind = np.repeat(np.arange(len(counts)), counts)
                 self._order = np.argsort(np.tile(kind, len(lattice.near_shifts)), kind="stable")
                 x, counts = x[self._order], [n * len(lattice.near_shifts) for n in counts]
-            _check_coincident(fmm, x, y, ncrit)
+            _check_coincident(fmm, x, y, ncrit, tree)
         if fmm._grid and fmm.domain.dim == 2:
             x, y = _pad(x), None if y is None else _pad(y)
         y = np.empty((0, x.shape[1])) if y is None else y
         handle = ctypes.c_void_p()
         gpu = 0 if fmm.target == "cpu" else 2 if fmm.accurate else 1
         self._library.call("fmmgen_create", ctypes.byref(handle), x.shape[1], x, len(x), ncrit, fmm.order, theta,
-                           int(operators.compress), gpu, y, len(y), np.array(counts, dtype=np.uintp), len(counts))
+                           int(operators.compress), gpu, y, len(y), np.array(counts, dtype=np.uintp), len(counts),
+                           int(tree == "kd"))
         self._handle = handle
 
     def shortest_far(self):
