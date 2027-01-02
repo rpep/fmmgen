@@ -146,7 +146,7 @@ def test_spherical_dipoles():
         assert error(got, e) < 1e-12
 
 
-@pytest.mark.parametrize("kw", [dict(kernel=yukawa(1.0)), dict(source_order=2)])
+@pytest.mark.parametrize("kw", [dict(kernel=yukawa(1.0)), dict(source_order=3)])
 def test_spherical_restrictions(kw):
     with pytest.raises(ValueError, match="spherical"):
         fmmgen.FMM(order=4, backend="spherical", **kw)

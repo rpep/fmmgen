@@ -26,6 +26,17 @@ namespace {
 constexpr size_t SETS = FMMGEN_VECTORS;
 constexpr int OUTPUTS = FMMGEN_OUTPUTSIZE / FMMGEN_VECTORS;   // for each set
 
+// The order that number k of a source belongs to.
+int source_degree(int k) {
+#ifdef FMMGEN_SOURCEDEGREES
+  static const int degree[FMMGEN_SOURCESIZE / FMMGEN_VECTORS] = FMMGEN_SOURCEDEGREES;
+  return degree[k];
+#else
+  (void)k;
+  return FMMGEN_SOURCEORDER;
+#endif
+}
+
 // Work per submission: source-target pairs for P2P, coefficient products for
 // M2L. A desktop GPU driver kills a submission that runs for too long, so a
 // large problem has to be cut up. Not too finely, though: a submission lasts at
@@ -77,8 +88,11 @@ struct VulkanFMM<D>::Impl {
   std::vector<double> H_pow;     // H^k
   double factor = 1.0;           // the shaders compute this times the kernel
   std::vector<Buffer> owned;
-  Buffer M, L, S, F;
-  Pipeline m2l, p2p;
+  Buffer M, L, S;
+  Pipeline m2l;
+  // One for all sources, or one for each kind (see SourceKinds) with results of its own.
+  std::vector<Pipeline> p2p;
+  std::vector<Buffer> F;
 
   Impl(Tree<D> &t, bool accurate) : tree(t) {
     try { create(accurate); } catch (...) { release(); throw; }
@@ -88,7 +102,7 @@ struct VulkanFMM<D>::Impl {
   void release() {
     vkDeviceWaitIdle(vk->device);
     vk->free_pipeline(m2l);
-    vk->free_pipeline(p2p);
+    for (Pipeline &p : p2p) vk->free_pipeline(p);
     for (Buffer &b : owned) vk->free_buffer(b);
     owned.clear();
   }
@@ -125,15 +139,19 @@ struct VulkanFMM<D>::Impl {
     h.resize(nc);
     if (near->size) factor = kernel_factor(H, near->size);
 
-    Buffer cell = buffer(16 * nc), body = buffer(16 * np), range = buffer(8 * nc), leaf = buffer(4 * nt);
+    Buffer cell = buffer(16 * nc), body = buffer(16 * np), leaf = buffer(4 * nt);
     Buffer low = accurate ? buffer(16 * np) : Buffer();
     Buffer target = tree.separate ? buffer(16 * nt) : body;
     Buffer target_low = tree.separate && accurate ? buffer(16 * nt) : low;
     M = buffer(4 * nc * SETS * op->msize);
     L = buffer(4 * nc * SETS * op->lsize, Memory::ReadBack);
     S = buffer(4 * np * FMMGEN_SOURCESIZE);
-    F = buffer(4 * nt * FMMGEN_OUTPUTSIZE, Memory::ReadBack);
-    std::vector<double> targets(nc, 0.0);   // P2P sources seen by each particle of a leaf
+    const size_t passes = std::max<size_t>(1, tree.kinds.count);
+    std::vector<Buffer> range;
+    for (size_t k = 0; k < passes; k++) {
+      F.push_back(buffer(4 * nt * FMMGEN_OUTPUTSIZE, Memory::ReadBack));
+      range.push_back(buffer(8 * nc));
+    }
     for (size_t c = 0; c < nc; c++) {
       const Cell<D> &k = tree.cells[c];
       h[c] = std::ldexp(1.0, -(int)k.level);
@@ -143,8 +161,12 @@ struct VulkanFMM<D>::Impl {
       for (int d = 0; d < D; d++) q[d] = (float)((k.centre[d] - tree.cells[0].centre[d]) / H);
       q[3] = (float)h[c];
       const bool is_leaf = k.nchild == 0;
-      range.as<uint32_t>()[2*c] = is_leaf ? narrow(k.body_offset) : 0;
-      range.as<uint32_t>()[2*c + 1] = is_leaf ? narrow(k.nsource) : 0;
+      for (size_t pass = 0; pass < passes; pass++) {
+        const size_t begin = tree.kinds.count ? tree.kinds.begin(c, pass) : k.body_offset;
+        const size_t end = tree.kinds.count ? tree.kinds.begin(c, pass + 1) : k.body_offset + k.nsource;
+        range[pass].template as<uint32_t>()[2*c] = is_leaf ? narrow(begin) : 0;
+        range[pass].template as<uint32_t>()[2*c + 1] = is_leaf ? narrow(end - begin) : 0;
+      }
       if (!is_leaf) continue;
       const auto place = [&](const std::array<std::vector<double>, D> &from, size_t m, Buffer &high, Buffer &rest) {
         float *b = high.template as<float>() + 4 * m;
@@ -162,7 +184,6 @@ struct VulkanFMM<D>::Impl {
         leaf.as<uint32_t>()[m] = (uint32_t)c;
       }
     }
-    for (const Interaction &i : tree.P2P_list) targets[i.target] += (double)tree.cells[i.source].nsource;
 
     auto groups = [&](const std::vector<size_t> &offsets) {
       Buffer b = buffer(4 * offsets.size());
@@ -203,14 +224,21 @@ struct VulkanFMM<D>::Impl {
     std::vector<Buffer> m2l_buffers{cell, M, L, m2l_group, m2l_source, m2l_target};
     constants(op->constants, tree.levels.size(), m2l_buffers);
     vk->make_pipeline(m2l, op->spirv, op->spirv_bytes, m2l_buffers);
-    std::vector<Buffer> p2p_buffers{cell, body, S, F, p2p_group, p2p_source, range, leaf, target};
-    if (accurate) p2p_buffers.insert(p2p_buffers.end(), {low, target_low});
-    constants(near->constants, 1, p2p_buffers);
-    vk->make_pipeline(p2p, near->spirv, near->spirv_bytes, p2p_buffers, {tree.separate});
+    std::vector<Buffer> last;
+    if (accurate) last = {low, target_low};
+    constants(near->constants, 1, last);
+    p2p.resize(passes);
+    for (size_t k = 0; k < passes; k++) {
+      std::vector<Buffer> p2p_buffers{cell, body, S, F[k], p2p_group, p2p_source, range[k], leaf, target};
+      p2p_buffers.insert(p2p_buffers.end(), last.begin(), last.end());
+      std::vector<uint32_t> choice{tree.separate};
+      if (tree.kinds.count) choice.push_back((uint32_t)k + 1);
+      vk->make_pipeline(p2p[k], near->spirv, near->spirv_bytes, p2p_buffers, choice);
+    }
 
     // Cells and particles without any work are never dispatched, so their output must start out as zero.
     std::memset(L.data, 0, 4 * nc * SETS * op->lsize);
-    std::memset(F.data, 0, 4 * nt * FMMGEN_OUTPUTSIZE);
+    for (Buffer &f : F) std::memset(f.data, 0, 4 * nt * FMMGEN_OUTPUTSIZE);
     const uint32_t most = vk->properties.limits.maxComputeWorkGroupCount[0];
     const double product = (double)(op->msize * op->lsize);
     vk->record(m2l, split(order.size() * SETS, M2L_PER_SUBMIT, most,
@@ -218,7 +246,12 @@ struct VulkanFMM<D>::Impl {
                timers, "M2L");
     const uint32_t *leaf_of = leaf.as<uint32_t>();
     const double pair = 1.0 + (double)(SETS - 1) / 8;   // more sets take less than that many times longer
-    vk->record(p2p, split(nt, P2P_PER_SUBMIT, most, [&](size_t m) { return pair * targets[leaf_of[m]]; }), timers, "P2P");
+    for (size_t k = 0; k < passes; k++) {
+      std::vector<double> targets(nc, 0.0);   // sources seen by each particle of a leaf
+      for (const Interaction &i : tree.P2P_list)
+        targets[i.target] += (double)range[k].template as<uint32_t>()[2 * i.source + 1];
+      vk->record(p2p[k], split(nt, P2P_PER_SUBMIT, most, [&](size_t m) { return pair * targets[leaf_of[m]]; }), timers, "P2P");
+    }
   }
 
   void solve(double *out) {
@@ -229,15 +262,20 @@ struct VulkanFMM<D>::Impl {
     timers.start();
     t.refresh_sources();
 
+    // In units of H, a number of order s + k of a source is worth 1 / H^k of one of order s.
+    double unit[FMMGEN_SOURCESIZE / SETS];
+    for (size_t k = 0; k < FMMGEN_SOURCESIZE / SETS; k++) unit[k] = 1.0 / H_pow[source_degree((int)k) - s];
     double Smax[SETS] = {};   // of each set, as one may be much larger than another
     const double *src = t.body_S.data();
     #pragma omp parallel for reduction(max:Smax)
-    for (size_t i = 0; i < np * FMMGEN_SOURCESIZE; i++) Smax[i % SETS] = std::max(Smax[i % SETS], std::abs(src[i]));
+    for (size_t i = 0; i < np * FMMGEN_SOURCESIZE; i++)
+      Smax[i % SETS] = std::max(Smax[i % SETS], std::abs(src[i]) * unit[i % FMMGEN_SOURCESIZE / SETS]);
     for (double &v : Smax) if (v == 0.0) v = 1.0;
     float *const gpu_S = S.as<float>();
     #pragma omp parallel for
-    for (size_t i = 0; i < np * FMMGEN_SOURCESIZE; i++) gpu_S[i] = (float)(src[i] / Smax[i % SETS]);
-    vk->submit(p2p);
+    for (size_t i = 0; i < np * FMMGEN_SOURCESIZE; i++)
+      gpu_S[i] = (float)(src[i] * unit[i % FMMGEN_SOURCESIZE / SETS] / Smax[i % SETS]);
+    for (Pipeline &p : p2p) vk->submit(p);
     timers.cpu("upload sources");
 
     const double *bx = t.body[0].data(), *by = t.body[1].data();
@@ -262,7 +300,7 @@ struct VulkanFMM<D>::Impl {
     }
     timers.cpu("P2M, M2M, upload M");
     vk->submit(m2l);
-    vk->wait(p2p);
+    for (Pipeline &p : p2p) vk->wait(p);
     vk->wait(m2l);
     timers.cpu("wait for the GPU");
 
@@ -284,8 +322,11 @@ struct VulkanFMM<D>::Impl {
       evaluate_L2L<D>(t.cells, t.levels, t.order);
       #pragma omp for
       for (size_t m = 0; m < t.ntargets(); m++)
-        for (int k = 0; k < FMMGEN_OUTPUTSIZE; k++)
-          t.Fm[FMMGEN_OUTPUTSIZE*m + k] = F.as<float>()[FMMGEN_OUTPUTSIZE*m + k] * Smax[k % SETS] * output[k / SETS];
+        for (int k = 0; k < FMMGEN_OUTPUTSIZE; k++) {
+          double sum = 0.0;
+          for (Buffer &f : F) sum += f.as<float>()[FMMGEN_OUTPUTSIZE*m + k];
+          t.Fm[FMMGEN_OUTPUTSIZE*m + k] = sum * Smax[k % SETS] * output[k / SETS];
+        }
       evaluate_L2P<D>(t.cells, tx, ty, tz, t.Fm.data(), t.ncrit, t.order);
     }
     t.scatter_output(t.Fm.data(), out);

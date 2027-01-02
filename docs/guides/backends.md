@@ -5,7 +5,7 @@
 | Backend | Kernels | Sources | Runs on |
 |---|---|---|---|
 | `"cartesian"` (default) | any | charges, dipoles, ... | CPU, GPU |
-| `"spherical"` | Laplace | charges, dipoles | CPU, GPU |
+| `"spherical"` | Laplace | charges, dipoles, quadrupoles | CPU, GPU |
 | `"kernel-independent"` | Laplace, Yukawa, Helmholtz | charges, dipoles, ... | CPU, GPU |
 | `"interpolation"` | any real one | charges, dipoles, ... | CPU, GPU |
 

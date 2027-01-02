@@ -171,7 +171,7 @@ static void check_grouped(const std::vector<Interaction> &list, const char *name
 
 template <int D>
 Tree<D> build_tree(double *pos, double *S, size_t nparticles, size_t ncrit, size_t order, double theta,
-                   double *targets, size_t ntargets) {
+                   double *targets, size_t ntargets, const std::vector<size_t> &counts) {
   // Create particles list for convenience. Targets of their own come after the sources, without strengths.
 
   std::vector<Particle<D>> particles(nparticles + (targets ? ntargets : 0));
@@ -272,6 +272,11 @@ Tree<D> build_tree(double *pos, double *S, size_t nparticles, size_t ncrit, size
     tree.body_perm.resize(np);
     tree.Fm.resize(FMMGEN_OUTPUTSIZE * nt);   // persistent; re-zeroed per solve
 
+    if (counts.size() > 1) {
+      if (!targets) throw std::runtime_error("sources of several kinds need targets");
+      tree.kinds.count = counts.size();
+      tree.kinds.start.assign(tree.cells.size() * (counts.size() + 1), 0);
+    }
     size_t off = 0, target_off = 0;
     for (size_t c = 0; c < tree.cells.size(); c++) {
       if (tree.cells[c].nleaf >= ncrit) continue;   // internal cell
@@ -287,6 +292,13 @@ Tree<D> build_tree(double *pos, double *S, size_t nparticles, size_t ncrit, size
         tree.body_perm[off] = l;
         for (int d = 0; d < D; d++) tree.body[d][off] = particles[l].r[d];
         off++;
+      }
+      size_t first = 0, kind = 0;   // a leaf's particles are still in the order in which they were given
+      for (size_t k = tree.cells[c].body_offset; tree.kinds.count && kind <= tree.kinds.count;) {
+        while (k < off && tree.body_perm[k] < first) k++;
+        tree.kinds.start[c * (tree.kinds.count + 1) + kind] = k;
+        if (kind < tree.kinds.count) first += counts[kind];
+        kind++;
       }
       tree.cells[c].target_offset = targets ? target_off - tree.cells[c].ntarget : tree.cells[c].body_offset;
     }
@@ -431,7 +443,7 @@ void Tree<D>::compute_field_fmm(double *F) {
   #pragma omp parallel
   {
     evaluate_M2L_lazy<D>(cells, M2L_list, M2L_group, order);
-    evaluate_P2P_lazy<D>(cells, tx, ty, tz, separate, bx, by, bz, body_S.data(), P2P_list, P2P_group, Fm.data());
+    evaluate_P2P_lazy<D>(cells, tx, ty, tz, separate, bx, by, bz, body_S.data(), kinds, P2P_list, P2P_group, Fm.data());
   }
   #pragma omp parallel
   {
@@ -464,7 +476,7 @@ void Tree<D>::compute_field_bh(double *F) {
   #endif
   #pragma omp parallel for schedule(runtime)
   for (size_t m = 0; m < ntargets(); m++) {
-    evaluate_M2P_and_P2P<D>(tx, ty, tz, separate, bx, by, bz, body_S.data(), 0, m, cells, Fm.data(), ncrit, theta, order);
+    evaluate_M2P_and_P2P<D>(tx, ty, tz, separate, bx, by, bz, body_S.data(), kinds, 0, m, cells, Fm.data(), ncrit, theta, order);
   }
   scatter_output(Fm.data(), F);
 }
@@ -513,5 +525,5 @@ template void add_child<2>(std::vector<Cell<2>> &, size_t, size_t, size_t);
 template void add_child<3>(std::vector<Cell<3>> &, size_t, size_t, size_t);
 template void split_cell<2>(std::vector<Cell<2>> &, std::vector<Particle<2>> &, size_t, size_t);
 template void split_cell<3>(std::vector<Cell<3>> &, std::vector<Particle<3>> &, size_t, size_t);
-template Tree<2> build_tree<2>(double *, double *, size_t, size_t, size_t, double, double *, size_t);
-template Tree<3> build_tree<3>(double *, double *, size_t, size_t, size_t, double, double *, size_t);
+template Tree<2> build_tree<2>(double *, double *, size_t, size_t, size_t, double, double *, size_t, const std::vector<size_t> &);
+template Tree<3> build_tree<3>(double *, double *, size_t, size_t, size_t, double, double *, size_t, const std::vector<size_t> &);

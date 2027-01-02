@@ -58,7 +58,8 @@ def _driver(fortran, p, source, out, size, suffix, rotation):
     (0, True, False, {}), (0, False, False, {"trunc": "total"}), (1, True, False, {"m2l": "rotation"}),
     (0, True, True, {}), (1, True, True, {}), (1, True, "in-plane", {}), (0, True, True, {"gradient": True}),
     (1, True, "in-plane", {"gradient": True}), (0, True, True, {"far_kernel": power_law(1)}),
-    (1, True, False, {"far_kernel": power_law(1), "gradient": True})])
+    (1, True, False, {"far_kernel": power_law(1), "gradient": True}),
+    (2, True, False, {}), ((0, 1, 2), True, False, {}), ((0, 1), True, "in-plane", {"gradient": True})])
 def test_agrees_with_cpp(tmp_path, source_order, field, planar, options):
     for language, ext in (("fortran", "f90"), ("c++", "cpp")):
         kernel = softened_power(0.3) if "far_kernel" in options else power_law(1)

@@ -106,6 +106,14 @@ public:
 };
 
 
+/*! \brief Which sources of a leaf have the numbers of which source order, when each has those of only one.
+    They come one order after another. */
+struct SourceKinds {
+  size_t count = 0;             // 0: every source has all of the numbers
+  std::vector<size_t> start;    // [cell][kind] among the sorted sources, then where the last kind of a cell ends
+  size_t begin(size_t cell, size_t kind) const { return start[cell * (count + 1) + kind]; }
+};
+
 template <int D>
 class Tree {
 public:
@@ -154,6 +162,7 @@ public:
   std::vector<double> body_z_zero;
   std::vector<double> body_S;    // FMMGEN_SOURCESIZE * nparticles
   std::vector<size_t> body_perm; // body_perm[sorted] = original index
+  SourceKinds kinds;
 
   /*! \brief Whether to evaluate at other points than the particles. If so these hold them, in tree
       order, like body and body_perm; if not they are empty, and target() and target_perm() give the
@@ -210,6 +219,8 @@ void split_cell(std::vector<Cell<D>> &cells, std::vector<Particle<D>> &particles
 //! (row-major, stride D) and FMMGEN_SOURCESIZE-wide source strengths `mu`.
 //! With `targets`, ntargets positions, the result is evaluated there instead of at the particles;
 //! a particle that is exactly at a target does not act on it.
+//! counts: how many particles there are of each source order, one after another, if each has only the numbers of one.
+//! That needs targets.
 template <int D>
 Tree<D> build_tree(double *pos, double *mu, size_t nparticles, size_t ncrit, size_t order, double theta,
-                   double *targets = nullptr, size_t ntargets = 0);
+                   double *targets = nullptr, size_t ntargets = 0, const std::vector<size_t> &counts = {});

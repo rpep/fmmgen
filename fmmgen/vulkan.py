@@ -50,7 +50,7 @@ from sympy.matrices.expressions.matexpr import MatrixElement
 from .bessel import besselK0, besselK1, definitions, needed
 from .generator import _keep_sets, _keep_sets_planar
 from .printers import FunctionPrinter
-from .utils import coefficients, generate_mappings, output_derivatives, source_size
+from .utils import coefficients, generate_mappings, one_order_each, output_derivatives, source_orders, source_size
 
 _unit = sp.Symbol("u", positive=True)   # the length that a shader works in units of
 _factor = sp.Symbol("f", positive=True)   # applied to the kernel
@@ -386,24 +386,33 @@ def m2l_text(order, variant, body, mdeg, ldeg, constants=0, several=False):
         order=order, variant=variant, msize=len(mdeg), lsize=len(ldeg), load="\n".join(load), store="\n".join(store))
 
 
-def _p2p_shader(printer, variant, coords, ops, source_size, accurate, constants=0):
-    if printer.vectors > 1:
+def _p2p_shader(printer, variant, coords, ops, source_size, accurate, constants=0, each=()):
+    """each: ops of sources with the numbers of only the first of several orders, the second, ..."""
+    def for_several(ops):
         # What every number of a source is multiplied by, and then only a product of that for each set
         shape = {e.parent.shape for op in ops for e in op.atoms(sp.matrices.expressions.matexpr.MatrixElement)
                  if str(e.parent) == "S"}
         assert len(shape) == 1, shape
         rows = coefficients(ops, list(sp.MatrixSymbol("S", *shape.pop()))[:source_size])
-        body = _glsl_body(printer, "G", sp.Matrix([e for row in rows for e in row]), coords, operator="=")
+        used = [(k, m) for k, row in enumerate(rows) for m, e in enumerate(row) if e != 0 or not each]
+        body = _glsl_body(printer, "G", sp.Matrix([rows[k][m] for k, m in used]), coords, operator="=")
         body, n = re.subn(r"(G\[\d+\] = )([^;]*);", r"\1keep*(\2);", body)
-        assert n == len(ops) * source_size, body
-        sums = [" + ".join(f"G[{k * source_size + m}]*S[{source_size}*u + {m}]" for m in range(source_size))
+        assert n == len(used), body
+        sums = [" + ".join(f"G[{i}]*S[{source_size}*u + {m}]" for i, (k_, m) in enumerate(used) if k_ == k)
                 for k in range(len(ops))]
-        body = "\n".join([f"  float G[{n}];", body, *(f"  F[{k}] += {v};" for k, v in enumerate(sums))])
-    else:
+        return "\n".join([f"  float G[{n}];", body, *(f"  F[{k}] += {v};" for k, v in enumerate(sums) if v)])
+
+    def statements(ops):
+        if printer.vectors > 1:
+            return for_several(ops)
         body = _glsl_body(printer, "F", sp.Matrix(ops), coords)
         body = re.sub(r"\bS\[(\d+)\]", lambda m: f"S[{source_size}*u + {m.group(1)}]", body)
         body, n = re.subn(r"(F\[\d+\] \+= )([^;]*);", r"\1keep*(\2);", body)
         assert n == body.count("F["), body
+        return body
+
+    body = "\n".join([f"  if (KIND == {i + 1}u) {{\n{statements(e)}\n  return;\n  }}" for i, e in enumerate(each)]
+                     + [statements(ops)])
     # One scalar per output: arrays indexed in a loop can end up in slow memory.
     number, zero = _numbers(printer)
     start, accumulate, finish = [], [], []
@@ -415,6 +424,9 @@ def _p2p_shader(printer, variant, coords, ops, source_size, accurate, constants=
     index = 11 if accurate else 9
     binding = (f"layout(std430, binding = {index}) readonly buffer Constants {{ float constants[]; }};\n"
                if constants else "")
+    if each:
+        binding += ("layout(constant_id = 1) const uint KIND = 0u;  // k: sources have the numbers of only the k-th "
+                    "order\n")
     return _P2P_TEMPLATE.format(number=number, opaque=_OPAQUE * (printer.vectors > 1), constants=binding,
                                 functions=_functions(body),
                                 variant=variant, osize=len(ops), body=body, start="\n".join(start),
@@ -430,7 +442,7 @@ def _degrees(p, variant, cfg):
     if variant == "compressed":
         M_dict, L_dict = _keep_sets(p, symbols, M_dict, L_dict, source_order)[:2]
     elif variant == "planar":
-        M_dict, L_dict = _keep_sets_planar(p, symbols, source_order, field=cfg["field"],
+        M_dict, L_dict = _keep_sets_planar(p, symbols, cfg["source_orders"], field=cfg["field"],
                                            in_plane=cfg["planar"] == "in-plane", gradient=cfg["gradient"])
     return tuple([int(sum(n)) for n in sorted(d, key=d.get)] for d in (M_dict, L_dict))
 
@@ -445,10 +457,12 @@ def shader_specs(specs, cfg):
         m = _OPERATOR.fullmatch(name[len(cfg["prefix"]):])
         if kind == "gen" and m:
             variant = _VARIANTS[m[2] or ""]
-            args = dict(variant=variant, source_size=source_size(cfg["source_order"], cfg["planar"]))
+            args = dict(variant=variant, source_size=source_size(cfg["source_orders"], cfg["planar"]))
             if m[1] == "P2P":
-                scales = [cfg["source_order"] + 1 + d for d in _derivatives(cfg)]
-                args["scales"] = scales if cfg["near"] else None
+                each = one_order_each(RHS, cfg["source_orders"], cfg["planar"])
+                args["each"] = list(each.values()) if len(each) > 1 else []
+                args["scales"] = [[s + 1 + d for d in _derivatives(cfg)] for s in cfg["source_orders"]
+                                  ] if cfg["near"] else None
             if m[1] == "M2L":
                 args.update(order=int(m[3]), derivs=kw["internal"][0][1], degrees=_degrees(int(m[3]), variant, cfg))
             out.append(("vulkan", m[0], LHS, RHS, list(inputs), args))
@@ -464,12 +478,15 @@ def print_shader(spec, debug, vectors=1):
     printer = _printer(debug, vectors)
     coords = [s for s in inputs if type(s) is not sp.MatrixSymbol]
     if name.startswith("P2P"):
-        constants, ops = _Constants(), RHS
+        constants, ops, each = _Constants(), RHS, kw["each"]
         if kw["scales"]:   # not 1/r, so the unit of length matters
-            ops = [constants.extract(_scaled(e, w, coords)) for e, w in zip(RHS, kw["scales"])]
+            parts = [[constants.extract(_scaled(e, w, coords)) for e, w in zip(part, scales)]
+                     for part, scales in zip(each or [RHS], kw["scales"])]
+            ops = [sum(e, sp.Integer(0)) for e in zip(*parts)] if each else parts[0]
+            each = parts if each else []
         n = len(constants.found)
         text = _p2p_shader(printer, kw["variant"], coords, ops, kw["source_size"], name.endswith("_accurate"),
-                           constants=n)
+                           constants=n, each=each)
         return text, constants.c_function("@STEM@_constants") if n else "", n
     return _m2l_shader(printer, kw["order"], kw["variant"], coords, [("D", sp.Matrix(kw["derivs"]))], RHS,
                        *kw["degrees"]), "", 0
@@ -504,14 +521,17 @@ class KernelShaders:
         self.m2l.append((order, variant, operator, *degrees, n))
 
     def add_p2p(self, variant, ops, degrees):
-        """degrees: of the derivative of the potential that each of ops is. It scales like D of order s + degree."""
-        constants, self.derivatives = _Constants(), degrees
-        weights = [self.source_order + 1 + d for d in degrees]
-        ops = [constants.extract(_scaled(e, w, self.coords)) for e, w in zip(ops, weights)]
+        """ops: for each source order s, the outputs. degrees: of the derivative of the potential that each of them
+        is. It scales like D of order s + degree."""
+        constants, self.derivatives, parts = _Constants(), degrees, []
+        for s, own in zip(source_orders(self.source_order), ops):
+            parts.append([constants.extract(_scaled(e, s + 1 + d, self.coords)) for e, d in zip(own, degrees)])
+        ops = [sum(e, sp.Integer(0)) for e in zip(*parts)] if len(parts) > 1 else parts[0]
         for accurate in (0, 1):
             operator = f"P2P{_SUFFIX[variant]}" + "_accurate" * accurate
             n = self._done(operator, _p2p_shader(self.printer, variant, self.coords, ops, self.source_size, accurate,
-                                                 constants=len(constants.found)), constants)
+                                                 constants=len(constants.found),
+                                                 each=parts if len(parts) > 1 else ()), constants)
             self.p2p.append((variant, operator, accurate, n))
 
     def write(self, name, out_dir, prefix, more=()):

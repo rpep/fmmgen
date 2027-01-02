@@ -11,7 +11,7 @@ What to compute, and how. Each combination is compiled once, and then kept.
 | `order` | 6 | how many terms an expansion keeps. It means something else for each backend. See [accuracy and speed](guides/accuracy.md) |
 | `kernel` | 1/r | the [kernel](guides/kernels.md), an `fmmgen.Kernel` in three dimensions, or [in two](guides/kernels.md#kernels-of-two-dimensions) |
 | `far_kernel` | `None` | another kernel for everything that goes through expansions. See [a simpler kernel far away](guides/kernels.md#a-simpler-kernel-far-away) |
-| `source_order` | 0 | 0 for charges, 1 for dipoles, 2 for quadrupoles, and so on |
+| `source_order` | 0 | what sources without a name are: 0 for charges, 1 for dipoles, 2 for quadrupoles, and so on, or [several](guides/sources.md#sources-without-a-name), such as `(0, 1)` |
 | `potential` | `True` | whether to compute the potential |
 | `field` | `True` | whether to compute the field. Without it a solve is faster |
 | `gradient` | `False` | whether to compute the [gradient of the field](getting-started.md#the-gradient-of-the-field) too. It takes up to twice as long, and an `order` of at least `source_order + 2` |
@@ -40,6 +40,7 @@ The tree, for one set of positions.
 |---|---|---|
 | `theta` | 0.4 | the opening angle: smaller is more accurate and slower. Cartesian and spherical only |
 | `ncrit` | see below | most particles in a leaf. It changes the time much more than the error |
+| `charges`, `dipoles`, `quadrupoles` | none | [positions of each](guides/sources.md#at-different-positions), instead of the same for all |
 | `targets` | the positions | [other points](guides/periodic.md) at which to evaluate |
 
 By default `ncrit` is 64 for the Cartesian and spherical backends. The other two use 128 on the CPU, or 256 above order 8, and
@@ -47,7 +48,7 @@ on the GPU pick what should be fastest for these positions.
 
 ## Solving and measuring
 
-A tree is called with the sources: charges are `(n,)`, others `(n, numbers of each)`. For
+A tree is called with the sources, by [name](guides/sources.md) or without: charges are `(n,)`, others `(n, numbers of each)`. For
 [several sets of them](guides/accuracy.md#several-sets-of-sources) at once, charges are `(n, sets)` and others
 `(n, sets, numbers of each)`.
 
