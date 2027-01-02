@@ -44,12 +44,14 @@ void evaluate_direct(const double *tx, const double *ty, const double *tz, size_
                      const double *bS, double *F, size_t n);
 
 
+/*! \brief All pairs of cells that interact, by M2L or P2P, sorted by target.
+
+    Those with target A are [group[A], group[A + 1]) of a list. evaluate_M2L_lazy and evaluate_P2P_lazy give a thread
+    all of the entries of a target, which is why they need no atomics. */
 template <int D>
-void interact_dehnen_lazy(const size_t A, const size_t B, const std::vector<Cell<D>> &cells,
-                          const std::vector<Particle<D>> &particles,
-                          const double theta, const size_t order, const size_t ncrit,
-                          std::vector<Interaction> &M2L_list,
-                          std::vector<Interaction> &P2P_list);
+void find_interactions(const std::vector<Cell<D>> &cells, double theta,
+                       std::vector<Interaction> &M2L_list, std::vector<size_t> &M2L_group,
+                       std::vector<Interaction> &P2P_list, std::vector<size_t> &P2P_group);
 
 
 

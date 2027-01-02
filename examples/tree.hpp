@@ -200,7 +200,14 @@ public:
   //! geometry but a new moment array each time -- need every solve to see
   //! the current source values, not the ones snapshotted at build time.
   void refresh_sources();
+  /*! \brief Take new positions, without new cells or interactions.
+
+      Reads them through the Particle pointers, and `targets` if the tree has targets of its own. The cells follow the
+      mean motion, and their radii grow to hold their particles. False if some pair of cells would then no longer be
+      apart by the opening angle times `slack`: the results would be less accurate, so build another tree. */
+  bool move(const double *targets, double slack);
 private:
+  std::vector<double> built_rmax;   // of every cell, for move()
   void clear_M();
   void clear_L();
   void clear_Fm();

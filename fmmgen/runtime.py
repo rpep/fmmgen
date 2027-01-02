@@ -339,6 +339,9 @@ class _Library:
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, array, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
             ctypes.c_double, ctypes.c_int, ctypes.c_int, array, ctypes.c_size_t,
             np.ctypeslib.ndpointer(np.uintp, flags="C_CONTIGUOUS"), ctypes.c_size_t, ctypes.c_int, *error]
+        if hasattr(self.lib, "fmmgen_move"):   # only of trees that this can be done to
+            self.lib.fmmgen_move.argtypes = [ctypes.c_void_p, array, array, ctypes.POINTER(ctypes.c_int), *error]
+            self.lib.fmmgen_rebuild.argtypes = [ctypes.c_void_p, *error]
         self.lib.fmmgen_solve.argtypes = [ctypes.c_void_p, array, array, ctypes.c_int, *error]
         size, powers = ctypes.c_size_t, np.ctypeslib.ndpointer(np.int32, flags="C_CONTIGUOUS")
         self.lib.fmmgen_gather.argtypes = [size, *[array] * 5, size, array, size, powers, size, array]
@@ -627,6 +630,24 @@ class Tree:
     def __init__(self, fmm, positions, theta, ncrit, targets=None, lattice_order=None, tree="octree", set_up=True,
                  warn=True):
         """positions: an array, or {source order: array}. set_up: prepare for the sources that are expected."""
+        self._build = theta, ncrit, targets is not None, lattice_order, tree
+        self._place(fmm, positions, targets)
+        if not theta > 0 or ncrit < 0:
+            raise ValueError("theta must be positive and ncrit at least 1")
+        if tree == "kd" and ncrit < 2:
+            raise ValueError("ncrit must be at least 2")
+        x, y = self._everything, self._targets
+        self._options, self._solvers, self._lattice, self._warn = (theta, ncrit), {}, None, warn
+        if fmm.domain.period is not None:
+            period, copies = check_lattice(fmm.domain.period, fmm.domain.copies, fmm.domain.dim)
+            self._lattice = Lattice(fmm._expanded, fmm.source_order, _pad(x), _pad(x if y is None else y), period,
+                                    copies, lattice_order or min(max(fmm.order + 4, 8), 14))
+        self._kind = tree
+        _check_coincident(fmm, x, y, ncrit, tree)
+        if set_up and (fmm._given or self._separate):
+            self._solver(fmm._operators(tuple(self._positions) if self._separate else fmm._source_orders))
+
+    def _place(self, fmm, positions, targets):
         def points(values, name):
             x = np.array(values, dtype=np.float64, order="C")   # a copy, as solvers are set up later
             if x.ndim != 2 or x.shape[1] != fmm.domain.dim:
@@ -641,31 +662,61 @@ class Tree:
             everything = np.concatenate(list(self._positions.values()))
         else:
             self._positions = everything = points(positions, "positions")
-        y = self._targets = None if targets is None else points(targets, "targets")
+        self._targets = None if targets is None else points(targets, "targets")
         if self._separate and targets is None:   # a charge and a dipole may well be at the same point
-            y = self._targets = everything
-        if not theta > 0 or ncrit < 0:
-            raise ValueError("theta must be positive and ncrit at least 1")
-        self.fmm, self.size, self.targets = fmm, len(everything), len(everything if y is None else y)
-        self._options, self._solvers, self._lattice, self._warn = (theta, ncrit), {}, None, warn
-        if fmm.domain.period is not None:
-            period, copies = check_lattice(fmm.domain.period, fmm.domain.copies, fmm.domain.dim)
-            self._lattice = Lattice(fmm._expanded, fmm.source_order, _pad(everything),
-                                    _pad(everything if y is None else y), period, copies,
-                                    lattice_order or min(max(fmm.order + 4, 8), 14))
-        if tree == "kd" and ncrit < 2:
-            raise ValueError("ncrit must be at least 2")
-        self._kind = tree
-        _check_coincident(fmm, everything, y, ncrit, tree)
-        if set_up and (fmm._given or self._separate):
-            self._solver(fmm._operators(tuple(self._positions) if self._separate else fmm._source_orders))
+            self._targets = everything
+        self.fmm, self._everything, self.size = fmm, everything, len(everything)
+        self.targets = self.size if self._targets is None else len(self._targets)
+
+    def _of(self, orders):
+        return np.concatenate([self._positions[s] for s in orders]) if self._separate else self._positions
+
+    def update(self, positions=None, *, charges=None, dipoles=None, quadrupoles=None, targets=None):
+        """Move the points, for the next solves. Give what was given to `build`, as many points in the same order.
+
+        After small steps the cells are kept, which takes a fraction of the time of `build`. If they no longer suit
+        the points the tree is built again, so the accuracy stays that of a new tree. Returns whether they were kept.
+        The kernel-independent and interpolation backends, and periodic trees, are always built again.
+        """
+        theta, ncrit, has_targets, lattice_order, kind = self._build
+        if (targets is not None) != has_targets:
+            raise ValueError("the tree needs new targets" if has_targets else "the tree has no targets of its own")
+        named = _named(charges, dipoles, quadrupoles)
+        if isinstance(positions, tuple) and self._separate and len(positions) == len(self._positions):
+            named, positions = dict(zip(self._positions, positions)), None
+        if (positions is None) == (not named) or bool(named) != self._separate or (
+                named and set(named) != set(self._positions)):
+            raise ValueError("give positions in the same way as to build")
+        new = Tree.__new__(Tree)
+        new._place(self.fmm, named or positions, targets)
+        same = {s: len(x) for s, x in new._positions.items()} == {
+            s: len(x) for s, x in self._positions.items()} if self._separate else new.size == self.size
+        if not same or new.targets != self.targets:
+            raise ValueError("there must be as many points as before")
+        if self.fmm._grid or self._lattice is not None:
+            new.__init__(self.fmm, named or positions, theta, ncrit, targets, lattice_order, kind)
+            self.__dict__.update(new.__dict__)   # only now, as that may have failed
+            return False
+        before = self._positions, self._targets, self._everything
+        self._positions, self._targets, self._everything = new._positions, new._targets, new._everything
+        old = [s for operators, s in self._solvers.items() if not s.move(self._of(operators.orders), self._targets)]
+        if old:
+            try:
+                _check_coincident(self.fmm, self._everything, self._targets, ncrit, kind)
+            except ValueError:   # as if nothing had happened
+                self._positions, self._targets, self._everything = before
+                self._solvers.clear()
+                raise
+        for solver in old:
+            solver.rebuild()
+            if self.fmm.far_kernel is not None:
+                self._check_far(solver)
+        return not old
 
     def _solver(self, operators):
         if operators not in self._solvers:
-            x, counts, orders = self._positions, [], operators.orders
-            if self._separate:
-                counts = [len(x[s]) for s in orders] if len(orders) > 1 else []
-                x = np.concatenate([x[s] for s in orders])
+            x, orders = self._of(operators.orders), operators.orders
+            counts = [len(self._positions[s]) for s in orders] if self._separate and len(orders) > 1 else []
             solver = _Solver(self.fmm, operators, x, self._targets, *self._options, self._lattice, counts, self._kind)
             if self.fmm.far_kernel is not None and self._warn:
                 self._warn = False
@@ -818,10 +869,21 @@ class Tree:
                     warn=False)(sources, method="direct", **named)
 
 
+def _coincident(x, count):
+    """Whether at least `count` points are at one position."""
+    if len(x) < count:
+        return False
+    if count > 1:   # equal points have equal projections, which are much faster to sort
+        # One operation at a time, as those that are fused round differently from place to place.
+        along = np.sort(sum(c * v for c, v in zip((0.7548776662466927, 0.5698402909980532, 0.4301597090019468), x.T)))
+        if not (along[count - 1:] == along[:len(along) - count + 1]).any():
+            return False
+    return bool(np.unique(x, axis=0, return_counts=True)[1].max() >= count)
+
+
 def _check_coincident(fmm, x, y, ncrit, tree):
     # An octree splits a cell until it holds fewer than ncrit particles, which never happens if that many coincide.
-    if tree == "octree" and not fmm._grid and np.unique(
-            x if y is None else np.concatenate([x, y]), axis=0, return_counts=True)[1].max() >= ncrit:
+    if tree == "octree" and not fmm._grid and _coincident(x if y is None else np.concatenate([x, y]), ncrit):
         raise ValueError("ncrit must exceed the number of particles at any one position")
 
 
@@ -852,6 +914,15 @@ class _Solver:
                            int(operators.compress), gpu, y, len(y), np.array(counts, dtype=np.uintp), len(counts),
                            int(tree == "kd"))
         self._handle = handle
+
+    def move(self, x, y):
+        kept = ctypes.c_int()
+        self._library.call("fmmgen_move", self._handle, x, np.empty((0, x.shape[1])) if y is None else y,
+                           ctypes.byref(kept))
+        return bool(kept)
+
+    def rebuild(self):
+        self._library.call("fmmgen_rebuild", self._handle)
 
     def shortest_far(self):
         shortest = self._library.lib.fmmgen_shortest_far

@@ -1,5 +1,6 @@
 #pragma once
 // What the Vulkan solvers share: a device, buffers, pipelines and submission.
+#include <map>
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
@@ -115,6 +116,23 @@ public:
   //! Fill `p` as it goes, so that a failure half way leaves something free_pipeline can release.
   void compile(Pipeline &p, const uint32_t *spirv, size_t bytes, uint32_t n, uint32_t push_bytes,
                const std::vector<uint32_t> &constants = {}) {
+    const std::vector<uint64_t> key = [&] {
+      std::vector<uint64_t> k{(uint64_t)(uintptr_t)spirv, n, push_bytes};
+      k.insert(k.end(), constants.begin(), constants.end());
+      return k;
+    }();
+    Pipeline &shared = compiled[key];
+    if (!shared.pipeline) compile_new(shared, spirv, bytes, n, push_bytes, constants);
+    p.set_layout = shared.set_layout;
+    p.layout = shared.layout;
+    p.pipeline = shared.pipeline;
+  }
+
+private:
+  std::map<std::vector<uint64_t>, Pipeline> compiled;   // what trees have in common, for as long as there is one
+
+  void compile_new(Pipeline &p, const uint32_t *spirv, size_t bytes, uint32_t n, uint32_t push_bytes,
+               const std::vector<uint32_t> &constants) {
     if (n > properties.limits.maxPerStageDescriptorStorageBuffers)
       throw std::runtime_error("Vulkan: this device allows too few storage buffers per shader");
     std::vector<VkDescriptorSetLayoutBinding> bindings(n);
@@ -151,6 +169,7 @@ public:
     check(made, "vkCreateComputePipelines");
   }
 
+public:
   VkDescriptorPool make_pool(uint32_t sets, uint32_t buffers) {
     VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, buffers};
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -249,9 +268,6 @@ public:
     if (!p.commands.empty()) vkFreeCommandBuffers(device, commands, (uint32_t)p.commands.size(), p.commands.data());
     if (p.fence) vkDestroyFence(device, p.fence, nullptr);
     if (p.pool) vkDestroyDescriptorPool(device, p.pool, nullptr);
-    if (p.pipeline) vkDestroyPipeline(device, p.pipeline, nullptr);
-    if (p.layout) vkDestroyPipelineLayout(device, p.layout, nullptr);
-    if (p.set_layout) vkDestroyDescriptorSetLayout(device, p.set_layout, nullptr);
     p = Pipeline();
   }
 
@@ -339,6 +355,12 @@ private:
   void destroy() {
     if (device) {
       vkDeviceWaitIdle(device);
+      for (auto &c : compiled) {
+        const Pipeline &p = c.second;
+        if (p.pipeline) vkDestroyPipeline(device, p.pipeline, nullptr);
+        if (p.layout) vkDestroyPipelineLayout(device, p.layout, nullptr);
+        if (p.set_layout) vkDestroyDescriptorSetLayout(device, p.set_layout, nullptr);
+      }
       if (commands) vkDestroyCommandPool(device, commands, nullptr);
       vkDestroyDevice(device, nullptr);
     }
