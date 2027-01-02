@@ -76,6 +76,7 @@ public:
   VkCommandPool commands = VK_NULL_HANDLE;
   uint32_t timestamp_bits = 0;   // of the queue; 0 if it has no timestamps
   bool doubles = false;          // whether shaders can use them
+  double list_length[3] = {200.0, 64.0, 200.0};   // room per cell for the lists of search.comp, from the last tree
 
   Context() {
     try { create(); } catch (...) { destroy(); throw; }
@@ -217,9 +218,11 @@ public:
     p.fence = make_fence();
   }
 
-  //! Record one command buffer per range. They are resubmitted on every solve.
+  //! Record one command buffer per range. They are resubmitted on every solve. With `chained`, each waits for the last.
+  //! per_group: how much of a range one workgroup does.
   template <typename Timers>
-  void record(Pipeline &p, const std::vector<Range> &ranges, Timers &timers, const char *stage) {
+  void record(Pipeline &p, const std::vector<Range> &ranges, Timers &timers, const char *stage,
+              bool chained = false, uint32_t per_group = LOCAL_SIZE) {
     if (ranges.empty()) return;
     std::vector<VkCommandBuffer> made(ranges.size());
     VkCommandBufferAllocateInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -236,11 +239,16 @@ public:
       vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
       vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &p.set, 0, nullptr);
       vkCmdPushConstants(c, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Range), &ranges[i]);
-      vkCmdDispatch(c, (ranges[i].last - ranges[i].first + LOCAL_SIZE - 1) / LOCAL_SIZE, 1, 1);
+      vkCmdDispatch(c, (ranges[i].last - ranges[i].first + per_group - 1) / per_group, 1, 1);
       // Make the results visible to the CPU once the fence signals.
       VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
                               VK_ACCESS_HOST_READ_BIT};
-      vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier,
+      VkPipelineStageFlags then = VK_PIPELINE_STAGE_HOST_BIT;
+      if (chained) {
+        barrier.dstAccessMask |= VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        then |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+      }
+      vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, then, 0, 1, &barrier,
                            0, nullptr, 0, nullptr);
       timers.end(c, timer);
       check(vkEndCommandBuffer(c), "vkEndCommandBuffer");

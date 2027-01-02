@@ -103,7 +103,7 @@ def _build(d, **kw):
         if f.suffix in (".cpp", ".hpp", ".hxx") and not f.name.startswith("operators") or f.name == "Makefile":
             shutil.copy(f, d)
     (d / "vulkan").mkdir()
-    for f in (EXAMPLES / "vulkan").glob("*.?pp"):
+    for f in [*(EXAMPLES / "vulkan").glob("*.?pp"), EXAMPLES / "vulkan" / "search.comp"]:
         shutil.copy(f, d / "vulkan")
     generate(d, targets=("cpu", "vulkan"), **kw)
     cxx = os.environ.get("CXX", "g++")

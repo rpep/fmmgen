@@ -69,7 +69,7 @@ print(errors.mean, errors.max)
 The largest error is often far above the mean. It is at a particle where the field nearly cancels, so that a small
 error is large beside it.
 
-To make the errors smaller, raise `order`, or lower the opening angle, `theta`, from its default of 0.4:
+To make the errors smaller, raise `order`, or lower the opening angle, `theta`, from its default of 0.34:
 
 ```python
 phi, field = fmm.build(x, theta=0.3)(q)

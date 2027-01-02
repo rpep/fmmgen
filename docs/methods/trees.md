@@ -1,8 +1,15 @@
 # Trees and traversal
 
-The particles go into a cube, which is split into eight, and each part again while it holds too many particles: `ncrit` or
-more in the free driver, more than `ncrit` in the grid one. Crowded regions get small cells and empty ones none. For points
-[in a plane](../guides/plane.md) the free driver uses a quadtree.
+The particles go into cells, which are split while they hold too many: `ncrit` or more in the free driver, more than `ncrit`
+in the grid one. Crowded regions get small cells and empty ones none. There are two kinds of tree:
+
+- An **octree** splits a cube into eight. The grid driver always uses one, as M2L relies on where its cells are. For points
+  [in a plane](../guides/plane.md) the free driver uses a quadtree.
+- A **k-d tree** takes the box around the points of a cell, splits it in two across the middle of its longest side, and fits a new
+  box around each half. It is the default of the free driver. Cells stay close to cubes, and none are empty or much larger
+  than what they hold. As they split in two and not in eight, leaves are also fuller.
+
+[Choosing a tree](../guides/trees.md) compares their speed.
 
 What differs between the two drivers is how they decide which cells act on each other through expansions.
 
@@ -19,7 +26,9 @@ If not, the larger one is split and the question asked again for its children. T
 up directly. Starting from the root paired with itself, this covers every pair of particles exactly once. It is the
 traversal of Dehnen (2002), and is often called a *dual* traversal, as it goes down two trees at once.
 
-`theta` is the opening angle. Two cells that are just accepted at 0.4 have centres 2.5 times as far apart as their radii
+`theta` is the opening angle. In a k-d tree $r$ is the distance to the furthest particle rather than
+to a corner, which is smaller for the same ones, so the same `theta` accepts cells that are closer together and is less accurate. That
+is why its default is 0.34, and 0.4 for an octree. Two cells that are just accepted at 0.4 have centres 2.5 times as far apart as their radii
 together. The error of an expansion falls roughly as a power of `theta` that grows with the order.
 
 The offset between two such cells can be anything, so M2L has to be a function that takes any offset.

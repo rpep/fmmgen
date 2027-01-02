@@ -52,7 +52,7 @@ __all__ = ["FMM", "Tree", "Target", "available_targets", "cache_directory"]
 _PACKAGE = Path(__file__).resolve().parent
 _SOURCES = ("tree.cpp", "calculate.cpp", "utils.cpp", "variant.cpp")
 _HEADERS = ("tree.hpp", "calculate.hpp", "utils.hpp", "variant.hpp")
-_VULKAN = ("vulkan/vulkan_fmm.cpp", "vulkan/vulkan_fmm.hpp", "vulkan/vulkan_context.hpp")
+_VULKAN = ("vulkan/vulkan_fmm.cpp", "vulkan/vulkan_fmm.hpp", "vulkan/vulkan_context.hpp", "vulkan/search.comp")
 _KIFMM_HEADERS = ("kifmm/kifmm.hpp", "kifmm/kifmm_tree.hpp", "kifmm/kifmm_operators.hpp", "kifmm/vulkan_kifmm.hpp",
                   "kifmm/fft_factors.hpp", "kifmm/several.hpp", "kifmm/fft_m2l.hpp", "kifmm/interpolation.hpp",
                   "kifmm/vulkan_solver.hpp", "kifmm/vulkan_interpolation.hpp")
@@ -318,6 +318,8 @@ def _compile(d, kernel, near, options, cc, vulkan):
             defines = [f"-DWANT_{name}={value}" for name, value in wanted]
             list(pool.map(lambda f: run([glslc, "-O", "-mfmt=c", *defines, f, "-o", f"{f}.inc"]),
                           sorted(d.glob("*.comp"))))
+            if not grid:
+                run([glslc, "-O", "-mfmt=c", _cpp("vulkan/search.comp"), "-o", "search.comp.inc"])
         jobs = [(_VECTOR if grid else ("-O3",), s, d / f"{s.stem}.o") for s in sources]
         if not grid:
             # As in examples/Makefile: long straight-line code gains nothing from -O3.
@@ -528,7 +530,7 @@ class FMM:
         return source_size(self._source_orders, dim=self._dim)
 
     def build(self, positions=None, *, charges=None, dipoles=None, quadrupoles=None, targets=None, theta=None,
-              ncrit=None, tree="octree"):
+              ncrit=None, tree=None):
         """Build a tree over `positions`, (n, 3), or (n, 2) in a `Plane`, to solve for many sets of sources.
 
         charges, dipoles, quadrupoles: positions of each, instead of `positions`, if they are not the same. Without
@@ -537,19 +539,22 @@ class FMM:
         also be a tuple of one array for each, and then the sources are a tuple as well.
         targets: points at which to evaluate instead of at the positions. A source exactly at one
         does not act on it.
-        tree: "octree", or "kd" for cells that fit the points in them, and are cut in two across their longest side.
-        That is up to twice as fast for films, wires, surfaces and other uneven systems, and much the same for a
-        filled cube. The kernel-independent and interpolation backends need an octree.
-        theta: opening angle; smaller is more accurate and slower. By default 0.4, or 0.34 for "kd", which gives
+        tree: "kd", the default, for cells that fit the points in them and are cut in two across their longest side,
+        or "octree". They are much the same for a filled cube, and "kd" is up to twice as fast for films, wires,
+        surfaces and other uneven systems. The kernel-independent and interpolation backends need an octree.
+        theta: opening angle; smaller is more accurate and slower. By default 0.34, or 0.4 for "octree", which gives
         about the same accuracy in most systems. The kernel-independent and interpolation backends have none.
-        ncrit: most particles in a leaf, by default 64, or 32 for "kd", but 64 with the spherical backend on the CPU.
+        ncrit: most particles in a leaf, by default 32, or 64 where larger ones are faster: for "octree", at order 8 and
+        above on the GPU or 10 on the CPU, and with the spherical backend on the CPU.
         The kernel-independent and interpolation backends use 128 or 256 on the CPU, depending on the order, and on
         the GPU whatever should be fastest for these positions.
         """
         return self._tree(positions, charges, dipoles, quadrupoles, targets, theta, ncrit, tree)
 
     def _tree(self, positions, charges=None, dipoles=None, quadrupoles=None, targets=None, theta=None, ncrit=None,
-              tree="octree", set_up=True):
+              tree=None, set_up=True):
+        if tree is None:
+            tree = "octree" if self._grid else "kd"
         if tree not in ("octree", "kd"):
             raise ValueError("tree must be 'octree' or 'kd'")
         if tree == "kd" and self._grid:
@@ -571,7 +576,8 @@ class FMM:
         if theta is None:
             theta = 0.34 if tree == "kd" else 0.4
         if not ncrit and tree == "kd":   # its leaves are fuller than those of an octree
-            ncrit = 64 if self.backend == "spherical" and self.target == "cpu" else 32
+            costly = self.order >= (8 if self.target == "vulkan" else 10)   # M2L, so have fewer cells
+            ncrit = 64 if costly or self.backend == "spherical" and self.target == "cpu" else 32
         return Tree(self, named or positions, theta, ncrit or self._method.leaf_size(self.order, self.target), targets,
                     tree=tree, set_up=set_up)
 

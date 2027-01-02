@@ -439,11 +439,34 @@ def test_kd_tree_options():
         fmmgen.FMM(order=4, backend="interpolation").build(x, tree="kd")
 
 
+def test_default_tree_fits_the_points():
+    x, q = points() * (1, 1, 0.01), sources()
+    for backend, tree in (("cartesian", "kd"), ("interpolation", "octree")):
+        fmm = fmmgen.FMM(order=4, backend=backend)
+        for got, want in zip(fmm(x, q), fmm(x, q, tree=tree)):
+            np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("tree", ["octree", "kd"])
+def test_vulkan_makes_room_for_long_lists(tree):
+    # With so small an angle a cell has far more interactions than the first guess, which a new process starts from.
+    status = fmmgen.available_targets()["vulkan"]
+    if not status:
+        pytest.skip(status.detail)
+    x, q = points(n=20000), sources(n=20000)
+    cpu, gpu = (fmmgen.FMM(order=2, target=target).build(x, tree=tree, theta=0.12, ncrit=8)(q)
+                for target in ("cpu", "vulkan"))
+    for got, want in zip(gpu, cpu):
+        assert np.linalg.norm(got - want) < 1e-5 * np.linalg.norm(want)
+
+
 def test_bad_input_is_rejected():
     fmm = fmmgen.FMM(order=4)
-    for bad in (points(2), np.full((3, 3), np.nan), np.empty((0, 3)), np.zeros((100, 3))):
+    for bad in (points(2), np.full((3, 3), np.nan), np.empty((0, 3))):
         with pytest.raises(ValueError):
             fmm.build(bad)
+    with pytest.raises(ValueError, match="any one position"):
+        fmm.build(np.zeros((100, 3)), tree="octree")
     with pytest.raises(ValueError, match="sources must have shape"):
         fmm(points(), sources(3, N - 1))
     with pytest.raises(ValueError, match="backend must be"):

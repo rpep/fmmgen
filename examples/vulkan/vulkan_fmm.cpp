@@ -5,6 +5,10 @@
 #include "operators_vulkan.h"
 #include "vulkan_context.hpp"
 
+static const uint32_t search_spirv[] =
+#include "search.comp.inc"
+;
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -95,6 +99,10 @@ struct VulkanFMM<D>::Impl {
   // One for all sources, or one for each kind (see SourceKinds) with results of its own.
   std::vector<Pipeline> p2p;
   std::vector<Buffer> F;
+  // See search.comp.
+  Pipeline search, check_far;
+  struct Node { float at[4]; uint32_t child, next, sources, flags; };
+  Buffer node, total;
 
   Impl(Tree<D> &t, bool accurate) : tree(t), accurate(accurate) {
     try { create(); } catch (...) { release(); throw; }
@@ -104,6 +112,8 @@ struct VulkanFMM<D>::Impl {
   void release() {
     vkDeviceWaitIdle(vk->device);
     vk->free_pipeline(m2l);
+    vk->free_pipeline(search);
+    vk->free_pipeline(check_far);
     for (Pipeline &p : p2p) vk->free_pipeline(p);
     for (Buffer &b : owned) vk->free_buffer(b);
     owned.clear();
@@ -116,7 +126,7 @@ struct VulkanFMM<D>::Impl {
 
   // Of all particles, from the centres of their leaves.
   void place() {
-    const auto offsets = [&](const std::array<std::vector<double>, D> &from, size_t m, const float *q, Buffer &high,
+    const auto offsets = [&](const std::array<Array<double>, D> &from, size_t m, const float *q, Buffer &high,
                              Buffer &rest) {
       float *b = high.template as<float>() + 4 * m;
       b[2] = b[3] = 0.0f;
@@ -137,6 +147,109 @@ struct VulkanFMM<D>::Impl {
         for (size_t m = k.target_offset; m < k.target_offset + k.ntarget; m++)
           offsets(tree.target(), m, q, target, target_low);
     }
+  }
+
+  //! How far from a cell another one has to be, in units of H, is the sum of their two.
+  void set_reach(double theta) {
+    #pragma omp parallel for schedule(static)
+    for (size_t c = 0; c < tree.cells.size(); c++) node.as<Node>()[c].at[3] = (float)(tree.cells[c].rmax / (theta * H));
+  }
+
+  struct Interactions { Buffer far, far_source, near, near_source, work; };
+
+  //! Find what the cells interact with, on the GPU.
+  Interactions find() {
+    const size_t nc = tree.cells.size();
+    constexpr uint32_t NONE = 0xffffffffu;
+    Buffer parent = buffer(4 * nc), level = buffer(4 * nc);
+    for (size_t c = 0; c < nc; c++) {   // children come after their parents
+      const Cell<D> &k = tree.cells[c];
+      Node *const to = node.as<Node>();
+      std::copy_n(cell.as<float>() + 4 * c, 3, to[c].at);
+      to[c].child = NONE;
+      to[c].sources = (uint32_t)k.nsource;
+      to[c].flags = (k.ntarget ? 1u : 0u) | (k.nsource ? 2u : 0u);
+      if (c == 0) to[c].next = NONE, parent.as<uint32_t>()[c] = NONE;
+      uint32_t last = NONE;
+      for (size_t o = 0; o < Cell<D>::NCHILD; o++) {
+        if (!(k.nchild & (1 << o))) continue;
+        const uint32_t child = (uint32_t)k.child[o];
+        (last == NONE ? to[c].child : to[last].next) = child;
+        parent.as<uint32_t>()[child] = (uint32_t)c;
+        last = child;
+      }
+      if (last != NONE) to[last].next = to[c].next;
+    }
+    std::vector<Range> levels;
+    const size_t most = (size_t)vk->properties.limits.maxComputeWorkGroupCount[0];
+    size_t at = 0;
+    for (const auto &cells : tree.levels) {
+      std::copy(cells.begin(), cells.end(), level.as<uint32_t>() + at);
+      for (const size_t end = at + cells.size(); at < end; at = levels.back().last)
+        levels.push_back({(uint32_t)at, (uint32_t)std::min(end, at + most), 0});
+    }
+
+    Interactions found;
+    found.far = buffer(8 * nc, Memory::ReadBack);
+    found.near = buffer(8 * nc, Memory::ReadBack);
+    found.work = buffer(4 * nc, Memory::ReadBack);
+    Buffer below = buffer(8 * nc, Memory::Device);
+    total = buffer(16, Memory::ReadBack);
+    // How long the lists get depends on where the points are, so start from what the last tree needed.
+    for (;;) {
+      Buffer list[3];
+      size_t length[3];
+      for (int i = 0; i < 3; i++) {
+        length[i] = std::min({nc * nc, (size_t)(vk->list_length[i] * (double)nc),
+                              (size_t)vk->properties.limits.maxStorageBufferRange / 4});
+        list[i] = vk->make_buffer(4 * length[i], Memory::Device);
+        if (i < 2) owned.push_back(list[i]);
+      }
+      const auto drop = [&] { vk->free_pipeline(search); vk->free_buffer(list[2]); };
+      try {
+        const std::vector<Buffer> buffers{node, parent, level, total, found.far, found.near, below,
+                                          list[0], list[1], list[2], found.work};
+        std::memset(total.data, 0, 16);
+        vk->make_pipeline(search, search_spirv, sizeof search_spirv, buffers);
+        vk->record(search, levels, timers, "search", true, 1);
+        vk->submit(search);
+        vk->wait(search);
+        const uint32_t *const needed = total.as<uint32_t>();
+        if (!needed[3]) {
+          for (int i = 0; i < 3; i++) vk->list_length[i] = 1.3 * needed[i] / (double)nc + 16.0;
+          found.far_source = list[0];
+          found.near_source = list[1];
+          vk->make_pipeline(check_far, search_spirv, sizeof search_spirv, buffers, {1u});
+          vk->record(check_far, levels, timers, "check", false, 1);
+        }
+      } catch (...) { drop(); throw; }
+      drop();
+      if (found.far_source.buffer) return found;
+      for (int i = 0; i < 2; i++) {
+        vk->free_buffer(owned.back());
+        owned.pop_back();
+      }
+      bool longer = false;
+      for (int i = 0; i < 3; i++) {
+        if (total.as<uint32_t>()[i] <= length[i]) continue;
+        if (length[i] >= vk->properties.limits.maxStorageBufferRange / 4)
+          throw std::runtime_error("Vulkan: this tree has more interactions than fit in one of this device's buffers");
+        // As the search ended early it may need more than it says.
+        vk->list_length[i] = std::max(2.0 * vk->list_length[i], 1.5 * total.as<uint32_t>()[i] / (double)nc);
+        longer = true;
+      }
+      if (!longer) throw std::runtime_error("Vulkan: could not find the interactions");
+    }
+  }
+
+  //! Whether the cells are still far enough from each other.
+  bool move(double slack) {
+    place();
+    set_reach(tree.theta * slack);
+    std::memset(total.data, 0, 16);
+    vk->submit(check_far);
+    vk->wait(check_far);
+    return total.as<uint32_t>()[3] == 0;
   }
 
   void create() {
@@ -167,6 +280,8 @@ struct VulkanFMM<D>::Impl {
     if (near->size) factor = kernel_factor(H, near->size);
 
     cell = buffer(16 * nc);
+    node = buffer(sizeof(Node) * nc);
+    set_reach(tree.theta);
     body = buffer(16 * np);
     Buffer leaf = buffer(4 * nt);
     low = accurate ? buffer(16 * np) : Buffer();
@@ -204,19 +319,7 @@ struct VulkanFMM<D>::Impl {
       for (size_t m = k.target_offset; m < k.target_offset + k.ntarget; m++) leaf.as<uint32_t>()[m] = (uint32_t)c;
     }
     place();
-
-    auto groups = [&](const std::vector<size_t> &offsets) {
-      Buffer b = buffer(4 * offsets.size());
-      for (size_t i = 0; i < offsets.size(); i++) b.template as<uint32_t>()[i] = narrow(offsets[i]);
-      return b;
-    };
-    auto sources = [&](const std::vector<Interaction> &list) {
-      Buffer b = buffer(4 * list.size());
-      for (size_t i = 0; i < list.size(); i++) b.template as<uint32_t>()[i] = list[i].source;
-      return b;
-    };
-    Buffer m2l_group = groups(tree.M2L_group), m2l_source = sources(tree.M2L_list);
-    Buffer p2p_group = groups(tree.P2P_group), p2p_source = sources(tree.P2P_list);
+    Interactions found = find();
 
     // The numbers in the kernel that depend on the unit of length, for units of H / 2^level.
     auto constants = [&](const FmmgenVulkanConstants &k, size_t levels, std::vector<Buffer> &bound) {
@@ -234,14 +337,15 @@ struct VulkanFMM<D>::Impl {
 
     // M2L runs over the cells with the most sources first, so that neighbouring
     // invocations, and submissions, are made up of cells with similar costs.
-    auto count = [&](uint32_t c) { return tree.M2L_group[c + 1] - tree.M2L_group[c]; };
+    const uint32_t *const ranges = found.far.template as<uint32_t>();
+    auto count = [&](uint32_t c) { return ranges[2*c + 1] - ranges[2*c]; };
     std::vector<uint32_t> order;
     for (size_t c = 0; c < nc; c++) if (count((uint32_t)c)) order.push_back((uint32_t)c);
     std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return count(a) > count(b); });
     Buffer m2l_target = buffer(4 * order.size());
     std::copy(order.begin(), order.end(), m2l_target.as<uint32_t>());
 
-    std::vector<Buffer> m2l_buffers{cell, M, L, m2l_group, m2l_source, m2l_target};
+    std::vector<Buffer> m2l_buffers{cell, M, L, found.far, found.far_source, m2l_target};
     constants(op->constants, finest + 1, m2l_buffers);
     vk->make_pipeline(m2l, op->spirv, op->spirv_bytes, m2l_buffers);
     std::vector<Buffer> last;
@@ -249,7 +353,7 @@ struct VulkanFMM<D>::Impl {
     constants(near->constants, 1, last);
     p2p.resize(passes);
     for (size_t k = 0; k < passes; k++) {
-      std::vector<Buffer> p2p_buffers{cell, body, S, F[k], p2p_group, p2p_source, range[k], leaf, target};
+      std::vector<Buffer> p2p_buffers{cell, body, S, F[k], found.near, found.near_source, range[k], leaf, target};
       p2p_buffers.insert(p2p_buffers.end(), last.begin(), last.end());
       std::vector<uint32_t> choice{tree.separate};
       if (tree.kinds.count) choice.push_back((uint32_t)k + 1);
@@ -264,16 +368,10 @@ struct VulkanFMM<D>::Impl {
     vk->record(m2l, split(order.size() * SETS, M2L_PER_SUBMIT, most,
                           [&](size_t i) { return product * (double)count(order[i / SETS]); }),
                timers, "M2L");
-    const uint32_t *leaf_of = leaf.as<uint32_t>();
     const double pair = 1.0 + (double)(SETS - 1) / 8;   // more sets take less than that many times longer
+    const uint32_t *const leaf_of = leaf.as<uint32_t>(), *const work = found.work.template as<uint32_t>();   // of all kinds
     for (size_t k = 0; k < passes; k++) {
-      std::vector<double> targets(nc, 0.0);   // sources seen by each particle of a leaf
-      const uint32_t *const many = range[k].template as<uint32_t>();
-      #pragma omp parallel for schedule(static)
-      for (size_t c = 0; c < nc; c++)
-        for (size_t i = tree.P2P_group[c]; i < tree.P2P_group[c + 1]; i++)
-          targets[c] += (double)many[2 * tree.P2P_list[i].source + 1];
-      vk->record(p2p[k], split(nt, P2P_PER_SUBMIT, most, [&](size_t m) { return pair * targets[leaf_of[m]]; }), timers, "P2P");
+      vk->record(p2p[k], split(nt, P2P_PER_SUBMIT, most, [&](size_t m) { return pair * (double)work[leaf_of[m]]; }), timers, "P2P");
     }
   }
 
@@ -357,13 +455,13 @@ struct VulkanFMM<D>::Impl {
     timers.report();
   }
 
-  static const double *coordinate_z(const Tree<3> &, const std::array<std::vector<double>, 3> &x) { return x[2].data(); }
-  static const double *coordinate_z(const Tree<2> &t, const std::array<std::vector<double>, 2> &) { return t.body_z_zero.data(); }
+  static const double *coordinate_z(const Tree<3> &, const std::array<Array<double>, 3> &x) { return x[2].data(); }
+  static const double *coordinate_z(const Tree<2> &t, const std::array<Array<double>, 2> &) { return t.body_z_zero.data(); }
 };
 
 template <int D> VulkanFMM<D>::VulkanFMM(Tree<D> &tree, bool accurate) : impl(new Impl(tree, accurate)) {}
 template <int D> VulkanFMM<D>::~VulkanFMM() = default;
-template <int D> void VulkanFMM<D>::move() { impl->place(); }
+template <int D> bool VulkanFMM<D>::move(double slack) { return impl->move(slack); }
 template <int D> void VulkanFMM<D>::compute_field_fmm(double *F) { impl->solve(F); }
 template <int D> std::string VulkanFMM<D>::device_name() const { return impl->vk->properties.deviceName; }
 
