@@ -327,11 +327,17 @@ def _powers(name, base, highest):
 
 
 def _m2l_shader(printer, order, variant, symbols, arrays, L_ops, mdeg, ldeg, constants=0):
+    body = _glsl_body(printer, "L", sp.Matrix(L_ops), symbols, arrays, "level + ")
+    return m2l_text(order, variant, body, mdeg, ldeg, constants)
+
+
+def m2l_text(order, variant, body, mdeg, ldeg, constants=0):
+    """The shader for an M2L that `body` adds to L[], given M[] and (x, y, z) in units of the larger cell. mdeg, ldeg:
+    the degrees of their entries."""
     load = _powers("sb", "B.w * hinv", max(mdeg))
     load += [f"    M[{k}] = M_in[o + {k}]{f' * sb{d}' if d else ''};" for k, d in enumerate(mdeg)]
     store = _powers("sa", "A.w * hinv", max(ldeg) + 1)
     store += [f"    sum[{k}] += L[{k}] * sa{d + 1};" for k, d in enumerate(ldeg)]
-    body = _glsl_body(printer, "L", sp.Matrix(L_ops), symbols, arrays, "level + ")
     if constants:
         # h = 2^-level, so its level is in its exponent.
         level = f"    level = (127u - (floatBitsToUint(max(A.w, B.w)) >> 23)) * {constants}u;\n"
@@ -455,8 +461,9 @@ class KernelShaders:
                                                  constants=len(constants.found)), constants)
             self.p2p.append((variant, operator, accurate, n))
 
-    def write(self, name, out_dir, prefix):
-        _remove_stale(name, out_dir)
+    def write(self, name, out_dir, prefix, more=()):
+        """more: C code for the header."""
+        remove_stale(name, out_dir)
         for operator, text in self.texts:
             with open(os.path.join(out_dir, f"{name}_{operator}.comp"), "w") as fh:
                 fh.write(text)
@@ -466,6 +473,7 @@ class KernelShaders:
         text = FunctionPrinter(language="c", debug=False, minpow=64).printer.doprint(value)
         functions.append(needed(text, "c"))
         functions.append(f"static double {name}_size(double r) {{ return fabs({text}); }}")
+        functions += more
         _write_header(os.path.join(out_dir, f"{name}_vulkan.h"), name, prefix,
                       [(p, v, f"{name}_{op}", md, ld, n) for p, v, op, md, ld, n in self.m2l],
                       [(v, f"{name}_{op}", a, n) for v, op, a, n in self.p2p], functions, f"{name}_size",
@@ -524,7 +532,7 @@ def _derivatives(cfg):
     return output_derivatives(3, cfg["potential"], cfg["field"], cfg["gradient"])
 
 
-def _remove_stale(name, out_dir):
+def remove_stale(name, out_dir):
     # Shaders left by an earlier run would otherwise still be picked up by a *.comp glob.
     stale = re.compile(re.escape(name) + r"_(?:M2L(?:c|xy)?_\d+|P2P(?:xy)?(?:_accurate)?)\.comp(?:\.inc)?")
     for old in os.listdir(out_dir):
@@ -535,7 +543,7 @@ def _remove_stale(name, out_dir):
 def write_shaders(name, out_dir, shaders, cfg):
     """Write [(operator, GLSL, C function for its constants, their number)] and the header that ties them
     together. Returns the file names."""
-    _remove_stale(name, out_dir)
+    remove_stale(name, out_dir)
     m2l, p2p, functions = [], [], []
     for operator, text, function, n in shaders:
         m, stem = _OPERATOR.fullmatch(operator), f"{name}_{operator}"

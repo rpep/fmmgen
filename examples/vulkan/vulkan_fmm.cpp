@@ -63,6 +63,7 @@ struct VulkanFMM<D>::Impl {
   std::shared_ptr<Context> vk = shared_context();
   Timers timers{*vk};
   const FmmgenVulkanM2L *op = nullptr;
+  const double *into = nullptr, *out_of = nullptr;   // factors on M and L, if the shader's basis is another one
   double H;                      // half-width of the root cell
   std::vector<double> h;         // of each cell, relative to H
   std::vector<double> H_pow;     // H^k
@@ -96,6 +97,12 @@ struct VulkanFMM<D>::Impl {
     const int variant = D == 2 ? flat
                         : std::strcmp(fmm->name, "harmonic-compressed") == 0 ? FMMGEN_VK_COMPRESSED : FMMGEN_VK_FULL;
     for (const auto &e : fmmgen_vulkan_m2l) if (e.variant == variant && e.order == (int)tree.order) op = &e;
+#ifdef FMMGEN_VULKAN_SCALES
+    if (op) {
+      const auto &scales = fmmgen_vulkan_scales[op - fmmgen_vulkan_m2l];
+      into = scales[0], out_of = scales[1];
+    }
+#endif
     const FmmgenVulkanP2P *near = nullptr;
     for (const auto &e : fmmgen_vulkan_p2p)
       if (e.variant == (D == 2 ? flat : FMMGEN_VK_FULL) && (e.accurate != 0) == accurate) near = &e;
@@ -237,7 +244,8 @@ struct VulkanFMM<D>::Impl {
         double scale[64];   // by degree
         scale[0] = H_pow[s] / Smax;
         for (int k = 1; k <= (int)t.order; k++) scale[k] = scale[k - 1] / (H * h[c]);
-        for (size_t k = 0; k < ms; k++) M.as<float>()[c*ms + k] = (float)(t.cells[c].M[k] * scale[op->mdegree[k]]);
+        for (size_t k = 0; k < ms; k++)
+          M.as<float>()[c*ms + k] = (float)(t.cells[c].M[k] * scale[op->mdegree[k]] * (into ? into[k] : 1.0));
       }
     }
     timers.cpu("P2M, M2M, upload M");
@@ -256,7 +264,8 @@ struct VulkanFMM<D>::Impl {
         double scale[64];
         scale[0] = unscaled / (H_pow[s + 1] * h[c]);
         for (int k = 1; k <= (int)t.order; k++) scale[k] = scale[k - 1] / (H * h[c]);
-        for (size_t k = 0; k < ls; k++) t.cells[c].L[k] = L.as<float>()[c*ls + k] * scale[op->ldegree[k]];
+        for (size_t k = 0; k < ls; k++)
+          t.cells[c].L[k] = L.as<float>()[c*ls + k] * scale[op->ldegree[k]] * (out_of ? out_of[k] : 1.0);
       }
       evaluate_L2L<D>(t.cells, t.levels, t.order);
       #pragma omp for

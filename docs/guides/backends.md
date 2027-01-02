@@ -5,7 +5,7 @@
 | Backend | Kernels | Sources | Runs on |
 |---|---|---|---|
 | `"cartesian"` (default) | any | charges, dipoles, ... | CPU, GPU |
-| `"spherical"` | Laplace | charges, dipoles | CPU |
+| `"spherical"` | Laplace | charges, dipoles | CPU, GPU |
 | `"kernel-independent"` | Laplace, Yukawa, Helmholtz | charges, dipoles, ... | CPU, GPU |
 | `"interpolation"` | any real one | charges, dipoles, ... | CPU, GPU |
 
@@ -21,6 +21,9 @@ Yukawa are much the same.
 | Cartesian, GPU, `accurate=True` | 6 | 20 ms | 36 ms | 3e-6 | 3e-8 | 2e-5 | 1e-3 |
 | spherical, CPU | 6 | 307 ms | | 2e-7 | 5e-10 | 2e-6 | 2e-4 |
 | spherical, CPU | 10 | 1295 ms | | 5e-10 | 3e-12 | 4e-9 | 2e-7 |
+| spherical, GPU | 6 | 18 ms | | 3e-6 | 6e-9 | 2e-6 | 8e-5 |
+| spherical, GPU | 8 | 39 ms | | 3e-6 | 5e-9 | 2e-7 | 1e-5 |
+| spherical, GPU, `accurate=True` | 8 | 43 ms | | 2e-7 | 8e-10 | 2e-7 | 7e-6 |
 | kernel-independent, CPU | 6 | 76 ms | 122 ms | 3e-6 | 1e-8 | 2e-5 | 3e-3 |
 | kernel-independent, CPU | 10 | 184 ms | 454 ms | 4e-9 | 5e-13 | 1e-8 | 4e-6 |
 | kernel-independent, GPU | 6 | 5.4 ms | 6.1 ms | 5e-6 | 4e-8 | 1e-5 | 2e-3 |
@@ -50,7 +53,7 @@ limits them, most of all where particles are much closer to each other than a le
 `accurate=True` carries positions as pairs of floats in the direct sums, which makes a solve some 10 to 40% slower. It
 helps the particles with close neighbours, and hardly changes the mean error: for 60000 charges on a sphere, the error of
 the whole field goes from 6e-5 to 3e-7 at order 8. The last two backends pick the size of their leaves on the GPU,
-unless `ncrit` is given.
+unless `ncrit` is given. Orders above 8 of the spherical backend gain nothing on the GPU, and take several times as long.
 
 To measure your own problem, give `fmmgen.compare` a list of backends: see [accuracy and speed](accuracy.md).
 

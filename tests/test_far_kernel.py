@@ -49,7 +49,7 @@ def test_against_direct_sums(name, source_order, dim, backend, target):
     skip_without(target)
     if name == "lennard-jones" and backend in ("spherical", "kernel-independent"):
         pytest.skip("1/r^6 satisfies no equation that this backend could use")
-    if backend == "spherical" and (target == "vulkan" or source_order):
+    if backend == "spherical" and source_order:
         pytest.skip("not there for any kernel")
     kernel, far = KERNELS[name]
     x, q = particles(3 if source_order else 1, dim)

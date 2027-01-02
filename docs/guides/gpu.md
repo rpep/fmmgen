@@ -9,8 +9,8 @@ This needs a Vulkan driver, its headers and loader, and the `glslc` compiler. On
 `brew install molten-vk vulkan-loader vulkan-headers shaderc` installs them all. `fmmgen.available_targets()` says whether
 a GPU can be used and, if not, what is missing. `FMMGEN_VK_DEVICE=1` picks another GPU by its index.
 
-With the Cartesian backend, M2L and P2P run on the GPU and the other stages on the CPU. With the kernel-independent and
-interpolation backends every stage runs on the GPU. The spherical backend has no GPU version.
+With the Cartesian and spherical backends, M2L and P2P run on the GPU and the other stages on the CPU. With the kernel-independent and
+interpolation backends every stage runs on the GPU.
 
 ## Single precision
 

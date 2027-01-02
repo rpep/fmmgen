@@ -412,7 +412,8 @@ class FMM:
         field of particles that are much closer to each other than a leaf is wide, as on a surface.
     backend: how a cell is represented.
         "cartesian": Taylor expansions, for any kernel and source order.
-        "spherical": spherical harmonics, for Laplace with charges or dipoles on the CPU. Better at high accuracy.
+        "spherical": spherical harmonics, for Laplace with charges or dipoles. Better at high accuracy. Its order
+        runs to 16 with target="vulkan", where single precision limits the accuracy much earlier.
         "kernel-independent": densities on a surface, for Laplace, `fmmgen.kernel.yukawa` and
         `fmmgen.kernel.helmholtz`, with any source order. Its order means something else: it runs from 2 to 16,
         or to 10 with target="vulkan", and 6 gives about 1e-6. With `helmholtz`, which is complex, so are the results.

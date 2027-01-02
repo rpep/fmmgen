@@ -75,6 +75,8 @@ CASES = [   # kernel, source order, whether the sources lie in the plane, tolera
     ("soft", 1, False, 1e-5, dict(SPHERICAL, far_kernel=power_law(1))),
     ("laplace", 0, False, 1e-7, dict(SPHERICAL, domain=Plane())),
     ("laplace", 1, True, 1e-7, dict(SPHERICAL, domain=Plane())),
+    ("laplace", 0, False, 2e-5, dict(order=8, backend="spherical", target="vulkan")),
+    ("laplace", 1, True, 2e-5, dict(order=8, backend="spherical", target="vulkan", domain=Plane())),
     *((k, s, False, 2e-5, dict(order=8, backend="kernel-independent", target=t))
       for k, s in (("laplace", 1), ("yukawa", 0), ("helmholtz", 0), ("helmholtz", 1)) for t in ("cpu", "vulkan")),
     *((k, s, False, 2e-5, dict(order=8, backend="interpolation", target=t))
@@ -151,8 +153,6 @@ def test_copies_of_a_two_dimensional_kernel(wanted):
 @pytest.mark.parametrize("target", ["cpu", "vulkan"])
 @pytest.mark.parametrize("backend", ["cartesian", "spherical", "kernel-independent", "interpolation"])
 def test_any_of_the_three(backend, target):
-    if backend == "spherical" and target == "vulkan":
-        pytest.skip("runs on the CPU only")
     skip_without(target)
     rng = np.random.default_rng(2)
     x, q = rng.uniform(-1, 1, (300, 3)), rng.uniform(-1, 1, 300)

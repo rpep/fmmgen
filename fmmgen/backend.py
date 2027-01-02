@@ -29,6 +29,7 @@ import sympy as sp
 from .utils import output_size, source_size
 
 from .kernel import near_field
+from .sh_vulkan import MAX_ORDER
 
 __all__ = ["Problem", "Layout", "Manifest", "Backend", "CartesianBackend", "SphericalBackend",
            "KernelIndependentBackend", "register_backend", "backends", "get_backend", "recommend", "generate"]
@@ -282,6 +283,8 @@ class SphericalBackend(Backend):
     "in-plane", (p+1)(p+2)/2
     coefficients per expansion, listed under `variants` in the manifest. There is no compressed variant, since
     the expansion is already trace-free: asking for one is an error.
+
+    `targets` has "vulkan" for shaders that do M2L and P2P on the GPU, up to order 16 (`fmmgen.sh_vulkan`).
     """
 
     name = "spherical"
@@ -297,8 +300,8 @@ class SphericalBackend(Backend):
             return False, "charges or dipoles only (source_order 0 or 1, one channel)"
         if not problem.potential or (problem.gradient and not problem.field):
             return False, "always computes the potential, and the field with its gradient"
-        if target == "vulkan":
-            return False, "runs on the CPU only"
+        if target == "vulkan" and order is not None and order > MAX_ORDER:
+            return False, f"needs an order of at most {MAX_ORDER} on the GPU: single precision gains nothing beyond"
         if problem.gradient and order is not None and order < problem.source_order + 2:
             return False, "the gradient of the field needs an order of at least source_order + 2"
         return True, ""
@@ -330,7 +333,7 @@ class SphericalBackend(Backend):
         report = generate_sh_code(max(orders) + 1, name, orders=orders, language=language, prefix=prefix,
                                   planar=planar, source_order=problem.source_order, field=problem.field,
                                   gradient=problem.gradient, **opts)
-        files = [os.path.basename(f) for f in [report["header"]] + report["sources"]]
+        files = [os.path.basename(f) for f in [report["header"]] + report["sources"]] + report["shaders"]
         info = {"m2l": opts.get("m2l", "plain"), "trunc": opts.get("trunc", "box"), "unroll": report["unroll"],
                 "planar": planar, "rotation_table_size": {p: rot_size(p) for p in orders}}
         variants = {"planar": _layouts(self, problem, orders, planar, "planar")} if planar else {}

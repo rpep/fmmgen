@@ -146,7 +146,35 @@ def test_spherical_dipoles():
         assert error(got, e) < 1e-12
 
 
-@pytest.mark.parametrize("kw", [dict(kernel=yukawa(1.0)), dict(source_order=2), dict(target="vulkan")])
+@pytest.mark.parametrize("kw", [dict(kernel=yukawa(1.0)), dict(source_order=2)])
 def test_spherical_restrictions(kw):
     with pytest.raises(ValueError, match="spherical"):
         fmmgen.FMM(order=4, backend="spherical", **kw)
+
+
+def test_spherical_order_on_the_gpu():
+    with pytest.raises(ValueError, match="at most 16"):
+        fmmgen.FMM(order=17, backend="spherical", target="vulkan")
+
+
+@pytest.mark.parametrize("domain", ["space", "plane"])
+@pytest.mark.parametrize("source_order", [0, 1])
+def test_spherical_on_the_gpu(source_order, domain):
+    status = fmmgen.available_targets()["vulkan"]
+    if not status:
+        pytest.skip(status.detail)
+    rng, flat = np.random.default_rng(2), domain == "plane"
+    x = rng.uniform(-7, 7, (3000, 2 if flat else 3))   # not of size 1, for the powers of the scales to matter
+    s = rng.uniform(-1, 1, (3000, 3) if source_order else 3000)
+    kw = dict(order=8, domain=fmmgen.Plane() if flat else fmmgen.Space(), backend="spherical",
+              source_order=source_order)
+    tree = fmmgen.FMM(target="vulkan", accurate=True, gradient=True, **kw).build(x)
+    exact = tree(s, method="direct")
+    for got, e in zip(tree(s), exact):
+        assert error(got, e) < 1e-5
+    assert error(fmmgen.FMM(target="vulkan", field=False, accurate=True, **kw).build(x)(s), exact[0]) < 1e-5
+    if flat and source_order:   # sources that lie in the plane have shaders of their own
+        s = s[:, :2]
+        tree = fmmgen.FMM(target="vulkan", accurate=True, **kw).build(x)
+        for got, e in zip(tree(s), tree(s, method="direct")):
+            assert error(got, e) < 1e-5
