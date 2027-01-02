@@ -37,7 +37,7 @@ Paper = "https://arxiv.org/abs/2005.12351"
 [dependency-groups]
 dev = [
     "pytest>=7.2.0,<10",
-    "black>=22.10.0,<23",
+    "black>=22.10.0,<27",
     "ruff>=0.15.0,<1",
     "pre-commit>=4",
     "setuptools>=68",
