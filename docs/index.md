@@ -39,7 +39,9 @@ guides/applications
 guides/backends
 guides/accuracy
 guides/periodic
+guides/sources
 guides/plane
+guides/trees
 guides/gpu
 guides/kernels
 guides/generating-code

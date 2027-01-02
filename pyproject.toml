@@ -72,6 +72,7 @@ exclude = ["/examples/operators*", "/examples/main"]
 "examples/vulkan/vulkan_fmm.cpp" = "fmmgen/cpp/vulkan/vulkan_fmm.cpp"
 "examples/vulkan/vulkan_fmm.hpp" = "fmmgen/cpp/vulkan/vulkan_fmm.hpp"
 "examples/vulkan/vulkan_context.hpp" = "fmmgen/cpp/vulkan/vulkan_context.hpp"
+"examples/vulkan/search.comp" = "fmmgen/cpp/vulkan/search.comp"
 "examples/kifmm" = "fmmgen/cpp/kifmm"
 "third_party/eigen/Eigen" = "fmmgen/cpp/eigen/Eigen"
 

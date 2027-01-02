@@ -28,7 +28,7 @@ ifdef VULKAN
 VULKAN_PREFIX?=$(shell brew --prefix 2>/dev/null)
 GLSLC?=glslc
 SRC+=vulkan/vulkan_fmm.cpp
-SPIRV=$(addsuffix .inc,$(wildcard operators_*.comp))
+SPIRV=$(addsuffix .inc,$(wildcard operators_*.comp) vulkan/search.comp)
 CXXFLAGS+=-DFMMGEN_VULKAN -I. $(if $(VULKAN_PREFIX),-isystem $(VULKAN_PREFIX)/include)
 LDLIBS+=$(if $(VULKAN_PREFIX),-L$(VULKAN_PREFIX)/lib -Wl$(comma)-rpath$(comma)$(VULKAN_PREFIX)/lib) -lvulkan
 endif
@@ -73,6 +73,6 @@ generate:
 	FMMGEN_VULKAN=$(if $(VULKAN),1,0) FMMGEN_JOBS=0 FMMGEN_SPLIT=1 FMMGEN_CACHE=.fmmgen_cache ${PYTHON} example.py
 
 clean:
-	rm -f *.o vulkan/*.o *.comp.inc .vulkan-on .vulkan-off main
+	rm -f *.o vulkan/*.o *.comp.inc vulkan/*.comp.inc .vulkan-on .vulkan-off main
 
 

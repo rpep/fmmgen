@@ -30,12 +30,12 @@ struct Solver {
   std::vector<double> x, y;
   FMM fmm;
   Solver(const double *positions, size_t n, size_t ncrit, size_t order, const double *targets, size_t m,
-         [[maybe_unused]] bool accurate)
+         [[maybe_unused]] bool accurate, const std::vector<size_t> &counts)
       : x(positions, positions + 3 * n), y(targets, targets + 3 * m),
 #if defined FMMGEN_VULKAN
-        fmm(positions, n, ncrit, order, m ? targets : nullptr, m, accurate) {}
+        fmm(positions, n, ncrit, order, m ? targets : nullptr, m, accurate, counts) {}
 #else
-        fmm(positions, n, ncrit, order, m ? targets : nullptr, m) {}
+        fmm(positions, n, ncrit, order, m ? targets : nullptr, m, counts) {}
 #endif
 };
 
@@ -44,8 +44,11 @@ struct Solver {
 extern "C" {
 
 int fmmgen_create(void **handle, int, const double *x, size_t n, size_t ncrit, size_t order, double, int, int gpu,
-                  const double *targets, size_t m, char *error, size_t length) {
-  return guarded(error, length, [&] { *handle = new Solver(x, n, ncrit, order, targets, m, gpu == 2); });
+                  const double *targets, size_t m, const size_t *counts, size_t kinds, int, char *error,
+                  size_t length) {
+  return guarded(error, length, [&] {
+    *handle = new Solver(x, n, ncrit, order, targets, m, gpu == 2, std::vector<size_t>(counts, counts + kinds));
+  });
 }
 
 int fmmgen_solve(void *handle, const double *sources, double *out, int method, char *error, size_t length) {

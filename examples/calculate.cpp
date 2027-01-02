@@ -22,13 +22,20 @@ static inline double zc(const std::array<double, D> &centre) {
 // caller already has, exactly as every other operator call in this file
 // does via zc<D>()/Tree::body_z_zero, and is what every call site used
 // unconditionally before this existed.
+#ifndef FMMGEN_P2P_KINDS
+#define FMMGEN_P2P_KINDS P2P_batch   // sources of a single order
+#define FMMGEN_P2PXY_KINDS P2P_batchxy
+#endif
+
 #if defined FMMGEN_DIM && FMMGEN_DIM == 2
 // A two-dimensional kernel has no z arguments, and no planar operators apart from its own.
 template <int D>
 static inline void p2p_batch_dispatch(double tx, double ty, double,
                                       const double *bx, const double *by, const double *,
-                                      const double *bS, size_t begin, size_t end, double *F) {
-  P2P_batch(tx, ty, bx, by, bS, begin, end, F);
+                                      const double *bS, size_t begin, size_t end, double *F, int kind = -1) {
+  if (kind < 0) return P2P_batch(tx, ty, bx, by, bS, begin, end, F);
+  static constexpr decltype(&P2P_batch) one[] = {FMMGEN_P2P_KINDS};
+  one[kind](tx, ty, bx, by, bS, begin, end, F);
 }
 #elif defined FMMGEN_PLANAR
 // Only the Laplace generator leaves the z arguments out; the others keep, and ignore, them.
@@ -45,22 +52,30 @@ static inline void planar_batch(void (*batch)(double, double, double, const doub
   batch(tx, ty, 0.0, bx, by, bz, bS, begin, end, F);
 }
 
+//! kind: which of its source orders the sources have the numbers of, or -1 for all.
 template <int D>
 static inline void p2p_batch_dispatch(double tx, double ty, double tz,
                                       const double *bx, const double *by, const double *bz,
-                                      const double *bS, size_t begin, size_t end, double *F) {
+                                      const double *bS, size_t begin, size_t end, double *F, int kind = -1) {
   if constexpr (D == 2) {
-    planar_batch(P2P_batchxy, tx, ty, bx, by, bz, bS, begin, end, F);
+    if (kind < 0) return planar_batch(P2P_batchxy, tx, ty, bx, by, bz, bS, begin, end, F);
+    static constexpr decltype(&P2P_batchxy) one[] = {FMMGEN_P2PXY_KINDS};
+    planar_batch(one[kind], tx, ty, bx, by, bz, bS, begin, end, F);
   } else {
-    P2P_batch(tx, ty, tz, bx, by, bz, bS, begin, end, F);
+    if (kind < 0) return P2P_batch(tx, ty, tz, bx, by, bz, bS, begin, end, F);
+    static constexpr decltype(&P2P_batch) one[] = {FMMGEN_P2P_KINDS};
+    one[kind](tx, ty, tz, bx, by, bz, bS, begin, end, F);
   }
 }
 #else
+//! kind: which of its source orders the sources have the numbers of, or -1 for all.
 template <int D>
 static inline void p2p_batch_dispatch(double tx, double ty, double tz,
                                       const double *bx, const double *by, const double *bz,
-                                      const double *bS, size_t begin, size_t end, double *F) {
-  P2P_batch(tx, ty, tz, bx, by, bz, bS, begin, end, F);
+                                      const double *bS, size_t begin, size_t end, double *F, int kind = -1) {
+  if (kind < 0) return P2P_batch(tx, ty, tz, bx, by, bz, bS, begin, end, F);
+  static constexpr decltype(&P2P_batch) one[] = {FMMGEN_P2P_KINDS};
+  one[kind](tx, ty, tz, bx, by, bz, bS, begin, end, F);
 }
 #endif
 
@@ -68,17 +83,26 @@ static inline void p2p_batch_dispatch(double tx, double ty, double tz,
 template <int D>
 static inline void p2p_apart(double tx, double ty, double tz,
                              const double *bx, const double *by, const double *bz,
-                             const double *bS, size_t begin, size_t end, double *F) {
+                             const double *bS, size_t begin, size_t end, double *F, int kind = -1) {
   int coincident = 0;
   #pragma omp simd reduction(+:coincident)
   for (size_t j = begin; j < end; j++) coincident += (bx[j] == tx) & (by[j] == ty) & (bz[j] == tz);
   for (size_t j = begin; coincident && j < end; j++) {
     if (bx[j] != tx || by[j] != ty || bz[j] != tz) continue;
-    p2p_batch_dispatch<D>(tx, ty, tz, bx, by, bz, bS, begin, j, F);
+    p2p_batch_dispatch<D>(tx, ty, tz, bx, by, bz, bS, begin, j, F, kind);
     begin = j + 1;
     coincident--;
   }
-  p2p_batch_dispatch<D>(tx, ty, tz, bx, by, bz, bS, begin, end, F);
+  p2p_batch_dispatch<D>(tx, ty, tz, bx, by, bz, bS, begin, end, F, kind);
+}
+
+//! The same for the sources [begin, end) of leaf B, each order of them in turn if they are of several kinds.
+template <int D>
+static inline void p2p_leaf(double tx, double ty, double tz, const double *bx, const double *by, const double *bz,
+                            const double *bS, const SourceKinds &kinds, size_t B, size_t begin, size_t end, double *F) {
+  if (!kinds.count) return p2p_apart<D>(tx, ty, tz, bx, by, bz, bS, begin, end, F);
+  for (size_t k = 0; k < kinds.count; k++)
+    p2p_apart<D>(tx, ty, tz, bx, by, bz, bS, kinds.begin(B, k), kinds.begin(B, k + 1), F, (int)k);
 }
 
 template <int D>
@@ -102,121 +126,114 @@ void M_sanity_check(const std::vector<Cell<D>> &cells) {
 // was unreachable; P2P_Cells lost its last caller when evaluate_P2P_lazy was
 // restructured to group by target below.
 
-// One step of the dual-tree traversal: either classify (A,B) as a terminal
-// interaction, or emit the child pairs it decomposes into.
-//
-// Factored out so the traversal can be driven two ways: breadth-first to carve
-// out independent work, then depth-first inside each piece.
+namespace {
+
+// What the traversal needs of a cell, next to each other: a Cell is several cache lines.
+struct Node {
+  double x, y, z, reach;                 // reach: the radius divided by theta
+  uint32_t first, children;              // in the list of children
+  bool target, source;
+};
+
+// What a run of target cells interacts with.
+struct Found {
+  std::vector<uint32_t> far, near, below;   // sources for M2L, for P2P, and to look at from the cells' children
+};
+
+}  // namespace
+
 template <int D>
-static inline void dehnen_step(const size_t A, const size_t B,
-                               const std::vector<Cell<D>> &cells,
-                               const double theta, const size_t ncrit,
-                               std::vector<Interaction> &M2L_list,
-                               std::vector<Interaction> &P2P_list,
-                               std::vector<Interaction> *children) {
-  if (!cells[A].ntarget || !cells[B].nsource) return;
-  const double dx = cells[A].centre[0] - cells[B].centre[0];
-  const double dy = cells[A].centre[1] - cells[B].centre[1];
-  const double dz = zc<D>(cells[A].centre) - zc<D>(cells[B].centre);
-
-  // Squared multipole acceptance criterion; see the note in the header.
-  const double R2 = dx*dx + dy*dy + dz*dz;
-  const double rsum = cells[A].rmax + cells[B].rmax;
-
-  if (R2 * theta * theta > rsum * rsum) {
-    M2L_list.push_back(Interaction{(uint32_t)A, (uint32_t)B});
+void find_interactions(const std::vector<Cell<D>> &cells, double theta,
+                       Array<Interaction> &M2L_list, std::vector<size_t> &M2L_group,
+                       Array<Interaction> &P2P_list, std::vector<size_t> &P2P_group) {
+  const size_t n = cells.size();
+  std::vector<Node> nodes(n);
+  std::vector<uint32_t> child, parent(n);
+  child.reserve(n);
+  for (size_t c = 0; c < n; c++) {
+    const Cell<D> &k = cells[c];
+    const uint32_t first = (uint32_t)child.size();
+    for (size_t o = 0; o < Cell<D>::NCHILD; o++) if (k.nchild & (1 << o)) child.push_back((uint32_t)k.child[o]);
+    nodes[c] = Node{k.centre[0], k.centre[1], zc<D>(k.centre), k.rmax / theta, first, (uint32_t)child.size() - first,
+                    k.ntarget > 0, k.nsource > 0};
+    parent[c] = (uint32_t)k.parent;
   }
-  else if (cells[A].nchild == 0 && cells[B].nchild == 0) {
-    // The previous version had an `if (cells[B].nleaf >= ncrit)` branch here
-    // that pushed an M2L pair and also evaluated M2L immediately. It was
-    // unreachable: nchild == 0 implies nleaf < ncrit by construction, so the
-    // condition can never hold. Worse, it ran during build_tree, before
-    // cells[].M and cells[].L had been pointed at their storage. Dropping it
-    // leaves the interaction lists byte-identical.
-    P2P_list.push_back(Interaction{(uint32_t)A, (uint32_t)B});
-  }
-  else if (cells[B].nchild == 0 || (cells[A].rmax >= cells[B].rmax && cells[A].nchild != 0)) {
-    for (size_t oa = 0; oa < Cell<D>::NCHILD; oa++) {
-      if (cells[A].nchild & (1 << oa))
-        children->push_back(Interaction{(uint32_t)cells[A].child[oa], (uint32_t)B});
+
+  // Dehnen's dual traversal, a level of targets at a time. A target gets a list of sources from its parent, those that
+  // the parent was split for. It splits the larger ones of them itself, and passes on those that it is to be split
+  // for. So the interactions of a target are together from the start, in an order that does not depend on the threads.
+  struct Place { uint32_t run, far, near, below, nfar, nnear, nbelow; };
+  std::vector<Place> place(n);
+  std::vector<std::vector<Found>> found;   // [level][run of targets]
+  std::vector<uint32_t> level{0}, next;
+  const uint32_t root = 0;
+  for (size_t l = 0; !level.empty(); l++) {
+    const size_t runs = std::min<size_t>(level.size(), 8 * (size_t)omp_get_max_threads());
+    found.emplace_back(runs);
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (size_t r = 0; r < runs; r++) {
+      Found out;
+      std::vector<uint32_t> stack;
+      for (size_t i = r * level.size() / runs; i < (r + 1) * level.size() / runs; i++) {
+        const uint32_t A = level[i];
+        const Node &a = nodes[A];
+        Place &p = place[A];
+        p.run = (uint32_t)r;
+        p.far = (uint32_t)out.far.size();
+        p.near = (uint32_t)out.near.size();
+        p.below = (uint32_t)out.below.size();
+        const uint32_t *given = &root;
+        size_t count = 1;
+        if (l) {
+          const Place &up = place[parent[A]];
+          given = found[l - 1][up.run].below.data() + up.below;
+          count = up.nbelow;
+        }
+        for (size_t g = 0; a.target && g < count; g++) {
+          stack.assign(1, given[g]);
+          while (!stack.empty()) {
+            const uint32_t B = stack.back();
+            const Node &b = nodes[B];
+            stack.pop_back();
+            if (!b.source) continue;
+            const double dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z, sum = a.reach + b.reach;
+            // Squared multipole acceptance criterion; see the note in the header.
+            if (dx*dx + dy*dy + dz*dz > sum * sum) out.far.push_back(B);
+            else if (!a.children && !b.children) out.near.push_back(B);
+            else if (!b.children || (a.reach >= b.reach && a.children)) out.below.push_back(B);
+            else for (uint32_t k = b.children; k-- > 0;) stack.push_back(child[b.first + k]);
+          }
+        }
+        p.nfar = (uint32_t)out.far.size() - p.far;
+        p.nnear = (uint32_t)out.near.size() - p.near;
+        p.nbelow = (uint32_t)out.below.size() - p.below;
+      }
+      found[l][r] = std::move(out);
     }
-  }
-  else {
-    for (size_t ob = 0; ob < Cell<D>::NCHILD; ob++) {
-      if (cells[B].nchild & (1 << ob))
-        children->push_back(Interaction{(uint32_t)A, (uint32_t)cells[B].child[ob]});
-    }
-  }
-}
-
-// Depth-first traversal of one subtree pair, into private lists.
-template <int D>
-static void dehnen_dfs(const size_t A, const size_t B,
-                       const std::vector<Cell<D>> &cells,
-                       const double theta, const size_t ncrit,
-                       std::vector<Interaction> &M2L_list,
-                       std::vector<Interaction> &P2P_list) {
-  std::vector<Interaction> kids;
-  dehnen_step<D>(A, B, cells, theta, ncrit, M2L_list, P2P_list, &kids);
-  for (size_t k = 0; k < kids.size(); k++) {
-    dehnen_dfs<D>(kids[k].target, kids[k].source, cells, theta, ncrit, M2L_list, P2P_list);
-  }
-}
-
-template <int D>
-void interact_dehnen_lazy(const size_t A, const size_t B,
-                          const std::vector<Cell<D>> &cells,
-                          const std::vector<Particle<D>> &particles,
-                          const double theta, const size_t order,
-                          const size_t ncrit,
-                          std::vector<Interaction> &M2L_list,
-                          std::vector<Interaction> &P2P_list) {
-  (void)particles; (void)order;
-
-  // The traversal used to be a serial recursion, and was one of the larger
-  // remaining costs as well as a hard Amdahl ceiling.
-  //
-  // `#pragma omp task untied` would parallelise it, but that makes the
-  // order in which interactions are appended depend on the scheduler, which
-  // would cost us the bit-reproducibility that removing the atomics bought.
-  //
-  // Instead: expand breadth-first until there are enough independent subtree
-  // pairs to keep the threads busy, then run each depth-first into its OWN
-  // buffer and concatenate the buffers in index order. The work split and the
-  // concatenation order are both fixed, so the result is identical to the
-  // serial traversal regardless of thread count or scheduling.
-  const size_t target_tasks = 8 * (size_t)omp_get_max_threads();
-
-  std::vector<Interaction> frontier{Interaction{(uint32_t)A, (uint32_t)B}};
-  std::vector<Interaction> next;
-  while (frontier.size() < target_tasks) {
     next.clear();
-    for (size_t f = 0; f < frontier.size(); f++) {
-      dehnen_step<D>(frontier[f].target, frontier[f].source, cells, theta, ncrit,
-                     M2L_list, P2P_list, &next);
-    }
-    // Swap before checking emptiness: on break, frontier must become the
-    // (now-empty) set of pairs still needing depth-first work, not the set
-    // just fully classified by dehnen_step above -- otherwise the depth-first
-    // phase below re-classifies and double-counts every pair from the last
-    // breadth-first round. Only reachable for trees small enough to fully
-    // classify before target_tasks pairs accumulate.
-    frontier.swap(next);
-    if (frontier.empty()) break;
+    for (const uint32_t A : level)
+      if (place[A].nbelow) next.insert(next.end(), child.begin() + nodes[A].first,
+                                       child.begin() + nodes[A].first + nodes[A].children);
+    level.swap(next);
   }
 
-  std::vector<std::vector<Interaction>> m2l_buf(frontier.size());
-  std::vector<std::vector<Interaction>> p2p_buf(frontier.size());
-
-  #pragma omp parallel for schedule(dynamic, 1)
-  for (size_t f = 0; f < frontier.size(); f++) {
-    dehnen_dfs<D>(frontier[f].target, frontier[f].source, cells, theta, ncrit,
-                 m2l_buf[f], p2p_buf[f]);
+  std::vector<uint32_t> depth(n);
+  for (size_t c = 1; c < n; c++) depth[c] = depth[parent[c]] + 1;   // children come after their parents
+  M2L_group.assign(n + 1, 0);
+  P2P_group.assign(n + 1, 0);
+  for (size_t c = 0; c < n; c++) {
+    M2L_group[c + 1] = M2L_group[c] + place[c].nfar;
+    P2P_group[c + 1] = P2P_group[c] + place[c].nnear;
   }
-
-  for (size_t f = 0; f < frontier.size(); f++) {
-    M2L_list.insert(M2L_list.end(), m2l_buf[f].begin(), m2l_buf[f].end());
-    P2P_list.insert(P2P_list.end(), p2p_buf[f].begin(), p2p_buf[f].end());
+  M2L_list.resize(M2L_group[n]);
+  P2P_list.resize(P2P_group[n]);
+  #pragma omp parallel for schedule(dynamic, 256)
+  for (size_t c = 0; c < n; c++) {
+    const Place &p = place[c];
+    if (!p.nfar && !p.nnear) continue;
+    const Found &f = found[depth[c]][p.run];
+    for (size_t i = 0; i < p.nfar; i++) M2L_list[M2L_group[c] + i] = Interaction{(uint32_t)c, f.far[p.far + i]};
+    for (size_t i = 0; i < p.nnear; i++) P2P_list[P2P_group[c] + i] = Interaction{(uint32_t)c, f.near[p.near + i]};
   }
 }
 
@@ -281,7 +298,7 @@ void evaluate_M2M(std::vector<Cell<D>> &cells,
 
 template <int D>
 void evaluate_M2L_lazy(std::vector<Cell<D>> &cells,
-                       std::vector<Interaction> &M2L_list,
+                       Array<Interaction> &M2L_list,
                        std::vector<size_t> &M2L_group, size_t order) {
     // M2L_list is grouped by target, so one thread can own an entire target.
     // That thread is the only writer of cells[A].L, which lets M2L accumulate
@@ -313,8 +330,8 @@ template <int D>
 void evaluate_P2P_lazy(std::vector<Cell<D>> &cells,
                        const double *tx, const double *ty, const double *tz, bool separate,
                        const double *bx, const double *by, const double *bz,
-                       const double *body_S,
-                       std::vector<Interaction> &P2P_list,
+                       const double *body_S, const SourceKinds &kinds,
+                       Array<Interaction> &P2P_list,
                        std::vector<size_t> &P2P_group, double *F) {
    // Grouped by target, so the owning thread is the sole writer of F for that
    // target's particles: no atomics, and the result is bit-reproducible.
@@ -343,7 +360,7 @@ void evaluate_P2P_lazy(std::vector<Cell<D>> &cells,
                // semantics exactly. Masking on r2 > 0 instead would also drop
                // coincident-but-distinct particles, a silent behaviour change.
                if (separate) {
-                   p2p_apart<D>(tx[t], ty[t], tz[t], bx, by, bz, body_S, bo, bo+bn, Fl);
+                   p2p_leaf<D>(tx[t], ty[t], tz[t], bx, by, bz, body_S, kinds, B, bo, bo+bn, Fl);
                } else if (t >= bo && t < bo + bn) {
                    p2p_batch_dispatch<D>(bx[t], by[t], bz[t], bx, by, bz, body_S, bo, t, Fl);
                    p2p_batch_dispatch<D>(bx[t], by[t], bz[t], bx, by, bz, body_S, t+1, bo+bn, Fl);
@@ -422,7 +439,7 @@ void evaluate_direct(const double *tx, const double *ty, const double *tz, size_
 template <int D>
 void evaluate_M2P_and_P2P(const double *tx, const double *ty, const double *tz, bool separate,
   const double *bx, const double *by, const double *bz,
-  const double *bS, unsigned int p, size_t m,
+  const double *bS, const SourceKinds &kinds, unsigned int p, size_t m,
   std::vector<Cell<D>> &cells, double *F, unsigned int n_crit, double theta,
   unsigned int exporder) {
   // For Morton-ordered target m, start at cell p.
@@ -438,7 +455,7 @@ void evaluate_M2P_and_P2P(const double *tx, const double *ty, const double *tz, 
         // Squared form of  cells[c].r > theta * r,  as in the FMM criterion.
         const double r2 = dx*dx + dy*dy + dz*dz;
         if (cells[c].r * cells[c].r > theta * theta * r2) {
-            evaluate_M2P_and_P2P<D>(tx, ty, tz, separate, bx, by, bz, bS, c, m, cells, F, n_crit, theta, exporder);
+            evaluate_M2P_and_P2P<D>(tx, ty, tz, separate, bx, by, bz, bS, kinds, c, m, cells, F, n_crit, theta, exporder);
         }
         else {
             fmm->m2p(dx, dy, dz, cells[c].M, &F[FMMGEN_OUTPUTSIZE*m], exporder);
@@ -452,7 +469,7 @@ void evaluate_M2P_and_P2P(const double *tx, const double *ty, const double *tz, 
     const size_t o = cells[p].body_offset, n = cells[p].nsource;
     double *const Fl = &F[FMMGEN_OUTPUTSIZE*m];
     if (separate) {
-      p2p_apart<D>(tx[m], ty[m], tz[m], bx, by, bz, bS, o, o+n, Fl);
+      p2p_leaf<D>(tx[m], ty[m], tz[m], bx, by, bz, bS, kinds, p, o, o+n, Fl);
     } else if (m >= o && m < o + n) {
       if (m > o)         p2p_batch_dispatch<D>(bx[m], by[m], bz[m], bx, by, bz, bS, o, m, Fl);
       if (m + 1 < o + n) p2p_batch_dispatch<D>(bx[m], by[m], bz[m], bx, by, bz, bS, m+1, o+n, Fl);
@@ -476,11 +493,11 @@ template void evaluate_L2P<2>(std::vector<Cell<2>> &, const double *, const doub
 template void evaluate_L2P<3>(std::vector<Cell<3>> &, const double *, const double *, const double *, double *, size_t, size_t);
 template void evaluate_direct<2>(const double *, const double *, const double *, size_t, bool, const double *, const double *, const double *, const double *, double *, size_t);
 template void evaluate_direct<3>(const double *, const double *, const double *, size_t, bool, const double *, const double *, const double *, const double *, double *, size_t);
-template void interact_dehnen_lazy<2>(const size_t, const size_t, const std::vector<Cell<2>> &, const std::vector<Particle<2>> &, const double, const size_t, const size_t, std::vector<Interaction> &, std::vector<Interaction> &);
-template void interact_dehnen_lazy<3>(const size_t, const size_t, const std::vector<Cell<3>> &, const std::vector<Particle<3>> &, const double, const size_t, const size_t, std::vector<Interaction> &, std::vector<Interaction> &);
-template void evaluate_M2L_lazy<2>(std::vector<Cell<2>> &, std::vector<Interaction> &, std::vector<size_t> &, size_t);
-template void evaluate_M2L_lazy<3>(std::vector<Cell<3>> &, std::vector<Interaction> &, std::vector<size_t> &, size_t);
-template void evaluate_P2P_lazy<2>(std::vector<Cell<2>> &, const double *, const double *, const double *, bool, const double *, const double *, const double *, const double *, std::vector<Interaction> &, std::vector<size_t> &, double *);
-template void evaluate_P2P_lazy<3>(std::vector<Cell<3>> &, const double *, const double *, const double *, bool, const double *, const double *, const double *, const double *, std::vector<Interaction> &, std::vector<size_t> &, double *);
-template void evaluate_M2P_and_P2P<2>(const double *, const double *, const double *, bool, const double *, const double *, const double *, const double *, unsigned int, size_t, std::vector<Cell<2>> &, double *, unsigned int, double, unsigned int);
-template void evaluate_M2P_and_P2P<3>(const double *, const double *, const double *, bool, const double *, const double *, const double *, const double *, unsigned int, size_t, std::vector<Cell<3>> &, double *, unsigned int, double, unsigned int);
+template void find_interactions<2>(const std::vector<Cell<2>> &, double, Array<Interaction> &, std::vector<size_t> &, Array<Interaction> &, std::vector<size_t> &);
+template void find_interactions<3>(const std::vector<Cell<3>> &, double, Array<Interaction> &, std::vector<size_t> &, Array<Interaction> &, std::vector<size_t> &);
+template void evaluate_M2L_lazy<2>(std::vector<Cell<2>> &, Array<Interaction> &, std::vector<size_t> &, size_t);
+template void evaluate_M2L_lazy<3>(std::vector<Cell<3>> &, Array<Interaction> &, std::vector<size_t> &, size_t);
+template void evaluate_P2P_lazy<2>(std::vector<Cell<2>> &, const double *, const double *, const double *, bool, const double *, const double *, const double *, const double *, const SourceKinds &, Array<Interaction> &, std::vector<size_t> &, double *);
+template void evaluate_P2P_lazy<3>(std::vector<Cell<3>> &, const double *, const double *, const double *, bool, const double *, const double *, const double *, const double *, const SourceKinds &, Array<Interaction> &, std::vector<size_t> &, double *);
+template void evaluate_M2P_and_P2P<2>(const double *, const double *, const double *, bool, const double *, const double *, const double *, const double *, const SourceKinds &, unsigned int, size_t, std::vector<Cell<2>> &, double *, unsigned int, double, unsigned int);
+template void evaluate_M2P_and_P2P<3>(const double *, const double *, const double *, bool, const double *, const double *, const double *, const double *, const SourceKinds &, unsigned int, size_t, std::vector<Cell<3>> &, double *, unsigned int, double, unsigned int);

@@ -60,6 +60,7 @@ level, such as matrices or Fourier transforms.
 | `compressed(problem)` | `False` | whether there are operators with shorter expansions, `S2Mc`, `M2Mc` and so on, that `FMM` should use |
 | `loops` | `False` | whether the code is loops, which gain from more compiler optimisation |
 | `cost(problem, order)` | unknown | an estimate, for `fmmgen.recommend` |
+| `vector_targets` | `()` | targets for which `generate` takes `vectors=`, for [several sets of sources at once](guides/generating-code.md#several-sets-of-sources-at-once): `("cpu", "vulkan")` for the Cartesian and kernel-independent ones. Elsewhere `FMM` solves for one set after the other. A method that is better off with another SIMD width returns `-DFMMGEN_LANES=n` from `compile_flags` |
 | `supports_near_kernel` | `False` | whether `generate` takes `near_kernel=`, another kernel for its direct sums. This is what `far_kernel` needs. A `"grid"` solver then also has the function `fmmgen_shortest_far` |
 | `supports_prefix` | `False` | whether `generate` takes `prefix=` for the names of its functions, to be mixed with other backends in one program |
 

@@ -44,32 +44,34 @@ void evaluate_direct(const double *tx, const double *ty, const double *tz, size_
                      const double *bS, double *F, size_t n);
 
 
+/*! \brief All pairs of cells that interact, by M2L or P2P, sorted by target.
+
+    Those with target A are [group[A], group[A + 1]) of a list. evaluate_M2L_lazy and evaluate_P2P_lazy give a thread
+    all of the entries of a target, which is why they need no atomics. */
 template <int D>
-void interact_dehnen_lazy(const size_t A, const size_t B, const std::vector<Cell<D>> &cells,
-                          const std::vector<Particle<D>> &particles,
-                          const double theta, const size_t order, const size_t ncrit,
-                          std::vector<Interaction> &M2L_list,
-                          std::vector<Interaction> &P2P_list);
+void find_interactions(const std::vector<Cell<D>> &cells, double theta,
+                       Array<Interaction> &M2L_list, std::vector<size_t> &M2L_group,
+                       Array<Interaction> &P2P_list, std::vector<size_t> &P2P_group);
 
 
 
 
 template <int D>
 void evaluate_M2L_lazy(std::vector<Cell<D>> &cells,
-                    std::vector<Interaction> &M2L_list,
+                    Array<Interaction> &M2L_list,
                     std::vector<size_t> &M2L_group, size_t order);
 
 template <int D>
 void evaluate_P2P_lazy(std::vector<Cell<D>> &cells,
                     const double *tx, const double *ty, const double *tz, bool separate,
                     const double *bx, const double *by, const double *bz,
-                    const double *body_S,
-                    std::vector<Interaction> &P2P_list,
+                    const double *body_S, const SourceKinds &kinds,
+                    Array<Interaction> &P2P_list,
                     std::vector<size_t> &P2P_group, double *F);
 
 template <int D>
 void evaluate_M2P_and_P2P(const double *tx, const double *ty, const double *tz, bool separate,
   const double *bx, const double *by, const double *bz,
-  const double *bS, unsigned int p, size_t m,
+  const double *bS, const SourceKinds &kinds, unsigned int p, size_t m,
   std::vector<Cell<D>> &cells, double *F, unsigned int n_crit, double theta,
   unsigned int exporder);

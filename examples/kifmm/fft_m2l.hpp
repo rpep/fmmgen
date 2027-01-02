@@ -61,14 +61,15 @@ struct Transform {
 
   static Plane halves(std::vector<double> &v) { return {v.data(), v.data() + v.size() / 2}; }
 
-  void forward(const double *density, Plane out) {
+  //! step: from each number of `density` to the next.
+  void forward(const double *density, size_t step, Plane out) {
     const Plane grid = halves(a), mid = halves(b);
     std::fill(a.begin(), a.end(), 0.0);
     std::fill(b.begin(), b.end(), 0.0);
     for (size_t k = 0; k < lattice.size(); k++) {   // [x][z][y]
       const size_t at = (lattice[k] % p) * p * p + lattice[k] / p;
-      grid.re[at] = density[NC * k];
-      if (NC == 2) grid.im[at] = density[NC * k + 1];
+      grid.re[at] = density[NC * k * step];
+      if (NC == 2) grid.im[at] = density[(NC * k + 1) * step];
     }
     for (size_t kx = 0; kx < modes; kx++)
       for (size_t x = 0; x < p; x++)
@@ -91,7 +92,7 @@ struct Transform {
   }
 
   //! The inverse, up to the factor in make_factors, added to `check` times scale.
-  void inverse(const Plane in, double scale, double *check) {
+  void inverse(const Plane in, double scale, double *check, size_t step) {
     const Plane grid = halves(a), mid = halves(b);
     std::fill(a.begin(), a.end(), 0.0);
     std::fill(b.begin(), b.end(), 0.0);
@@ -115,8 +116,8 @@ struct Transform {
     }
     for (size_t k = 0; k < lattice.size(); k++) {
       const size_t at = (lattice[k] % p) * p * p + lattice[k] / p;
-      check[NC * k] += scale * grid.re[at];
-      if (NC == 2) check[NC * k + 1] -= scale * grid.im[at];
+      check[NC * k * step] += scale * grid.re[at];
+      if (NC == 2) check[(NC * k + 1) * step] -= scale * grid.im[at];
     }
   }
 };
@@ -185,9 +186,10 @@ public:
   }
 
   /*! Add to `down`, given `up`: both have `stride` numbers per cell. scale(level): what the kernel
-      is on that level, relative to the one in the factors. */
+      is on that level, relative to the one in the factors. sets: how many independent sets of numbers there are,
+      with those of the sets next to each other. `stride` is for all of them. */
   template <typename Scale>
-  void run(const std::vector<double> &up, std::vector<double> &down, size_t stride, const Scale &scale) {
+  void run(const std::vector<double> &up, std::vector<double> &down, size_t stride, const Scale &scale, size_t sets = 1) {
     const size_t nf = frequencies;
     #pragma omp parallel
     {
@@ -195,13 +197,13 @@ public:
       std::vector<double> spectrum(2 * groups() * LANES, 0.0);
       const Plane s{spectrum.data(), spectrum.data() + groups() * LANES};
       std::vector<Pair> combined(27 * plan.max_sources);
-      for (const Batch &b : plan.batches) {
+      for (const Batch &b : plan.batches) for (size_t set = 0; set < sets; set++) {
         #pragma omp for schedule(dynamic)
         for (uint32_t f = 0; f < b.sources; f++) {
           const uint32_t child = tree.cells[plan.parents[b.source + f]].child;
           for (uint32_t o = 0; o < 8; o++) {
             const bool empty = !tree.cells[child + o].bodies.size();
-            if (!empty) transform.forward(&up[(child + o) * stride], s);
+            if (!empty) transform.forward(&up[(child + o) * stride + set], sets, s);
             for (size_t k = 0; k < nf; k++) {
               Pair &to = source_spectra[(k / LANES * b.sources + f) * 8 + o];
               to.re[k % LANES] = empty ? 0.0 : s.re[k];
@@ -221,7 +223,7 @@ public:
               s.re[k] = from.re[k % LANES];
               s.im[k] = from.im[k % LANES];
             }
-            transform.inverse(s, scale(parent.level + 1), &down[(parent.child + o) * stride]);
+            transform.inverse(s, scale(parent.level + 1), &down[(parent.child + o) * stride + set], sets);
           }
         }
       }

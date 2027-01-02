@@ -2,6 +2,7 @@
 // What the GPU solvers on the octree of kifmm_tree.hpp share: buffers, the recording of work, P2P, and M2L by FFT.
 #include "fft_factors.hpp"
 #include "kifmm_tree.hpp"
+#include "several.hpp"
 #include "vulkan/vulkan_context.hpp"
 
 #include <algorithm>
@@ -24,7 +25,10 @@ struct Block { float shift[3]; uint32_t begin, end; };                   // bodi
 struct Patch { uint32_t row, begin, end; float h; };                     // points of a cell, and their range of blocks
 struct Entry { float shift[3]; float h; uint32_t row; };                 // points of a cell, seen from a leaf
 struct FamilyOut { uint32_t child; float scale; };
-struct Push { uint32_t first, last; union { float alpha; uint32_t offset; }; uint32_t terms, add; };
+struct Push { uint32_t first, last; union { float alpha; uint32_t offset; }; uint32_t terms, add, from, to; };
+
+// Time for one more set of sources, relative to that of the first: of direct sums, and of matrix products.
+constexpr double MORE_PAIRS = 0.5, MORE_PRODUCTS = 0.25;
 
 struct Shader { const uint32_t *spirv; size_t bytes; };
 
@@ -33,9 +37,10 @@ inline uint32_t count32(size_t n) {
   return (uint32_t)n;
 }
 
-/*! Numbers per value (1 or 2) and per source; the order of the derivatives in the sources; whether
-    one set of operators serves all levels; and values per target. */
-struct Shape { uint32_t components, source_size, source_order; bool one_set; uint32_t outputs; };
+/*! Numbers per value (1 or 2) and per source; the order of the derivative that each number of a source
+    multiplies, from the lowest to the highest; whether one set of operators serves all levels; and values
+    per target. */
+struct Shape { uint32_t components, source_size; const int *source_orders; bool one_set; uint32_t outputs; };
 
 //! What M2L depends on, besides the tree.
 struct M2LTables {
@@ -69,6 +74,7 @@ protected:
   const bool accurate;                       // P2P with positions as pairs of floats
   VkDescriptorPool pool = VK_NULL_HANDLE;
   Buffer targets, sources, results;
+  double numbers = shape.source_size;        // that a source has on average, of those that are not always 0
 
   void release() {
     vkDeviceWaitIdle(vk->device);
@@ -79,6 +85,9 @@ protected:
     for (auto &p : pipelines) vk->free_pipeline(*p);
     for (Buffer &b : owned) vk->free_buffer(b);
   }
+
+  //! Floats per source. For several sets, a vec4 for the position and an array of vec2, vec4 or mat2x4.
+  size_t source_floats() const { return SETS == 1 ? 3 + NQ : 4 + (NQ * SETS + 3) / 4 * 4; }
 
   // -- resources --------------------------------------------------------------
 
@@ -162,7 +171,8 @@ protected:
   //! those of a target of each leaf.
   template <typename Body>
   void record_bodies(const char *stage, const std::vector<double> &cost, Body body) {
-    const double most = 4e9 / (1 + shape.source_order);   // see P2P_PER_SUBMIT in vulkan_fmm.cpp
+    // See P2P_PER_SUBMIT in vulkan_fmm.cpp. More sets take less than that many times longer.
+    const double most = 4e9 / (1 + shape.source_orders[shape.source_size - 1]) / (1.0 + (double)(SETS - 1) / 8);
     size_t first = 0, last = 0;
     double work = 0.0;
     for (size_t row = 0; row < lists.leaves.size(); row++) {
@@ -190,8 +200,10 @@ protected:
   void shift(uint32_t cell, uint32_t receiver, float *out) const {
     for (int d = 0; d < 3; d++) out[d] = (float)(tree.cells[receiver].centre(d) - tree.cells[cell].centre(d));
   }
-  Block block(uint32_t cell, uint32_t receiver) const {
-    Block b{{}, tree.cells[cell].bodies.begin, tree.cells[cell].bodies.end};
+  //! kind: see Octree::part.
+  Block block(uint32_t cell, uint32_t receiver, uint32_t kind) const {
+    const Span part = tree.part(cell, kind);
+    Block b{{}, part.begin, part.end};
     shift(cell, receiver, b.shift);
     return b;
   }
@@ -201,13 +213,24 @@ protected:
     return e;
   }
 
-  std::vector<Block> blocks(const Rows<uint32_t> &rows, const std::vector<uint32_t> &receivers) const {
+  std::vector<Block> blocks(const Rows<uint32_t> &rows, const std::vector<uint32_t> &receivers, uint32_t kind) const {
     std::vector<Block> out;
     out.reserve(rows.values.size());
     for (uint32_t row = 0; row < rows.size(); row++)
       for (uint32_t i = rows.offsets[row]; i < rows.offsets[row + 1]; i++)
-        out.push_back(block(rows.values[i], receivers[row]));
+        out.push_back(block(rows.values[i], receivers[row], kind));
     return out;
+  }
+
+  //! Pipelines that run in turn on the same range, one for each kind of source, and add to the same results.
+  typedef std::vector<std::pair<const Pipeline *, VkDescriptorSet>> Passes;
+
+  void run_passes(VkCommandBuffer c, const Passes &passes, const Push &push, size_t first, size_t last) const {
+    for (size_t k = 0; k < passes.size(); k++) {
+      if (k) barrier(c);
+      use(c, *passes[k].first, passes[k].second);
+      dispatch(c, *passes[k].first, push, first, last);
+    }
   }
 
   // -- the stages ---------------------------------------------------------------------
@@ -229,26 +252,36 @@ protected:
     }
     for (uint32_t c : l.local.values) through += t.cells[c].bodies.size();
     const bool complex = shape.components == 2;
-    const double pair = 0.0083 * (0.55 + 0.45 * shape.source_size) * (complex ? 3.5 : 1.0) * (accurate ? 1.35 : 1.0);
-    const double far = (3.6 * std::pow(order, 4) * l.families.size() + leaf * l.leaves.size()) * shape.components;
-    return pair * (pairs + 1.7 * points * through) + far;
+    const double pair = 0.0083 * (0.55 + 0.45 * numbers) * (complex ? 3.5 : 1.0) * (accurate ? 1.35 : 1.0);
+    const double more = (double)(SETS - 1);
+    const double far = (3.6 * std::pow(order, 4) * l.families.size() * (double)SETS
+                        + leaf * l.leaves.size() * (1.0 + MORE_PRODUCTS * more)) * shape.components;
+    return pair * (1.0 + MORE_PAIRS * more) * (pairs + 1.7 * points * through) + far;
   }
 
   /*! The tree and its lists, and buffers for what goes in and out. ncrit: 0 picks the fastest. points: per cell;
       leaf: see cost(). */
   void begin(const double *x, size_t n, size_t ncrit, const double *y, size_t m, uint32_t order, uint32_t points,
-             double leaf) {
+             double leaf, const std::vector<size_t> &counts) {
+    if (counts.size() > 1) {
+      numbers = 0.0;
+      size_t kind = 0;
+      for (uint32_t k = 0; k < shape.source_size; k++) {
+        if (k && shape.source_orders[k] != shape.source_orders[k - 1]) kind++;
+        numbers += (double)counts[kind] / (double)n;
+      }
+    }
     // Rounded positions cost the field in large leaves more accuracy than it gains by summing more directly.
     const size_t most = accurate || !WANT_FIELD ? 1024 : 512;
     if (ncrit) {
-      tree = build_octree(x, n, ncrit, y, m);
+      tree = build_octree(x, n, ncrit, y, m, counts);
       lists = build_lists(tree, points);
     } else {
       std::tie(tree, lists) = cheapest_octree(x, n, most, points, [&](const Octree &t, const Lists &l) {
         return cost(t, l, order, points, leaf);
-      }, y, m);
+      }, y, m, counts);
     }
-    const uint32_t sets = 32 + 8 * tree.depth();
+    const uint32_t sets = 32 + 8 * tree.depth() + 4 * tree.kinds;
     pool = vk->make_pool(sets, 6 * sets + 1);
     fence = vk->make_fence();
     const size_t nt = tree.target.size();
@@ -260,8 +293,8 @@ protected:
         targets.as<uint32_t>()[4 * (size_t)t + 3] = row;
       }
     }
-    sources = buffer(4 * n * (3 + NQ), Memory::Upload);
-    results = buffer(4 * row() * nt * shape.components, Memory::ReadBack);
+    sources = buffer(4 * n * source_floats(), Memory::Upload);
+    results = buffer(4 * row() * nt * shape.components * SETS, Memory::ReadBack);
   }
 
   //! Forget what was only needed to record.
@@ -280,23 +313,27 @@ protected:
   }
 
   void record_p2p(const Shader &shader) {
-    Buffer offsets = table(lists.near.offsets), near = table(blocks(lists.near, lists.leaves));
-    const Pipeline &p2p = compile(shader, 7, (accurate ? 1u : 0u) | (tree.separate ? 2u : 0u));
+    Buffer offsets = table(lists.near.offsets);
     const Buffer source_low = accurate ? low(tree.body) : targets;   // unused, but something must be bound
     const Buffer target_low = accurate && tree.separate ? low(tree.target) : source_low;
-    const VkDescriptorSet set = bind(p2p, {targets, sources, offsets, near, results, source_low, target_low});
+    Passes passes;
+    for (uint32_t k = 0; k < tree.kinds; k++) {
+      const Pipeline &p = compile(shader, 7, (accurate ? 1u : 0u) | (tree.separate ? 2u : 0u) | tree.kind(k) << 2);
+      Buffer near = table(blocks(lists.near, lists.leaves, k));
+      passes.push_back({&p, bind(p, {targets, sources, offsets, near, results, source_low, target_low})});
+    }
     std::vector<double> cost(lists.leaves.size(), 0.0);
     for (uint32_t row = 0; row < cost.size(); row++)
       for (uint32_t i = lists.near.offsets[row]; i < lists.near.offsets[row + 1]; i++)
         cost[row] += tree.cells[lists.near.values[i]].bodies.size();
     record_bodies("P2P", cost, [&](VkCommandBuffer c, size_t first, size_t last) {
-      use(c, p2p, set);
-      dispatch(c, p2p, Push{}, first, last);
+      run_passes(c, passes, Push{}, first, last);
     });
   }
 
   //! From cells to the targets of the leaves that have them in their W list. alpha: where their points are.
-  void record_m2p(const Pipeline &p, const Buffer &points, uint32_t per_cell, const Buffer &up, double alpha) {
+  void record_m2p(const Pipeline &p, const Buffer &points, uint32_t per_cell, const Buffer &up, double alpha,
+                  uint32_t between_sets = 0) {
     if (lists.far.values.empty()) return;
     std::vector<Entry> entries;
     std::vector<double> cost;
@@ -310,15 +347,17 @@ protected:
       use(c, p, m2p);
       Push push{};
       push.alpha = (float)alpha;
+      push.terms = between_sets;
       dispatch(c, p, push, first, last);
     });
   }
 
   /*! M2L acts on families of eight siblings. Each batch transforms what is in `up` for its source
-      families, multiplies it, and transforms it back to `down` for its targets, times scale(level). */
+      families, multiplies it, and transforms it back to `down` for its targets, times scale(level).
+      Several sets of sources are as many more cells: `cells` for each. */
   template <typename Scale>
   void record_m2l(const Shader &forward_code, const Shader &product_code, const Shader &inverse_code,
-                  const M2LTables &m, const Buffer &up, const Buffer &down, const Scale &scale) {
+                  const M2LTables &m, const Buffer &up, const Buffer &down, const Scale &scale, uint32_t cells = 0) {
     if (lists.families.empty()) return;
     const size_t family_bytes = (size_t)m.frequencies() * 8 * 2 * 4;
     const VkPhysicalDeviceLimits &limit = vk->properties.limits;
@@ -328,9 +367,12 @@ protected:
     const M2LPlan plan = plan_m2l(tree, lists.families, most, !shape.one_set);
     std::vector<uint32_t> source_families;
     std::vector<FamilyOut> target_families;
-    for (uint32_t b : plan.parents) source_families.push_back(tree.cells[b].child);
-    for (const Family &f : lists.families)
-      target_families.push_back({tree.cells[f.parent].child, (float)scale(tree.cells[f.parent].level + 1)});
+    for (uint32_t set = 0; set < SETS; set++) {
+      for (uint32_t b : plan.parents) source_families.push_back(set * cells + tree.cells[b].child);
+      for (const Family &f : lists.families)
+        target_families.push_back({set * cells + tree.cells[f.parent].child, (float)scale(tree.cells[f.parent].level + 1)});
+    }
+    const uint32_t all_sources = count32(plan.parents.size()), all_targets = count32(lists.families.size());
     Buffer source_spectra = buffer(plan.max_sources * family_bytes, Memory::Device);
     Buffer target_spectra = buffer(plan.max_targets * family_bytes, Memory::Device);
     Buffer twiddles = table(m.twiddles), neighbour_table = table(plan.neighbours);
@@ -348,17 +390,17 @@ protected:
     for (const auto &f : m.factors)
       product_sets.push_back(bind(product, {neighbour_table, table(f), source_spectra, target_spectra}));
 
-    for (const Batch &b : plan.batches) record("M2L", [&](VkCommandBuffer c) {
+    for (const Batch &b : plan.batches) for (uint32_t set = 0; set < SETS; set++) record("M2L", [&](VkCommandBuffer c) {
       use(c, forward, forward_set);
-      groups(c, forward, Push{b.source, b.sources, {}, 0, 0}, 8 * b.sources, m.modes);
+      groups(c, forward, Push{set * all_sources + b.source, b.sources, {}, 0, 0, 0, 0}, 8 * b.sources, m.modes);
       barrier(c);
       use(c, product, product_sets[set_of(b.level)]);
-      Push push{b.target, b.targets, {}, 0, 0};
+      Push push{b.target, b.targets, {}, 0, 0, 0, 0};
       push.offset = b.sources;
       groups(c, product, push, (b.targets + LOCAL_SIZE - 1) / LOCAL_SIZE, m.frequencies());
       barrier(c);
       use(c, inverse, inverse_set);
-      groups(c, inverse, Push{b.target, b.targets, {}, 0, 0}, 8 * b.targets);
+      groups(c, inverse, Push{set * all_targets + b.target, b.targets, {}, 0, 0, 0, 0}, 8 * b.targets);
     });
   }
 
@@ -367,16 +409,31 @@ protected:
   void run(const double *q, double *F, double factor = 1.0) {
     timers.start();
     const size_t n = tree.original.size();
-    double most = 0.0;
+    const uint32_t NC = shape.components;
+    // In units of H, a source of order s has a factor H^-s: keep that of the lowest order for the results.
+    std::vector<double> unit_of(NQ);
+    for (uint32_t k = 0; k < NQ; k++)
+      unit_of[k] = std::pow(tree.H, shape.source_orders[0] - shape.source_orders[k / NC]);
+    double most[SETS] = {};   // of each set, as one may be much larger than another
     #pragma omp parallel for reduction(max:most)
-    for (size_t i = 0; i < n * NQ; i++) most = std::max(most, std::abs(q[i]));
-    if (most == 0.0) most = 1.0;
+    for (size_t m = 0; m < n; m++)
+      for (size_t i = 0; i < NQ * SETS; i++) {   // numbers, then sets, then real and imaginary parts
+        const double value = std::abs(q[m * NQ * SETS + i]) * unit_of[i / (NC * SETS) * NC];
+        most[i / NC % SETS] = std::max(most[i / NC % SETS], value);
+      }
+    for (double &v : most) if (v == 0.0) v = 1.0;
     float *const s = sources.as<float>();
     #pragma omp parallel for
     for (size_t m = 0; m < n; m++) {
-      float *to = s + m * (3 + NQ);
+      float *to = s + m * source_floats();
+      const double *from = q + (size_t)NQ * SETS * tree.original[m];
       for (int d = 0; d < 3; d++) to[d] = (float)tree.body[m][d];
-      for (uint32_t k = 0; k < NQ; k++) to[3 + k] = (float)(q[NQ * (size_t)tree.original[m] + k] / most);
+      if (SETS == 1) {
+        for (uint32_t k = 0; k < NQ; k++) to[3 + k] = (float)(from[k] * unit_of[k] / most[0]);
+      } else {
+        for (uint32_t k = 0; k < NQ; k++) for (size_t v = 0; v < SETS; v++)
+          to[4 + k * SETS + v] = (float)(from[(k / NC * SETS + v) * NC + k % NC] * unit_of[k] / most[v]);
+      }
     }
 
     // One submission per command buffer: the driver's time limit applies to each.
@@ -391,15 +448,16 @@ protected:
     check(vkResetFences(vk->device, 1, &fence), "vkResetFences");
     timers.cpu("wait for the GPU");
 
-    const double potential = most / factor * std::pow(tree.H, -1 - (int)shape.source_order), field = potential / tree.H;
+    const double potential = 1.0 / factor * std::pow(tree.H, -1 - shape.source_orders[0]), field = potential / tree.H;
     const double scale[3] = {potential, field, field / tree.H};
-    const uint32_t NC = shape.components, OUT = shape.outputs;
+    const uint32_t OUT = shape.outputs;
     const float *const r = results.as<float>();
     #pragma omp parallel for
     for (size_t m = 0; m < tree.target.size(); m++)
       for (uint32_t k = 0; k < OUT; k++)
-        for (uint32_t c = 0; c < NC; c++)
-          F[(OUT * (size_t)tree.target_original[m] + k) * NC + c] = r[(m * NC + c) * row() + k] * scale[(k > 0) + (k > 3)];
+        for (uint32_t c = 0; c < NC; c++) for (size_t v = 0; v < SETS; v++)
+          F[((OUT * (size_t)tree.target_original[m] + k) * SETS + v) * NC + c] = most[v] * scale[(k > 0) + (k > 3)] *
+              (SETS == 1 ? r[(m * NC + c) * row() + k] : r[((4 * m + k) * NC + c) * SETS + v]);
     timers.cpu("download");
     timers.report();
   }

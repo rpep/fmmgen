@@ -8,7 +8,7 @@ import pytest
 import fmmgen
 from fmmgen import Backend, Kernel, Problem, backends, generate, register_backend
 from fmmgen.backend import CartesianBackend
-from fmmgen.kernel import _planar_keep, nterms, power_law, source_indices, yukawa
+from fmmgen.kernel import _planar_keep, gaussian_screened_coulomb, nterms, power_law, source_indices, yukawa
 from fmmgen.vector import stokeslet
 from kernel_util import HAVE_GCC, Lib
 
@@ -216,26 +216,24 @@ def _table(header, name):
 @pytest.mark.parametrize("kernel,engine", [(power_law(1), "laplace"), (yukawa(1.0), "generic")],
                          ids=["laplace", "generic"])
 def test_cartesian_variants_are_listed_and_match_the_generated_tables(tmp_path, kernel, engine):
-    man = generate(kernel, 4, "k", orders=[2, 4], planar=True, compress=engine == "laplace",
+    man = generate(kernel, 4, "k", orders=[2, 4], planar=True, compress=True,
                    src_dir=str(tmp_path), include_dir=str(tmp_path))
     assert man.options["engine"] == engine
     header = (tmp_path / "k.h").read_text()
     # the layouts in the manifest are the sizes the generated code declares, for every variant
     for variant, tables in (("planar", ("FMMGEN_PLANAR_MULTIPOLESIZE", "FMMGEN_PLANAR_LOCALSIZE")),
                             ("compressed", ("FMMGEN_MULTIPOLESIZE", "FMMGEN_LOCALSIZE"))):
-        if variant not in man.variants:
-            continue
         for p in (2, 4):
             lay = man.variants[variant][p]
             assert (_table(header, tables[0])[p], _table(header, tables[1])[p]) == (lay["multipole"], lay["local"])
-    assert "S2Mxy_4" in man.functions and ("S2Mc_4" in man.functions) == (engine == "laplace")
-    assert {"planar"} <= set(man.variants) and ("compressed" in man.variants) == (engine == "laplace")
+    assert "S2Mxy_4" in man.functions and "S2Mc_4" in man.functions
+    assert {"planar", "compressed"} == set(man.variants) and man.variants["compressed"][4]["multipole"] == 25
 
 
 def test_variants_that_do_not_apply_are_rejected(tmp_path):
     kw = dict(orders=[2], src_dir=str(tmp_path), include_dir=str(tmp_path))
     with pytest.raises(ValueError, match="compressed"):
-        generate(yukawa(1.0), 2, "a", compress=True, **kw)  # trace-free storage needs a harmonic kernel
+        generate(gaussian_screened_coulomb(1.0), 2, "a", compress=True, **kw)  # needs a kernel with a pde
     with pytest.raises(ValueError, match="three-dimensional"):
         generate(power_law(1, dim=2), 2, "b", planar=True, **kw)
     assert not list(tmp_path.glob("[ab].*"))

@@ -1,3 +1,4 @@
+#include <memory>
 #include "tree.hpp"
 #include "variant.hpp"
 #include <stdexcept>
@@ -145,36 +146,149 @@ void split_cell(std::vector<Cell<D>> &cells, std::vector<Particle<D>> &particles
   }
 }
 
-// Stable counting sort of an interaction list by target cell, also returning
-// the bucket offsets: entries for target A end up in [group[A], group[A+1]).
-static void group_by_target(std::vector<Interaction> &list,
-                            std::vector<size_t> &group, size_t ncells) {
-  const size_t n = list.size();
-  group.assign(ncells + 1, 0);
-  for (size_t i = 0; i < n; i++) group[list[i].target + 1]++;
-  for (size_t c = 0; c < ncells; c++) group[c + 1] += group[c];
+/*! A tree whose cells fit the particles in them, for thin or uneven systems. A cell is cut across the middle of its
+    longest side, and the parts again, up to D times for up to 2^D children, so cells stay close to cubes, and there
+    are as many ways to split as the particles there have dimensions. */
+template <int D>
+class Bisection {
+  struct Point {
+    std::array<double, D> r;
+    uint32_t index;
+  };
+  struct Box {
+    std::array<double, D> low, high;
+    int longest() const {
+      int d = 0;
+      for (int e = 1; e < D; e++) if (high[e] - low[e] > high[d] - low[d]) d = e;
+      return d;
+    }
+  };
+  struct Node {
+    std::array<double, D> centre;
+    double r = 0.0, rmax = 0.0;
+    size_t begin, end, size = 1;         // size: how many cells there are from here down
+    std::vector<std::unique_ptr<Node>> children;
+  };
+  static constexpr size_t TASK = 2000;   // points that are worth a task
 
-  std::vector<size_t> cursor(group.begin(), group.end() - 1);
-  std::vector<Interaction> out(n);
-  for (size_t i = 0; i < n; i++) out[cursor[list[i].target]++] = list[i];
-  list.swap(out);
-}
+  std::vector<Point> points;             // those of each cell next to each other
+  const size_t ncrit;
+  std::array<double, D> origin{};
+  double H = 0.0;
 
-static void check_grouped(const std::vector<Interaction> &list, const char *name) {
-  for (size_t i = 1; i < list.size(); i++) {
-    if (list[i].target < list[i-1].target) {
-      throw std::runtime_error(std::string(name) + " not grouped by target: "
-                               "grouped evaluation would race on the target accumulator");
+  Box bounds(size_t begin, size_t end) const {
+    Box b;
+    b.low = b.high = points[begin].r;
+    for (size_t i = begin + 1; i < end; i++)
+      for (int d = 0; d < D; d++) {
+        b.low[d] = std::min(b.low[d], points[i].r[d]);
+        b.high[d] = std::max(b.high[d], points[i].r[d]);
+      }
+    return b;
+  }
+
+  size_t halve(size_t begin, size_t end, const Box &b) {
+    const int d = b.longest();
+    const double middle = 0.5 * (b.low[d] + b.high[d]);
+    Point *const p = points.data();
+    const size_t cut = std::partition(p + begin, p + end, [&](const Point &i) { return i.r[d] <= middle; }) - p;
+    return cut < end ? cut : begin + (end - begin) / 2;   // all of them are at one point
+  }
+
+  // The parts of [begin, end) after up to `rounds` cuts, each a child of `node`.
+  void split(Node &node, size_t begin, size_t end, const Box &box, int rounds) {
+    if (rounds == 0 || end - begin < ncrit) {
+      node.children.emplace_back(new Node);
+      node.children.back()->begin = begin;
+      node.children.back()->end = end;
+      return;
+    }
+    const size_t cut = halve(begin, end, box);
+    split(node, begin, cut, rounds > 1 ? bounds(begin, cut) : box, rounds - 1);
+    split(node, cut, end, rounds > 1 ? bounds(cut, end) : box, rounds - 1);
+  }
+
+  void grow(Node &node, bool root) {
+    const Box b = bounds(node.begin, node.end);
+    for (int d = 0; d < D; d++) {
+      node.centre[d] = 0.5 * (b.low[d] + b.high[d]);
+      // Where it is exact in single precision, in units of the root.
+      if (!root && H > 0) node.centre[d] = origin[d] + H * (double)(float)((node.centre[d] - origin[d]) / H);
+    }
+    double far = 0.0;
+    for (size_t i = node.begin; i < node.end; i++) {
+      double s = 0.0;
+      for (int d = 0; d < D; d++) {
+        const double x = std::abs(points[i].r[d] - node.centre[d]);
+        node.r = std::max(node.r, x);
+        s += x * x;
+      }
+      far = std::max(far, s);
+    }
+    node.rmax = std::sqrt(far);
+    if (root) origin = node.centre, H = node.r;
+    if (node.end - node.begin < ncrit) {
+      std::sort(points.begin() + node.begin, points.begin() + node.end,
+                [](const Point &a, const Point &b) { return a.index < b.index; });
+      return;
+    }
+    split(node, node.begin, node.end, b, D);
+    for (auto &child : node.children) {
+      Node *const c = child.get();
+      #pragma omp task firstprivate(c) if (c->end - c->begin > TASK)
+      grow(*c, false);
+    }
+    #pragma omp taskwait
+    for (const auto &child : node.children) node.size += child->size;
+  }
+
+  void number(const Node &node, size_t parent, size_t level, std::vector<Cell<D>> &cells) const {
+    const size_t c = cells.size();
+    cells.push_back(Cell<D>(node.centre, node.r, parent, level, 0));
+    cells[c].rmax = node.rmax;
+    cells[c].nleaf = node.end - node.begin;
+    cells[c].body_offset = node.begin;
+    for (size_t k = 0; k < node.children.size(); k++) {
+      cells[c].child[k] = cells.size();
+      cells[c].nchild |= (size_t)1 << k;
+      number(*node.children[k], c, level + 1, cells);
     }
   }
-}
+
+public:
+  Bisection(const std::vector<Particle<D>> &particles, size_t ncrit) : points(particles.size()), ncrit(ncrit) {
+    #pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < points.size(); i++) {
+      for (int d = 0; d < D; d++) points[i].r[d] = particles[i].r[d];
+      points[i].index = (uint32_t)i;
+    }
+  }
+
+  //! The cells, whose particles are [body_offset, body_offset + nleaf) of `index`.
+  std::vector<Cell<D>> cells(Array<uint32_t> &index) {
+    Node root;
+    root.begin = 0;
+    root.end = points.size();
+    #pragma omp parallel
+    #pragma omp single
+    grow(root, true);
+    std::vector<Cell<D>> out;
+    out.reserve(root.size);
+    number(root, 0, 0, out);
+    index.resize(points.size());
+    #pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < points.size(); i++) index[i] = points[i].index;
+    return out;
+  }
+};
 
 template <int D>
 Tree<D> build_tree(double *pos, double *S, size_t nparticles, size_t ncrit, size_t order, double theta,
-                   double *targets, size_t ntargets) {
+                   double *targets, size_t ntargets, const std::vector<size_t> &counts, bool fitted, bool search) {
   // Create particles list for convenience. Targets of their own come after the sources, without strengths.
 
   std::vector<Particle<D>> particles(nparticles + (targets ? ntargets : 0));
+  #pragma omp parallel for schedule(static)
   for(size_t i = 0; i < nparticles; i++) {
     particles[i].r = &pos[D*i];
     particles[i].S = &S[FMMGEN_SOURCESIZE*i];
@@ -184,10 +298,15 @@ Tree<D> build_tree(double *pos, double *S, size_t nparticles, size_t ncrit, size
     particles[i].S = nullptr;
   }
 
-  // Now create cells list
+  // Now create cells list, and the particles in the order of the leaves that they are in.
+  Array<uint32_t> index;
   std::vector<Cell<D>> cells;
   size_t curr, octant;
 
+  if (fitted) {
+    if (ncrit < 2) throw std::runtime_error("ncrit must be at least 2");
+    cells = Bisection<D>(particles, ncrit).cells(index);
+  } else {
   // Compute average position
   std::array<double, D> avg{};
   for(size_t i = 0; i < particles.size(); i++) {
@@ -234,6 +353,14 @@ Tree<D> build_tree(double *pos, double *S, size_t nparticles, size_t ncrit, size
       split_cell<D>(cells, particles, curr, ncrit);
     }
   }
+    index.resize(particles.size());
+    size_t at = 0;
+    for (Cell<D> &c : cells) {
+      c.body_offset = at;
+      if (c.nleaf < ncrit) at = std::copy_n(c.leaf.begin(), c.nleaf, index.begin() + at) - index.begin();
+      std::vector<size_t>().swap(c.leaf);
+    }
+  }
 
 
   // Now create tree object, and set properties.
@@ -241,24 +368,26 @@ Tree<D> build_tree(double *pos, double *S, size_t nparticles, size_t ncrit, size
   tree.theta = theta;
   tree.ncrit = ncrit;
   tree.order = order;
-  tree.cells = cells;
+  tree.cells = std::move(cells);
   tree.particles.assign(particles.begin(), particles.begin() + nparticles);
   tree.separate = targets != nullptr;
 
-  // Count the sources and the targets below every cell. Children come after their parents.
-  for (size_t c = tree.cells.size(); c-- > 0;) {
+  // Count the sources and the targets in every cell. Sources come first in a leaf, as its particles are still in the
+  // order in which they were given, and children come after their parents.
+  #pragma omp parallel for schedule(static)
+  for (size_t c = 0; c < tree.cells.size(); c++) {
     Cell<D> &cell = tree.cells[c];
-    if (cell.nleaf < ncrit) {
-      for (size_t i = 0; i < cell.nleaf; i++) (cell.leaf[i] < nparticles ? cell.nsource : cell.ntarget)++;
-      if (!targets) cell.ntarget = cell.nsource;
-    }
-    if (c > 0) {
-      tree.cells[cell.parent].nsource += cell.nsource;
-      tree.cells[cell.parent].ntarget += cell.ntarget;
-    }
+    if (cell.nleaf >= ncrit) continue;
+    const auto first = index.begin() + cell.body_offset, last = first + cell.nleaf;
+    cell.nsource = std::lower_bound(first, last, (uint32_t)nparticles) - first;
+    cell.ntarget = targets ? cell.nleaf - cell.nsource : cell.nsource;
+  }
+  for (size_t c = tree.cells.size(); c-- > 1;) {
+    tree.cells[tree.cells[c].parent].nsource += tree.cells[c].nsource;
+    tree.cells[tree.cells[c].parent].ntarget += tree.cells[c].ntarget;
   }
 
-  interact_dehnen_lazy<D>(0, 0, tree.cells, particles, theta, order, ncrit, tree.M2L_list, tree.P2P_list);
+  if (search) find_interactions<D>(tree.cells, theta, tree.M2L_list, tree.M2L_group, tree.P2P_list, tree.P2P_group);
 
   // Permute particles into tree order and copy them into flat, by-value
   // arrays. See Tree::body for why this matters to the P2P kernel.
@@ -272,68 +401,57 @@ Tree<D> build_tree(double *pos, double *S, size_t nparticles, size_t ncrit, size
     tree.body_perm.resize(np);
     tree.Fm.resize(FMMGEN_OUTPUTSIZE * nt);   // persistent; re-zeroed per solve
 
+    if (counts.size() > 1) {
+      if (!targets) throw std::runtime_error("sources of several kinds need targets");
+      tree.kinds.count = counts.size();
+      tree.kinds.start.assign(tree.cells.size() * (counts.size() + 1), 0);
+    }
+    std::vector<size_t> begin(tree.cells.size());   // in index
     size_t off = 0, target_off = 0;
     for (size_t c = 0; c < tree.cells.size(); c++) {
-      if (tree.cells[c].nleaf >= ncrit) continue;   // internal cell
-      tree.cells[c].body_offset = off;
-      for (size_t i = 0; i < tree.cells[c].nleaf; i++) {
-        const size_t l = tree.cells[c].leaf[i];
-        if (l >= np) {
-          tree.target_body_perm[target_off] = l - np;
-          for (int d = 0; d < D; d++) tree.target_body[d][target_off] = particles[l].r[d];
-          target_off++;
-          continue;
-        }
-        tree.body_perm[off] = l;
-        for (int d = 0; d < D; d++) tree.body[d][off] = particles[l].r[d];
-        off++;
-      }
-      tree.cells[c].target_offset = targets ? target_off - tree.cells[c].ntarget : tree.cells[c].body_offset;
+      Cell<D> &cell = tree.cells[c];
+      if (cell.nleaf >= ncrit) continue;   // internal cell
+      begin[c] = cell.body_offset;
+      cell.body_offset = off;
+      cell.target_offset = targets ? target_off : off;
+      off += cell.nsource;
+      target_off += cell.ntarget;
     }
     if (off != np || (targets && target_off != nt)) {
       throw std::runtime_error("particle permutation did not cover every particle");
     }
-    tree.refresh_sources();
-
-    // Cell::leaf has no readers left: every evaluation stage now addresses
-    // particles as the contiguous range [body_offset, body_offset + nleaf) in
-    // the arrays above. Release it rather than carry a second, redundant
-    // representation of the same information (ncrit size_t per cell, and it
-    // was allocated for internal cells too).
+    #pragma omp parallel for schedule(static)
     for (size_t c = 0; c < tree.cells.size(); c++) {
-      std::vector<size_t>().swap(tree.cells[c].leaf);
+      const Cell<D> &cell = tree.cells[c];
+      if (cell.nleaf >= ncrit) continue;
+      const uint32_t *from = index.data() + begin[c];
+      for (size_t i = cell.body_offset; i < cell.body_offset + cell.nsource; i++, from++) {
+        tree.body_perm[i] = *from;
+        for (int d = 0; d < D; d++) tree.body[d][i] = particles[*from].r[d];
+      }
+      for (size_t i = cell.target_offset; targets && i < cell.target_offset + cell.ntarget; i++, from++) {
+        tree.target_body_perm[i] = *from - np;
+        for (int d = 0; d < D; d++) tree.target_body[d][i] = particles[*from].r[d];
+      }
+      const size_t end = cell.body_offset + cell.nsource;
+      size_t first = 0, kind = 0;
+      for (size_t k = cell.body_offset; tree.kinds.count && kind <= tree.kinds.count;) {
+        while (k < end && tree.body_perm[k] < first) k++;
+        tree.kinds.start[c * (tree.kinds.count + 1) + kind] = k;
+        if (kind < tree.kinds.count) first += counts[kind];
+        kind++;
+      }
     }
+    tree.refresh_sources();
   }
-
-  // Group both interaction lists by target with a counting sort.
-  //
-  // The key is a cell index in [0, ncells) -- dense and small (n = 1.8M against
-  // k = 4154 cells for a 20k-particle run), so a comparison sort pays ~log2(n)
-  // = 21 levels of compare-and-branch for a key it could bucket directly. Two
-  // linear passes instead: measured 5.3x faster at 20k and 5.6x at 100k.
-  //
-  // The exclusive prefix sum IS the group-offset array, so no separate pass is
-  // needed to find group boundaries. The sort is stable, so source order within
-  // a target follows traversal order rather than depending on tie-breaking,
-  // which combined with the atomic-free evaluation makes results reproducible.
-  group_by_target(tree.M2L_list, tree.M2L_group, tree.cells.size());
-  group_by_target(tree.P2P_list, tree.P2P_group, tree.cells.size());
-
-  // evaluate_M2L_lazy and evaluate_P2P_lazy each give a thread exclusive
-  // ownership of one target's accumulator and drop all atomics on that basis.
-  // That is only sound if every entry for a target is contiguous. Check it
-  // rather than trust it -- getting this wrong is a race, not a clean failure.
-  check_grouped(tree.M2L_list, "M2L_list");
-  check_grouped(tree.P2P_list, "P2P_list");
-
 
   // Create memory into which each cell can point for the multipole arrays.
   // Strides come from the selected variant: the compressed operators use
   // (order+1)^2 coefficients, not Nterms(order). Baked into the cell pointers
   // here, so nothing downstream needs to know which variant is running.
   const size_t ms = fmm->msize(order), ls = fmm->lsize(order);
-  tree.M.resize(tree.cells.size() * ms, 0.0);
-  tree.L.resize(tree.cells.size() * ls, 0.0);
+  tree.M.resize(tree.cells.size() * ms);   // cleared by every solve
+  tree.L.resize(tree.cells.size() * ls);
   for(size_t i = 0; i < tree.cells.size(); i++) {
     tree.cells[i].M = &tree.M[i*ms];
     tree.cells[i].L = &tree.L[i*ls];
@@ -399,7 +517,7 @@ void Tree<D>::refresh_sources() {
 // body[2].data() for a real 3D tree, or the persistent zero array for a
 // planar (D=2) one. See Tree::body_z_zero.
 template <int D>
-static inline const double* bz_ptr(const std::array<std::vector<double>, D> &body,
+static inline const double* bz_ptr(const std::array<Array<double>, D> &body,
                                     const std::vector<double> &zero) {
   if constexpr (D == 3) return body[2].data();
   else return zero.data();
@@ -431,7 +549,7 @@ void Tree<D>::compute_field_fmm(double *F) {
   #pragma omp parallel
   {
     evaluate_M2L_lazy<D>(cells, M2L_list, M2L_group, order);
-    evaluate_P2P_lazy<D>(cells, tx, ty, tz, separate, bx, by, bz, body_S.data(), P2P_list, P2P_group, Fm.data());
+    evaluate_P2P_lazy<D>(cells, tx, ty, tz, separate, bx, by, bz, body_S.data(), kinds, P2P_list, P2P_group, Fm.data());
   }
   #pragma omp parallel
   {
@@ -464,7 +582,7 @@ void Tree<D>::compute_field_bh(double *F) {
   #endif
   #pragma omp parallel for schedule(runtime)
   for (size_t m = 0; m < ntargets(); m++) {
-    evaluate_M2P_and_P2P<D>(tx, ty, tz, separate, bx, by, bz, body_S.data(), 0, m, cells, Fm.data(), ncrit, theta, order);
+    evaluate_M2P_and_P2P<D>(tx, ty, tz, separate, bx, by, bz, body_S.data(), kinds, 0, m, cells, Fm.data(), ncrit, theta, order);
   }
   scatter_output(Fm.data(), F);
 }
@@ -480,6 +598,70 @@ void Tree<D>::compute_field_exact(double *F) {
   std::vector<double> Fdirect(FMMGEN_OUTPUTSIZE * ntargets(), 0.0);
   evaluate_direct<D>(tx, ty, tz, ntargets(), separate, bx, by, bz, body_S.data(), Fdirect.data(), particles.size());
   scatter_output(Fdirect.data(), F);
+}
+
+template <int D>
+bool Tree<D>::move(const double *new_targets, double slack) {
+  if (built_rmax.empty()) for (const Cell<D> &c : cells) built_rmax.push_back(c.rmax);
+  const size_t np = particles.size(), nt = separate ? target_body_perm.size() : 0;
+  std::array<double, D> shift{};
+  for (int d = 0; d < D; d++) {
+    double sum = 0.0;
+    double *const b = body[d].data();
+    #pragma omp parallel for schedule(static) reduction(+:sum)
+    for (size_t i = 0; i < np; i++) {
+      const double x = particles[body_perm[i]].r[d];
+      sum += x - b[i];
+      b[i] = x;
+    }
+    for (size_t i = 0; i < nt; i++) {
+      const double x = new_targets[D * target_body_perm[i] + d];
+      sum += x - target_body[d][i];
+      target_body[d][i] = x;
+    }
+    shift[d] = sum / (np + nt);
+  }
+
+  // Each leaf measures how far its particles are from the centres of all cells above it.
+  std::vector<uint32_t> leaves;
+  for (size_t c = 0; c < cells.size(); c++) {
+    for (int d = 0; d < D; d++) cells[c].centre[d] += shift[d];
+    cells[c].rmax = built_rmax[c];
+    if (!cells[c].nchild) leaves.push_back((uint32_t)c);
+  }
+  std::vector<std::vector<double>> far(leaves.size());
+  #pragma omp parallel for schedule(static)
+  for (size_t l = 0; l < leaves.size(); l++) {
+    const Cell<D> &leaf = cells[leaves[l]];
+    for (size_t c = leaves[l];; c = cells[c].parent) {
+      double most = 0.0;
+      const auto measure = [&](const std::array<Array<double>, D> &x, size_t begin, size_t end) {
+        for (size_t i = begin; i < end; i++) {
+          double s = 0.0;
+          for (int d = 0; d < D; d++) s += (x[d][i] - cells[c].centre[d]) * (x[d][i] - cells[c].centre[d]);
+          most = std::max(most, s);
+        }
+      };
+      measure(body, leaf.body_offset, leaf.body_offset + leaf.nsource);
+      if (separate) measure(target_body, leaf.target_offset, leaf.target_offset + leaf.ntarget);
+      far[l].push_back(std::sqrt(most));
+      if (c == 0) break;
+    }
+  }
+  for (size_t l = 0; l < leaves.size(); l++)
+    for (size_t c = leaves[l], k = 0; k < far[l].size(); c = cells[c].parent, k++)
+      cells[c].rmax = std::max(cells[c].rmax, far[l][k]);
+
+  size_t close = 0;
+  const double angle = theta * slack;
+  #pragma omp parallel for schedule(static) reduction(+:close)
+  for (size_t i = 0; i < M2L_list.size(); i++) {
+    const Cell<D> &a = cells[M2L_list[i].target], &b = cells[M2L_list[i].source];
+    double R2 = 0.0;
+    for (int d = 0; d < D; d++) R2 += (a.centre[d] - b.centre[d]) * (a.centre[d] - b.centre[d]);
+    close += R2 * angle * angle < (a.rmax + b.rmax) * (a.rmax + b.rmax);
+  }
+  return close == 0;
 }
 
 template <int D>
@@ -513,5 +695,5 @@ template void add_child<2>(std::vector<Cell<2>> &, size_t, size_t, size_t);
 template void add_child<3>(std::vector<Cell<3>> &, size_t, size_t, size_t);
 template void split_cell<2>(std::vector<Cell<2>> &, std::vector<Particle<2>> &, size_t, size_t);
 template void split_cell<3>(std::vector<Cell<3>> &, std::vector<Particle<3>> &, size_t, size_t);
-template Tree<2> build_tree<2>(double *, double *, size_t, size_t, size_t, double, double *, size_t);
-template Tree<3> build_tree<3>(double *, double *, size_t, size_t, size_t, double, double *, size_t);
+template Tree<2> build_tree<2>(double *, double *, size_t, size_t, size_t, double, double *, size_t, const std::vector<size_t> &, bool, bool);
+template Tree<3> build_tree<3>(double *, double *, size_t, size_t, size_t, double, double *, size_t, const std::vector<size_t> &, bool, bool);

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-_BUILD = ("theta", "ncrit", "targets")
+_BUILD = ("theta", "ncrit", "targets", "tree")
 _EXACT = ("kernel", "source_order", "domain", "potential", "field", "gradient", "targets")   # change the result
 
 
@@ -128,6 +128,7 @@ def compare(positions, sources, *, samples=1000, seed=0, repeats=3, **settings):
             continue
         start = time.perf_counter()
         tree = fmm.build(positions, **build)
+        tree._prepare(sources)
         built = time.perf_counter() - start
         times = []
         for _ in range(repeats):

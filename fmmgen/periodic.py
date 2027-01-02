@@ -19,7 +19,7 @@ import numpy as np
 import sympy as sp
 
 from .bessel import NUMPY
-from .kernel import shell_indices
+from .kernel import source_numbers
 from .utils import output_size
 
 _TABLE = 26            # Chebyshev points per axis for F
@@ -212,16 +212,17 @@ class Lattice:
         """Sources for the FMM: every close copy, the original included."""
         return (positions[None] + self.near_shifts[:, None, :positions.shape[1]]).reshape(-1, positions.shape[1])
 
-    def add(self, library, positions, targets, S, out, computed):
+    def add(self, library, positions, targets, S, out, computed, source_order=None):
         """Add what the distant copies of sources S, (n, source size), do at the targets to `out`.
 
         computed: which of the potential, the field and its gradient are its columns.
         library: the compiled one of any `FMM`.
+        source_order: that of S, if not the one given at first. Positions may be only some of the sources.
         """
         if self.matrix is None:
             return
-        shell = shell_indices(self.dim, self.source_order)
-        powers = np.array([(*n, 0)[:3] for n in sorted(shell, key=shell.get)], dtype=np.int32)
+        numbers = source_numbers(self.source_order if source_order is None else source_order, self.dim)
+        powers = np.array([(*n, 0)[:3] for n in numbers], dtype=np.int32)
         if self.dim == 2:   # the grids are three-dimensional, but nothing depends on z
             out, wanted = np.zeros((len(out), output_size(3, *computed))), out
         parts = 2 if np.iscomplexobj(S) else 1

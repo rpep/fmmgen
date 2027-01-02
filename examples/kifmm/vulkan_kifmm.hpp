@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <vector>
 
 /*! \brief Kernel-independent FMM for charges or multipoles, with every stage of a solve on a GPU.
 
@@ -16,13 +17,14 @@ public:
   //! x: three coordinates per particle; ncrit: most particles in a leaf, or 0 for the fastest; order: 2 or more.
   //! y: m points at which to evaluate, instead of at the particles. accurate: direct sums with positions as pairs
   //! of floats.
+  //! counts: how many particles there are of each source order, one after another, if each has only the numbers of one.
   VulkanKIFMM(const double *x, size_t n, size_t ncrit, size_t order, const double *y = nullptr, size_t m = 0,
-              bool accurate = false);
+              bool accurate = false, const std::vector<size_t> &counts = {});
   ~VulkanKIFMM();
   VulkanKIFMM(const VulkanKIFMM &) = delete;
   VulkanKIFMM &operator=(const VulkanKIFMM &) = delete;
 
-  //! q: FMMGEN_KIFMM_SOURCES values per particle, one for charges, three for dipoles; F: potential, then the
+  //! q: FMMGEN_KIFMM_SOURCES values per particle, one for charges, three for dipoles, four for both; F: potential, then the
   //! three components of the field. With a complex kernel every
   //! number, in q as well as F, is a pair: real part, imaginary part.
   void solve(const double *q, double *F);

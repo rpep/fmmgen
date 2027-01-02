@@ -1,13 +1,13 @@
 # Generating code
 
 `fmmgen.FMM` generates, compiles and runs everything for you. To use the operators in a program of your own, write them to
-files instead, in C, C++, Fortran 90, Vulkan compute shaders or CUDA. Only the Cartesian operators, for any kernel, come in
+files instead, in C, C++, Fortran 90, Vulkan compute shaders or CUDA. The Cartesian operators, for any kernel, come in
 all of these:
 
 | Backend | C and C++ | Fortran 90 | Vulkan | CUDA |
 |---|---|---|---|---|
 | Cartesian | yes | yes | M2L and P2P | yes, not yet run on a GPU |
-| spherical | yes | no | M2L and P2P | no |
+| spherical | yes | yes | M2L and P2P | no |
 | kernel-independent | the kernel, for the solver in `examples/kifmm` | no | all stages | no |
 | interpolation | the kernel, for the solver in `examples/kifmm` | no | all stages | no |
 
@@ -78,8 +78,9 @@ harmonic_derivs = True
 # compression") basis, which has (p+1)^2 coefficients rather than the
 # Nterms(p) = C(p+3,3) of the uncompressed form. This substantially reduces
 # the cost of M2L, the dominant operator at high expansion order, at the
-# cost of extra work in S2M/M2M/L2P. Currently supports source_order 0 or 1
-# only. See fmmgen.harmonic for the underlying identity, and REFERENCES.md.
+# cost of extra work in S2M/M2M/L2P. See fmmgen.harmonic for the underlying
+# identity, and REFERENCES.md. `generate` does the same for any kernel with a
+# `pde`, such as Yukawa's.
 compress = False
 
 # Where the operators should run. "cuda" writes CUDA '__device__' functions instead of plain
@@ -143,6 +144,38 @@ one can enable or disable optimisations, which affects the run time significantl
 some compilers. `examples/fortran` holds the same example in Fortran 90, which uses
 `language='fortran'` to generate its operators.
 
+## Several sets of sources at once
+
+With `vectors=4`, every function does four sets of sources at the same points in one call:
+
+```python
+fmmgen.generate(kernel, 6, "operators", language="c++", vectors=4)
+```
+
+The numbers of the sets lie next to each other in every array, so what was `M[i]` is `M[4*i + v]` for set `v`, and the same goes
+for `S`, `L` and `F`. In Fortran the arrays are `M(4, *)`. Only `P2P_batch` takes them as one long list, in the same order.
+
+Operators are linear in these arrays, so the geometry is computed once, and the rest with SIMD instructions across the sets. In
+C and C++ this needs GCC or Clang, whose vector types it uses. The header defines:
+
+| | |
+|---|---|
+| `FMMGEN_VECTORS` | the number of sets |
+| `FMMGEN_SOURCESIZE`, `FMMGEN_OUTPUTSIZE` | numbers for each source and each target, of all sets together |
+| `FMMGEN_MULTIPOLESIZE` and the other tables | numbers in an array for one set |
+| `FMMGEN_LANES` | how many sets one SIMD instruction does |
+
+Which width is fastest depends on the processor, so that is chosen when you compile: two numbers in double precision, or four
+if the compiler targets AVX. Define `FMMGEN_LANES` yourself for another power of two. Eight suits AVX-512, which some processors
+slow down for, so it is not used unless you ask:
+
+```bash
+g++ -O3 -march=native -DFMMGEN_LANES=8 -c operators.cpp
+```
+
+With `targets=("cpu", "vulkan")` the shaders take the same arrays, for 2, 4 or 8 sets. P2P does all sets in one invocation, and M2L
+has one for each cell and set, as the expansions of several do not fit in the registers of a GPU.
+
 ## Faster generation and compilation
 
 Generating and compiling high orders is expensive: both grow by roughly 2x per order, and order 8
@@ -200,7 +233,8 @@ for, and listed with their layouts under `variants` in the manifest:
   also an option of `generate_code` and `generate_kernel_code`, and so of vector and separable kernels.
 - `planar="in-plane"`: the same for moments in the plane too, so that n_z = 0 is enough. Every function, also the ones
   not for the plane, takes sources without components out of it: two numbers for a dipole.
-- `compress=True` (the Laplace kernel only): trace-free operators `S2Mc_p`, ... with (p+1)^2 coefficients.
+- `compress=True` (1/r, and kernels with a `pde`): [compressed](../methods/cartesian.md#compressed-expansions) operators `S2Mc_p`, ... with
+  (p+1)^2 coefficients if the equation is of second order.
 
 With `far_kernel`, the direct sums, `P2P` and `P2P_batch`, use `kernel` and everything else uses `far_kernel`:
 

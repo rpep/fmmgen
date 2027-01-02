@@ -27,11 +27,11 @@ x, y, z = symbols
 ORDERS = [1, 2, 3, 4, 5]
 TOL = 1e-9
 
-# source_order 0 (charges) and 1 (point dipoles, the micromagnetics case).
+# source_order 0 (charges), 1 (point dipoles, the micromagnetics case) and 2 (quadrupoles).
 # At s > 0 the multipole spans s <= |n| <= p while the local spans |m| <= p-s,
 # so the two arrays have different retained sets -- which is the whole reason
 # these are threaded separately.
-CASES = [(p, s) for s in (0, 1) for p in ORDERS if p > s]
+CASES = [(p, s) for s in (0, 1, 2) for p in ORDERS if p > s]
 
 
 def _setup(p, s=0):
@@ -230,14 +230,3 @@ def test_m2p(p, s):
         {**coords, **_comp_subs("M", Mt)},
     )
     assert np.allclose(got, ref, atol=TOL)
-
-
-def test_quadrupole_sources_are_rejected():
-    """
-    source_order >= 2 is refused rather than silently miscomputed: at degree 2
-    the source shell itself compresses (6 monomials -> 5 retained), so S2M
-    would have to project the caller's moment array.
-    """
-    full, _, keep_M, _, _, _ = _setup(4, 2)
-    with pytest.raises(NotImplementedError, match="source_order"):
-        g.generate_M_shift_operators_compressed(4, symbols, full, keep_M, source_order=2)

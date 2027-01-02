@@ -154,7 +154,8 @@ def test_against_numpy(k, order, target):
     tree = fmm.build(x, ncrit=16)
     exact = by_hand(x, s, k)
     assert tree(s)[1].shape == (1500, 2)
-    for method, limit in (("direct", 1e-13), ("fmm", 2e-5), ("barnes-hut", 1e-3)):
+    # The GPU's single precision allows no better than about 2e-5.
+    for method, limit in (("direct", 1e-13), ("fmm", 4e-5 if target == "vulkan" else 2e-5), ("barnes-hut", 1e-3)):
         for got, e in zip(tree(s, method=method), exact):
             assert error(got, e) < limit, method
 

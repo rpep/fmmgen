@@ -39,6 +39,18 @@ phi, field = tree(q)
 phi, field = tree(2 * q)
 ```
 
+## Several sets of charges at once
+
+For several sets of charges at the same positions, give them as columns:
+
+```python
+Q = rng.uniform(-1, 1, (100_000, 4))
+phi, field = tree(Q)      # (100_000, 4) and (100_000, 4, 3)
+```
+
+Dipoles are then `(n, sets, 3)`. This gives the same as one set after the other, but
+[faster](guides/accuracy.md#several-sets-of-sources). The first use compiles more code.
+
 ## Check the error
 
 `method="direct"` adds up every pair, which is exact up to rounding, but slow for many particles:
@@ -57,7 +69,7 @@ print(errors.mean, errors.max)
 The largest error is often far above the mean. It is at a particle where the field nearly cancels, so that a small
 error is large beside it.
 
-To make the errors smaller, raise `order`, or lower the opening angle, `theta`, from its default of 0.4:
+To make the errors smaller, raise `order`, or lower the opening angle, `theta`, from its default of 0.34:
 
 ```python
 phi, field = fmm.build(x, theta=0.3)(q)
@@ -67,15 +79,17 @@ phi, field = fmm.build(x, theta=0.3)(q)
 
 ## Other sources and kernels
 
-Dipoles are `source_order=1`, with three numbers for each particle, and quadrupoles `source_order=2`, with six:
+Name the sources that you have, and they are added up in one solve:
 
 ```python
 p = rng.uniform(-1, 1, (100_000, 3))
-phi, field = fmmgen.FMM(order=6, source_order=1)(x, p)
+phi, field = fmm(x, dipoles=p)
+phi, field = fmm(x, charges=q, dipoles=p)
 ```
 
-A dipole's potential here is `p · ∇G`, with the gradient taken at the point where the potential is wanted. For G = 1/r that is
-minus the usual potential of a dipole, so pass `-p` for that.
+Dipoles have three numbers each, and `quadrupoles` six. A dipole's potential here is `p · ∇G`, with the gradient taken at the
+point where the potential is wanted. For G = 1/r that is minus the usual potential of a dipole, so pass `-p` for that.
+[Dipoles and quadrupoles](guides/sources.md) has the rest, with sources of each kind at their own positions.
 
 (the-gradient-of-the-field)=
 ## The gradient of the field
@@ -104,6 +118,7 @@ phi, field = fmmgen.FMM(order=6, kernel=yukawa(2.0))(x, q)      # exp(-2 r) / r
 - [Choosing a backend](guides/backends.md): other methods, which can be several times faster.
 - [Accuracy and speed](guides/accuracy.md): what decides them, and how to measure them.
 - [Running on a GPU](guides/gpu.md)
+- [Dipoles and quadrupoles](guides/sources.md), with charges or without, at the same points or not.
 - [Other points and periodic systems](guides/periodic.md)
 - [Kernels](guides/kernels.md): those that are built in, a simpler one far away, and writing your own.
 - [Options](options.md): all of them.

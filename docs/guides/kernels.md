@@ -92,9 +92,9 @@ supports. It works for all backends, on the CPU and the GPU, and `fmmgen.generat
 for C, C++, Fortran and Vulkan.
 
 This is not a cutoff, nor an Ewald split: where the far kernel starts depends on the tree, and nothing corrects for the
-difference, so the two have to agree closely from there on. `build` compares them at the shortest distance at which the
-FMM uses expansions, and warns if they differ by more than 0.1%. More particles per leaf (`ncrit`), or a smaller `theta`
-where there is one, take that distance further out. `method="barnes-hut"` uses expansions closer than that, which the
+difference, so the two have to agree closely from there on. The first solve with a tree compares them at the shortest
+distance at which the FMM uses expansions, and warns if they differ by more than 0.1%. More particles per leaf (`ncrit`), or
+a smaller `theta` where there is one, take that distance further out. `method="barnes-hut"` uses expansions closer than that, which the
 warning does not cover. `method="direct"` uses `kernel` for all pairs, so comparing with it includes the error of
 the replacement. Copies of a periodic system that are not part of the tree use `far_kernel`.
 
@@ -129,7 +129,7 @@ multi-indices of that order, derived from the kernel's derivative tensor for any
 are kernel-independent Taylor shifts. The kernel enters only through the derivative tensor, which is
 evaluated by a recurrence in r^2 for radial kernels (no symbolic differentiation of the full kernel),
 or by `sp.diff` for non-radial ones. A `pde=` dictionary lets Laplace-, Helmholtz-, Yukawa- and
-biharmonic-type kernels get the higher derivatives from lower ones, and a `derivs=` callable replaces
+biharmonic-type kernels get the higher derivatives from lower ones, and [shortens the expansions](../methods/cartesian.md#compressed-expansions), and a `derivs=` callable replaces
 the derivative scheme entirely.
 
 Kernel parameters are baked in at generation time.

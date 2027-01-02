@@ -1,5 +1,6 @@
 #pragma once
 // What the Vulkan solvers share: a device, buffers, pipelines and submission.
+#include <map>
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
@@ -74,6 +75,8 @@ public:
   VkQueue queue = VK_NULL_HANDLE;
   VkCommandPool commands = VK_NULL_HANDLE;
   uint32_t timestamp_bits = 0;   // of the queue; 0 if it has no timestamps
+  bool doubles = false;          // whether shaders can use them
+  double list_length[3] = {200.0, 64.0, 200.0};   // room per cell for the lists of search.comp, from the last tree
 
   Context() {
     try { create(); } catch (...) { destroy(); throw; }
@@ -114,6 +117,23 @@ public:
   //! Fill `p` as it goes, so that a failure half way leaves something free_pipeline can release.
   void compile(Pipeline &p, const uint32_t *spirv, size_t bytes, uint32_t n, uint32_t push_bytes,
                const std::vector<uint32_t> &constants = {}) {
+    const std::vector<uint64_t> key = [&] {
+      std::vector<uint64_t> k{(uint64_t)(uintptr_t)spirv, n, push_bytes};
+      k.insert(k.end(), constants.begin(), constants.end());
+      return k;
+    }();
+    Pipeline &shared = compiled[key];
+    if (!shared.pipeline) compile_new(shared, spirv, bytes, n, push_bytes, constants);
+    p.set_layout = shared.set_layout;
+    p.layout = shared.layout;
+    p.pipeline = shared.pipeline;
+  }
+
+private:
+  std::map<std::vector<uint64_t>, Pipeline> compiled;   // what trees have in common, for as long as there is one
+
+  void compile_new(Pipeline &p, const uint32_t *spirv, size_t bytes, uint32_t n, uint32_t push_bytes,
+               const std::vector<uint32_t> &constants) {
     if (n > properties.limits.maxPerStageDescriptorStorageBuffers)
       throw std::runtime_error("Vulkan: this device allows too few storage buffers per shader");
     std::vector<VkDescriptorSetLayoutBinding> bindings(n);
@@ -150,6 +170,7 @@ public:
     check(made, "vkCreateComputePipelines");
   }
 
+public:
   VkDescriptorPool make_pool(uint32_t sets, uint32_t buffers) {
     VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, buffers};
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -197,9 +218,11 @@ public:
     p.fence = make_fence();
   }
 
-  //! Record one command buffer per range. They are resubmitted on every solve.
+  //! Record one command buffer per range. They are resubmitted on every solve. With `chained`, each waits for the last.
+  //! per_group: how much of a range one workgroup does.
   template <typename Timers>
-  void record(Pipeline &p, const std::vector<Range> &ranges, Timers &timers, const char *stage) {
+  void record(Pipeline &p, const std::vector<Range> &ranges, Timers &timers, const char *stage,
+              bool chained = false, uint32_t per_group = LOCAL_SIZE) {
     if (ranges.empty()) return;
     std::vector<VkCommandBuffer> made(ranges.size());
     VkCommandBufferAllocateInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -216,11 +239,16 @@ public:
       vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
       vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &p.set, 0, nullptr);
       vkCmdPushConstants(c, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Range), &ranges[i]);
-      vkCmdDispatch(c, (ranges[i].last - ranges[i].first + LOCAL_SIZE - 1) / LOCAL_SIZE, 1, 1);
+      vkCmdDispatch(c, (ranges[i].last - ranges[i].first + per_group - 1) / per_group, 1, 1);
       // Make the results visible to the CPU once the fence signals.
       VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
                               VK_ACCESS_HOST_READ_BIT};
-      vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier,
+      VkPipelineStageFlags then = VK_PIPELINE_STAGE_HOST_BIT;
+      if (chained) {
+        barrier.dstAccessMask |= VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        then |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+      }
+      vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, then, 0, 1, &barrier,
                            0, nullptr, 0, nullptr);
       timers.end(c, timer);
       check(vkEndCommandBuffer(c), "vkEndCommandBuffer");
@@ -248,9 +276,6 @@ public:
     if (!p.commands.empty()) vkFreeCommandBuffers(device, commands, (uint32_t)p.commands.size(), p.commands.data());
     if (p.fence) vkDestroyFence(device, p.fence, nullptr);
     if (p.pool) vkDestroyDescriptorPool(device, p.pool, nullptr);
-    if (p.pipeline) vkDestroyPipeline(device, p.pipeline, nullptr);
-    if (p.layout) vkDestroyPipelineLayout(device, p.layout, nullptr);
-    if (p.set_layout) vkDestroyDescriptorSetLayout(device, p.set_layout, nullptr);
     p = Pipeline();
   }
 
@@ -311,6 +336,12 @@ private:
     check(vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, device_ext.data()), "listing device extensions");
     enabled.clear();
     if (has_extension(device_ext, "VK_KHR_portability_subset")) enabled.push_back("VK_KHR_portability_subset");
+    // Lets a shader ask for exact arithmetic with floats, as emulating doubles needs.
+    if (has_extension(device_ext, "VK_KHR_shader_float_controls")) enabled.push_back("VK_KHR_shader_float_controls");
+    VkPhysicalDeviceFeatures supported{}, features{};
+    vkGetPhysicalDeviceFeatures(physical, &supported);
+    features.shaderFloat64 = supported.shaderFloat64;
+    doubles = supported.shaderFloat64;
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qi.queueFamilyIndex = family;
@@ -321,6 +352,7 @@ private:
     di.pQueueCreateInfos = &qi;
     di.enabledExtensionCount = (uint32_t)enabled.size();
     di.ppEnabledExtensionNames = enabled.data();
+    di.pEnabledFeatures = &features;
     check(vkCreateDevice(physical, &di, nullptr, &device), "vkCreateDevice");
     vkGetDeviceQueue(device, family, 0, &queue);
     VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -331,6 +363,12 @@ private:
   void destroy() {
     if (device) {
       vkDeviceWaitIdle(device);
+      for (auto &c : compiled) {
+        const Pipeline &p = c.second;
+        if (p.pipeline) vkDestroyPipeline(device, p.pipeline, nullptr);
+        if (p.layout) vkDestroyPipelineLayout(device, p.layout, nullptr);
+        if (p.set_layout) vkDestroyDescriptorSetLayout(device, p.set_layout, nullptr);
+      }
       if (commands) vkDestroyCommandPool(device, commands, nullptr);
       vkDestroyDevice(device, nullptr);
     }

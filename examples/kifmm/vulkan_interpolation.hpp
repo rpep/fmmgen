@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <memory>
+#include <vector>
 
 /*! \brief FMM by interpolation of the kernel (see interpolation.hpp), with every stage of a solve on a GPU.
 
@@ -8,9 +9,9 @@
     constructor records the work of a solve. The GPU works in single precision. */
 class VulkanInterpolationFMM {
 public:
-  //! As for InterpolationFMM. accurate: direct sums with positions as pairs of floats.
+  //! As for InterpolationFMM, with its counts. accurate: direct sums with positions as pairs of floats.
   VulkanInterpolationFMM(const double *x, size_t n, size_t ncrit, size_t order, const double *y = nullptr, size_t m = 0,
-                         bool accurate = false);
+                         bool accurate = false, const std::vector<size_t> &counts = {});
   ~VulkanInterpolationFMM();
   VulkanInterpolationFMM(const VulkanInterpolationFMM &) = delete;
   VulkanInterpolationFMM &operator=(const VulkanInterpolationFMM &) = delete;

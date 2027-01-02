@@ -50,7 +50,8 @@ things from the tree:
 | Used by | Cartesian, spherical | kernel-independent, interpolation |
 | Code | `examples/tree.cpp`, `examples/calculate.cpp` | `examples/kifmm` |
 | Which cells use M2L | any two far enough apart, by the opening angle | cells of the same size, at the few offsets that a regular grid allows |
-| You choose | `order`, `theta`, `ncrit` | `order`, `ncrit` |
+| Tree | a k-d tree, or an octree | an octree |
+| You choose | `order`, `theta`, `ncrit`, `tree` | `order`, `ncrit` |
 | M2L | one function for each order | by Fourier transform, for many cells at once |
 
 Both can have leaves at different depths, so particles do not need to be spread evenly.

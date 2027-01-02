@@ -5,6 +5,7 @@
 
 /*! \brief FMM solver that runs M2L and P2P on a GPU through Vulkan.
 
+    It also finds the interactions there, so the tree can be built without them.
     The remaining stages stay on the CPU, in double precision, and P2P runs on
     the GPU while the CPU builds the multipoles. The GPU stages are single
     precision; see fmmgen/vulkan.py for the scaled units they work in.
@@ -24,6 +25,8 @@ public:
 
   //! Same result as Tree::compute_field_fmm, to single precision.
   void compute_field_fmm(double *F);
+  //! After Tree::move. Returns whether the cells can stay, which is as for that.
+  bool move(double slack);
   std::string device_name() const;
 
 private:

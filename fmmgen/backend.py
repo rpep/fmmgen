@@ -26,7 +26,7 @@ import os
 
 import sympy as sp
 
-from .utils import output_size, source_size
+from .utils import batch_kinds, output_size, source_orders, source_size
 
 from .kernel import near_field
 from .sh_vulkan import MAX_ORDER
@@ -37,7 +37,8 @@ __all__ = ["Problem", "Layout", "Manifest", "Backend", "CartesianBackend", "Sphe
 
 @dataclass(frozen=True)
 class Problem:
-    """What to generate: a scalar kernel with sources of one order and `nchannels` channels."""
+    """What to generate: a scalar kernel with `nchannels` channels, and sources of one order, or of several:
+    (0, 1) is a charge and a dipole each."""
 
     kernel: object
     source_order: int = 0
@@ -45,6 +46,10 @@ class Problem:
     potential: bool = True
     field: bool = True
     gradient: bool = False  # of the field
+
+    @property
+    def source_orders(self):
+        return source_orders(self.source_order)
 
 
 @dataclass(frozen=True)
@@ -98,6 +103,10 @@ class Backend:
     # Does `generate` take near_kernel=, another one for direct sums? A "grid" solver then has fmmgen_shortest_far too.
     supports_near_kernel = False
     supports_prefix = False  # can emit functions under a prefix, so it can coexist with other backends
+
+    # Where does `generate` take vectors=, for that many sets of sources at once? Elsewhere they go one after the other.
+    # -DFMMGEN_LANES=n in `compile_flags` changes how many of them its code does with one SIMD instruction.
+    vector_targets = ()
 
     # What `FMM` runs it with. "free": examples/tree.cpp, which pairs cells at any offset by an opening angle and calls
     # the generated S2M, M2M, M2L, L2L, L2P, M2P and P2P_batch. "grid": a solver of its own in `sources`, with the
@@ -173,12 +182,13 @@ class CartesianBackend(Backend):
 
     Variants, emitted alongside the full operators when asked for: `planar=True` (any kernel): sources and
     targets confined to z = 0, operators `S2Mxy_p` ... with smaller arrays; `compress=True` (the Laplace
-    kernel only): trace-free operators `S2Mc_p` ... with (p+1)^2 coefficients. The manifest lists their
-    layouts under `variants`.
+    kernel, and those with a `pde`): operators `S2Mc_p` ... without what the pde gives, so with (p+1)^2
+    coefficients if it is of second order. The manifest lists their layouts under `variants`.
     """
 
     name = "cartesian"
     supports_prefix = supports_near_kernel = True
+    vector_targets = ("cpu", "vulkan")
 
     def engine(self, problem):
         return "laplace" if _is_laplace(problem.kernel) and problem.nchannels == 1 else "generic"
@@ -189,43 +199,50 @@ class CartesianBackend(Backend):
             return False, "dimension must be 1, 2 or 3"
         if k.expr.has(sp.I):
             return False, "complex kernels need the kernel-independent backend, or separate real and imaginary parts"
-        if problem.gradient and order is not None and order < problem.source_order + 2:
+        if problem.gradient and order is not None and order < problem.source_orders[-1] + 2:
             return False, "the gradient of the field needs an order of at least source_order + 2"
         return True, ""
 
     def compressed(self, problem):
-        return self.engine(problem) == "laplace" and problem.source_order <= 1
+        from .kernel import compressible
+
+        return self.engine(problem) == "laplace" or compressible(problem.kernel)
 
     def layout(self, problem, p, variant="full"):
-        from .kernel import nterms, planar_sizes, shell_indices, source_indices
+        from .kernel import nterms, planar_sizes, source_indices
 
-        k, s, nch = problem.kernel, problem.source_order, problem.nchannels
-        if p < s:
+        k, s, nch = problem.kernel, problem.source_orders[0], problem.nchannels
+        if p < problem.source_orders[-1]:
             raise ValueError("order must be >= source_order")
         out = output_size(k.dim, problem.potential, problem.field, problem.gradient) * nch
-        source = len(shell_indices(k.dim, s)) * nch
+        source = source_size(problem.source_order, dim=k.dim) * nch
         if variant == "full":
             return Layout(len(source_indices(k.dim, p, s)) * nch, nterms(k.dim, p - s) * nch, source, out)
         if variant in ("planar", "in-plane"):
             if k.dim != 3:
                 raise ValueError("planar variants need a three-dimensional kernel")
-            return Layout(*planar_sizes(k.dim, p, s, nch, problem.field, variant == "in-plane",
+            return Layout(*planar_sizes(k.dim, p, problem.source_order, nch, problem.field, variant == "in-plane",
                                         k.profile is not None, problem.gradient), source, out)
         if variant == "compressed":
             from .harmonic import Nkeep
+            from .kernel import compressed_sizes
 
-            if self.engine(problem) != "laplace" or s > 1:
-                raise ValueError("compressed variants exist for the Laplace kernel with charges or dipoles only")
-            return Layout(Nkeep(p, s), Nkeep(p - s), source, out)
+            if self.engine(problem) == "laplace":
+                return Layout(Nkeep(p, s), Nkeep(p - s), source, out)
+            if not k.pde:
+                raise ValueError("compressed variants need the Laplace kernel, or one with a pde")
+            return Layout(*compressed_sizes(k, p, s, nch), source, out)
         raise ValueError(f"unknown variant {variant!r}")
 
     def generate(self, problem, order, name, orders=None, language="c", prefix="", compress=False, planar=False,
                  **options):
         orders = list(orders) if orders is not None else list(
-            range(problem.source_order + 1 + problem.gradient, order + 1))
-        engine = self.engine(problem)
+            range(problem.source_orders[-1] + 1 + problem.gradient, order + 1))
+        engine, vectors = self.engine(problem), options.get("vectors", 1)
         variants = [v for v, wanted in (("compressed", compress), ("planar", planar)) if wanted]
-        layouts = {v: _layouts(self, problem, orders, planar, v) for v in variants}  # validates
+        layouts = {v: _layouts(self, problem, orders, planar, v) for v in ["full", *variants]}  # validates
+        for layout in (every for of in layouts.values() for every in of.values()):
+            layout.update({k: v * vectors for k, v in layout.items()})
         targets = options.pop("targets", ("cpu",))
         targets = [targets] if isinstance(targets, str) else list(targets)
         if engine == "laplace":
@@ -242,7 +259,7 @@ class CartesianBackend(Backend):
             generate_kernel_code(problem.kernel, order, name, orders=orders, language=language,
                                  source_order=problem.source_order, nchannels=problem.nchannels,
                                  potential=problem.potential, field=problem.field, gradient=problem.gradient,
-                                 prefix=prefix, planar=planar,
+                                 prefix=prefix, planar=planar, compress=compress,
                                  targets=targets, **options)
         ext = {"c": ("h", "c"), "c++": ("h", "cpp"), "fortran": (None, "f90")}[language]
         files = [f"{name}.{e}" for e in ext if e]
@@ -258,12 +275,16 @@ class CartesianBackend(Backend):
         functions = [f"{prefix}{o}{sfx}_{p}" for p in orders for o in ops if o != "P2P" for sfx in suffixes]
         functions += [f"{prefix}{o}{sfx}" for o in ("P2P", "P2P_batch") if "P2P" in ops
                       for sfx in [""] + (["xy"] if planar else [])]
+        if "P2P" in ops and language != "fortran":
+            functions += [f"{prefix}P2P_batch{sfx}{kind}" for sfx in [""] + (["xy"] if planar else [])
+                          for kind in batch_kinds(problem.source_order).values()]
         if options.get("split"):
             files += [f"{name}_{f}.{ext[1]}" for f in functions]
         return Manifest(self.name, problem.kernel.name, language, orders, problem.source_order, problem.nchannels,
                         list(self.tiers), files, functions,
-                        _layouts(self, problem, orders, planar), list(self.dependencies), prefix=prefix,
-                        options={"engine": engine, "compress": compress, "planar": planar, "targets": targets},
+                        layouts.pop("full"), list(self.dependencies), prefix=prefix,
+                        options={"engine": engine, "compress": compress, "planar": planar, "targets": targets,
+                                 **({"vectors": vectors} if vectors > 1 else {})},
                         variants=layouts)
 
 
@@ -296,13 +317,13 @@ class SphericalBackend(Backend):
     def supports(self, problem, order=None, target=None):
         if not _is_laplace(problem.kernel):
             return False, "only the three-dimensional Laplace kernel 1/r"
-        if problem.source_order not in (0, 1) or problem.nchannels != 1:
-            return False, "charges or dipoles only (source_order 0 or 1, one channel)"
+        if problem.source_orders[-1] > 2 or problem.nchannels != 1:
+            return False, "charges, dipoles and quadrupoles only (source orders up to 2, one channel)"
         if not problem.potential or (problem.gradient and not problem.field):
             return False, "always computes the potential, and the field with its gradient"
         if target == "vulkan" and order is not None and order > MAX_ORDER:
             return False, f"needs an order of at most {MAX_ORDER} on the GPU: single precision gains nothing beyond"
-        if problem.gradient and order is not None and order < problem.source_order + 2:
+        if problem.gradient and order is not None and order < problem.source_orders[-1] + 2:
             return False, "the gradient of the field needs an order of at least source_order + 2"
         return True, ""
 
@@ -312,8 +333,9 @@ class SphericalBackend(Backend):
     def layout(self, problem, p, variant="full"):
         if p < 1:
             raise ValueError("order must be >= 1")
-        source, out = 3 if problem.source_order else 1, output_size(3, True, problem.field, problem.gradient)
-        if variant in ("planar", "in-plane") and problem.field and (variant == "in-plane" or not problem.source_order):
+        source, out = source_size(problem.source_order), output_size(3, True, problem.field, problem.gradient)
+        if variant in ("planar", "in-plane") and problem.field and (
+                variant == "in-plane" or problem.source_orders == (0,)):
             return Layout((p + 1) * (p + 2) // 2, (p + 1) * (p + 2) // 2, source, out)
         if variant not in ("full", "planar", "in-plane"):
             raise ValueError(f"the spherical backend has no {variant!r} variant")
@@ -361,6 +383,7 @@ class KernelIndependentBackend(Backend):
     supports_near_kernel = True
     dependencies = ("eigen",)
     driver = "grid"
+    vector_targets = ("cpu", "vulkan")
     sources = ("kifmm/kifmm.cpp", "kifmm/kifmm_tree.cpp", "kifmm/kifmm_operators.cpp", "kifmm_capi.cpp")
     gpu_sources = ("kifmm/vulkan_kifmm.cpp",)
 
@@ -394,18 +417,17 @@ class KernelIndependentBackend(Backend):
         return True, ""
 
     def layout(self, problem, p, variant="full"):
-        from .kernel import shell_indices
         from .kifmm import surface_points
 
         if variant != "full":
             raise ValueError(f"the kernel-independent backend has no {variant!r} variant")
         parts = 2 if problem.kernel.expr.has(sp.I) else 1
-        source = len(shell_indices(3, problem.source_order)) * parts
+        source = source_size(problem.source_order) * parts
         return Layout(surface_points(p) * parts, surface_points(p) * parts, source,
                       output_size(3, gradient=problem.gradient) * parts)
 
     def generate(self, problem, order, name, orders=None, language="c++", prefix="", src_dir=None, include_dir=None,
-                 targets=("cpu",), compress=False, planar=False, near_kernel=None, **options):
+                 targets=("cpu",), compress=False, planar=False, near_kernel=None, vectors=1, **options):
         from .kifmm import write_kifmm
 
         ok, why = self.supports(problem)
@@ -420,11 +442,12 @@ class KernelIndependentBackend(Backend):
             raise ValueError("targets must be 'cpu', 'vulkan' or both")
         orders = sorted(orders) if orders is not None else [order]
         files = write_kifmm(problem.kernel, name, orders, src_dir or include_dir or ".", targets,
-                            problem.source_order, near_kernel, problem.gradient)
+                            problem.source_order, near_kernel, problem.gradient, vectors)
         return Manifest(self.name, problem.kernel.name, language, orders, problem.source_order, 1, list(self.tiers),
-                        files, [], {p: self.layout(problem, p).__dict__ for p in orders},
+                        files, [], {p: {k: v * vectors for k, v in self.layout(problem, p).__dict__.items()}
+                                    for p in orders},
                         [*self.dependencies, *(["vulkan"] if "vulkan" in targets else [])],
-                        options={"targets": targets})
+                        options={"targets": targets, **({"vectors": vectors} if vectors > 1 else {})})
 
 
 class InterpolationBackend(Backend):
@@ -466,11 +489,9 @@ class InterpolationBackend(Backend):
         return True, ""
 
     def layout(self, problem, p, variant="full"):
-        from .kernel import shell_indices
-
         if variant != "full":
             raise ValueError(f"the interpolation backend has no {variant!r} variant")
-        return Layout(p**3, p**3, len(shell_indices(3, problem.source_order)),
+        return Layout(p**3, p**3, source_size(problem.source_order),
                       output_size(3, gradient=problem.gradient))
 
     def generate(self, problem, order, name, orders=None, language="c++", prefix="", src_dir=None, include_dir=None,
@@ -581,7 +602,8 @@ def generate(kernel, order, name, backend="cartesian", source_order=0, nchannels
     def one(pr, nm, base=""):
         if language == "fortran":
             base = ""  # a Fortran group is namespaced by its module, which is named after `nm`
-        ords = list(orders) if orders is not None else list(range(pr.source_order + 1 + pr.gradient, order + 1))
+        ords = (list(orders) if orders is not None else
+                list(range(pr.source_orders[-1] + 1 + pr.gradient, order + 1)))
         chosen = _resolve(pr, backend, ords)
         for b in chosen.values():
             if far_kernel is not None and not b.supports_near_kernel:

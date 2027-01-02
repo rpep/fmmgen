@@ -20,6 +20,15 @@ constexpr size_t OUT = FMMGEN_INTERPOLATION_OUTPUTS;     // potential, field and
 constexpr size_t AT_TARGETS = OUT > 4 ? 3 : 2;           // derivatives of the interpolating polynomials, from the 0th
 constexpr size_t DERIVATIVES = SO + 1 > AT_TARGETS ? SO + 1 : AT_TARGETS;
 constexpr bool wanted(size_t k) { return k == 0 ? WANT_POTENTIAL : k < 4 ? WANT_FIELD : true; }
+#ifdef FMMGEN_INTERPOLATION_KINDS
+constexpr int KINDS = FMMGEN_INTERPOLATION_KINDS;   // several source orders
+constexpr int kind_orders[] = FMMGEN_INTERPOLATION_KIND_ORDERS;
+#else
+constexpr int KINDS = 0;
+constexpr int kind_orders[] = {FMMGEN_INTERPOLATION_SOURCE_ORDER};
+#define fmmgen_interpolation_sources_of(kind, ...) fmmgen_interpolation_sources(__VA_ARGS__)
+#define fmmgen_interpolation_potential_of_kind(kind, ...) fmmgen_interpolation_potential(__VA_ARGS__)
+#endif
 
 //! Particles, as one array per component.
 struct Bodies {
@@ -27,29 +36,33 @@ struct Bodies {
   explicit Bodies(size_t n) : x(n), y(n), z(n) { for (auto &v : q) v.resize(n); }
 
   //! Add the potential and field of particles [begin, end) at (px, py, pz) to `sum`. With SKIP, particles
-  //! exactly there do not act.
-  template <bool SKIP>
-  void act(size_t begin, size_t end, double px, double py, double pz, double *sum) const {
+  //! exactly there do not act. kind: 0 if they have all of the numbers, or k for those of the k-th source order.
+  template <bool SKIP, int KIND = 0>
+  void act(size_t begin, size_t end, double px, double py, double pz, double *sum,
+           [[maybe_unused]] uint32_t kind = 0) const {
+    if constexpr (KIND < KINDS) if (kind != KIND) return act<SKIP, KIND + 1>(begin, end, px, py, pz, sum, kind);
     double total[OUT] = {};
     #pragma omp simd reduction(+:total)
     for (size_t j = begin; j < end; j++) {
       double S[NS], f[OUT];
       for (size_t k = 0; k < NS; k++) S[k] = q[k][j];
       const double dx = px - x[j], dy = py - y[j], dz = pz - z[j];
-      fmmgen_interpolation_sources(dx, dy, dz, S, f);
+      fmmgen_interpolation_sources_of(KIND, dx, dy, dz, S, f);
       const bool acts = !SKIP || dx != 0.0 || dy != 0.0 || dz != 0.0;
       for (size_t k = 0; k < OUT; k++) if (wanted(k)) total[k] += acts ? f[k] : 0.0;
     }
     for (size_t k = 0; k < OUT; k++) sum[k] += total[k];
   }
 
-  double potential(size_t begin, size_t end, double px, double py, double pz) const {
+  template <int KIND = 0>
+  double potential(size_t begin, size_t end, double px, double py, double pz, [[maybe_unused]] uint32_t kind) const {
+    if constexpr (KIND < KINDS) if (kind != KIND) return potential<KIND + 1>(begin, end, px, py, pz, kind);
     double a = 0;
     #pragma omp simd reduction(+:a)
     for (size_t j = begin; j < end; j++) {
       double S[NS];
       for (size_t k = 0; k < NS; k++) S[k] = q[k][j];
-      a += fmmgen_interpolation_potential(px - x[j], py - y[j], pz - z[j], S);
+      a += fmmgen_interpolation_potential_of_kind(KIND, px - x[j], py - y[j], pz - z[j], S);
     }
     return a;
   }
@@ -139,8 +152,9 @@ struct InterpolationFMM::Impl {
   std::unique_ptr<FftM2L<1>> m2l;
   std::vector<double> up, down;        // per cell, at its points [z][y][x]: charges, and potentials
 
-  Impl(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t count)
-      : tree(build_octree(x, n, ncrit, y, count)), p(order), p2(p * p), p3(p2 * p), nodes(p), bodies(n) {
+  Impl(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t count,
+       const std::vector<size_t> &counts)
+      : tree(build_octree(x, n, ncrit, y, count, counts)), p(order), p2(p * p), p3(p2 * p), nodes(p), bodies(n) {
     lists = build_lists(tree, (uint32_t)p3);
     for (size_t m = 0; m < n; m++) {
       bodies.x[m] = tree.H * tree.body[m][0]; bodies.y[m] = tree.H * tree.body[m][1]; bodies.z[m] = tree.H * tree.body[m][2];
@@ -190,14 +204,17 @@ struct InterpolationFMM::Impl {
     double *M = charges(leaf);
     std::fill(M, M + p3, 0.0);
     double *axis[3] = {l, l + DERIVATIVES * p, l + 2 * DERIVATIVES * p};
+    uint32_t kind = 0;
     for (uint32_t m = span.begin; m < span.end; m++) {
+      while (tree.kinds > 1 && m >= tree.part(leaf, kind).end) kind++;
       nodes.evaluate<SO + 1>(inverse * bodies.x[m], axis[0]);
       nodes.evaluate<SO + 1>(inverse * bodies.y[m], axis[1]);
       nodes.evaluate<SO + 1>(inverse * bodies.z[m], axis[2]);
       for (size_t k = 0; k < NS; k++) {
+        if (tree.kinds > 1 && fmmgen_interpolation_source_orders[k] != kind_orders[kind]) continue;
         // The source multiplies a derivative with respect to the target, so to minus its own position.
         const int *n = fmmgen_interpolation_derivatives[k];
-        const double q = bodies.q[k][m] * std::pow(-inverse, (int)SO);
+        const double q = bodies.q[k][m] * std::pow(-inverse, fmmgen_interpolation_source_orders[k]);
         const double *lx = axis[0] + n[0] * p, *ly = axis[1] + n[1] * p, *lz = axis[2] + n[2] * p;
         for (size_t z = 0; z < p; z++) for (size_t y = 0; y < p; y++) {
           const double w = q * lz[z] * ly[y];
@@ -264,13 +281,15 @@ struct InterpolationFMM::Impl {
 
   //! Potential of the sources of `leaf` at the points of `cell`.
   void p2l(uint32_t leaf, uint32_t cell) {
-    const Span from = tree.cells[leaf].bodies;
     const double h = half_width(tree.cells[cell].level);
     const double s[3] = {shift(cell, leaf, 0), shift(cell, leaf, 1), shift(cell, leaf, 2)};
     double *L = potentials(cell);
-    for (size_t k = 0; k < p3; k++)
-      L[k] += bodies.potential(from.begin, from.end, h * nodes.node[k % p] + s[0], h * nodes.node[k / p % p] + s[1],
-                               h * nodes.node[k / p2] + s[2]);
+    for (uint32_t i = 0; i < tree.kinds; i++) {
+      const Span from = tree.part(leaf, i);
+      for (size_t k = 0; k < p3; k++)
+        L[k] += bodies.potential(from.begin, from.end, h * nodes.node[k % p] + s[0], h * nodes.node[k / p % p] + s[1],
+                                 h * nodes.node[k / p2] + s[2], tree.kind(i));
+    }
   }
 
   //! Potential and field of the charges at the points of `cell` at one particle, relative to its centre.
@@ -365,7 +384,10 @@ struct InterpolationFMM::Impl {
             const double x = targets[m][0] + s[0], y = targets[m][1] + s[1], z = targets[m][2] + s[2];
             double *sum = &out[OUT * (m - to.begin)];
             if (tree.separate) {
-              bodies.act<true>(span.begin, span.end, x, y, z, sum);
+              for (uint32_t k = 0; k < tree.kinds; k++) {
+                const Span part = tree.part(from, k);
+                bodies.act<true>(part.begin, part.end, x, y, z, sum, tree.kind(k));
+              }
             } else if (from == leaf) {   // all but itself
               bodies.act<false>(span.begin, m, x, y, z, sum);
               bodies.act<false>(m + 1, span.end, x, y, z, sum);
@@ -388,8 +410,9 @@ struct InterpolationFMM::Impl {
   }
 };
 
-InterpolationFMM::InterpolationFMM(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t m)
-    : impl(new Impl(x, n, ncrit, order, y, m)) {}
+InterpolationFMM::InterpolationFMM(const double *x, size_t n, size_t ncrit, size_t order, const double *y, size_t m,
+                                   const std::vector<size_t> &counts)
+    : impl(new Impl(x, n, ncrit, order, y, m, counts)) {}
 InterpolationFMM::~InterpolationFMM() = default;
 void InterpolationFMM::solve(const double *q, double *F) { impl->solve(q, F); }
 double InterpolationFMM::shortest_far() const { return kifmm::shortest_far(impl->tree, impl->lists); }

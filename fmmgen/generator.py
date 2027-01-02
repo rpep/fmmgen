@@ -10,7 +10,7 @@ from .harmonic import (
     project_multipole,
     restrict_local,
 )
-from .utils import generate_mappings, Nterms
+from .utils import generate_mappings, Nterms, source_orders, source_size
 import logging
 
 logger = logging.getLogger(name="fmmgen")
@@ -72,16 +72,17 @@ def generate_S2M_operators(order, symbols, M_dict, source_order=0):
     Sign convention follows M2M, i.e. (x, y, z) = centre - source, which is what
     the driver already passes. Note the old P2M used the opposite convention.
     """
-    shell = [n for n in M_dict if sum(n) == source_order]
+    # Several source orders share the arrays of the lowest, and S has the numbers of one after another.
+    orders = source_orders(source_order)
+    source_order = orders[0]
+    shell = [n for n in M_dict if sum(n) in orders]
     source_size = len(shell)
     M = sp.MatrixSymbol("M", Nterms(order), 1)
     S = sp.MatrixSymbol("S", source_size, 1)
 
     subs = {M[M_dict[n]]: 0 for n in M_dict}
-    for n in shell:
-        # the |n| = s shell occupies the first source_size slots of M_dict, so
-        # its index doubles as the index into the caller's S array
-        subs[M[M_dict[n]]] = S[M_dict[n]]
+    for i, n in enumerate(shell):
+        subs[M[M_dict[n]]] = S[i]
 
     # xreplace, not subs: `subs` is an exact atom-for-atom map (MatrixElement
     # -> MatrixElement or 0), with none of subs' pattern-matching or assumption
@@ -318,6 +319,19 @@ def generate_L2P_operators(order, symbols, L_dict, potential=True, field=True, g
 
 
 def generate_P2P_operators(symbols, M_dict, potential=True, field=True, source_order=0, gradient=False):
+    orders = source_orders(source_order)
+    if len(orders) > 1:
+        total, first = None, 0
+        S = sp.MatrixSymbol("S", source_size(orders), 1)
+        for s in orders:
+            ops = generate_P2P_operators(symbols, None, potential, field, s, gradient)
+            own = sp.MatrixSymbol("S", Nterms(s), 1)
+            rep = {own[i]: S[first + i] for i in range(source_size(s))}
+            ops = [e.xreplace(rep) for e in ops]
+            total = ops if total is None else [a + b for a, b in zip(total, ops)]
+            first += source_size(s)
+        return total
+    source_order = orders[0]
     order = source_order
     M_dict, _ = generate_mappings(source_order, symbols, "grevlex", source_order=source_order)
     x, y, z = sp.symbols("x y z")
@@ -387,12 +401,13 @@ def generate_P2P_operators_planar(symbols, M_dict, potential=True, field=True,
 
 
 def in_plane_sources(ops, source_order, nchannels=1):
-    """`ops` for sources, S, without their components out of the plane: s + 1 numbers instead of (s+1)(s+2)/2."""
-    from .kernel import shell_indices
+    """`ops` for sources, S, without their components out of the plane: s + 1 numbers instead of (s+1)(s+2)/2 for
+    each order s."""
+    from .kernel import source_numbers
 
-    flat = sp.MatrixSymbol("S", (source_order + 1) * nchannels, 1)
-    components = sorted(shell_indices(3, source_order).items(), key=lambda t: t[1])
-    kept = {i: k for k, i in enumerate(i for n, i in components if n[2] == 0)}
+    flat = sp.MatrixSymbol("S", source_size(source_order, "in-plane") * nchannels, 1)
+    components = source_numbers(source_order)
+    kept = {i: k for k, i in enumerate(i for i, n in enumerate(components) if n[2] == 0)}
     new = {}
     for a in {a for e in ops for a in sp.sympify(e).atoms(MatrixElement) if a.parent.name == "S"}:
         c, i = divmod(int(a.args[1]), len(components))
@@ -415,25 +430,11 @@ def in_plane_sources(ops, source_order, nchannels=1):
 # different index sets of different sizes. Passing one for both was what
 # previously limited this to source_order = 0.
 #
-# source_order >= 2 is still rejected, for a different and real reason: at
-# degree k the retained count is 2k+1 against (k+1)(k+2)/2 monomials, equal
-# only for k <= 1. So a monopole or dipole source shell survives compression
-# untouched (1 = 1, 3 = 3) and generate_S2M_operators' assumption that the
-# shell indexes directly into the caller's S array still holds, whereas a
-# quadrupole's six components compress to five -- physically right, since the
-# trace of a quadrupole moment contributes nothing to a Laplace field, but it
-# makes S2M a genuine projection and changes the caller's ABI.
+# At degree k the retained count is 2k+1 against (k+1)(k+2)/2 monomials, equal
+# only for k <= 1. So a quadrupole's six numbers compress to five in the
+# multipole array: the trace contributes nothing to a Laplace field. S2M still
+# takes all six, as it is the projection of the uncompressed S2M.
 # --------------------------------------------------------------------------
-
-def _reject_source_order(source_order):
-    if source_order > 1:
-        raise NotImplementedError(
-            "compressed operators support source_order 0 or 1; got "
-            f"{source_order}. At degree >= 2 the source shell itself "
-            "compresses (6 monomials -> 5 retained at s=2), so S2M would have "
-            "to project the caller's moment array. Use compress=False."
-        )
-
 
 def _keep_sets(order, symbols, M_dict, L_dict, source_order):
     """Retained index sets and decompression maps for the two arrays."""
@@ -444,7 +445,6 @@ def _keep_sets(order, symbols, M_dict, L_dict, source_order):
 
 def generate_S2M_operators_compressed(order, symbols, M_dict, keep_M, source_order=0,
                                       dec_M=None, ops=None):
-    _reject_source_order(source_order)
     if ops is None:
         ops = generate_S2M_operators(order, symbols, M_dict, source_order=source_order)
     return project_multipole(ops, M_dict, keep_M, dec_M or decompress_for(M_dict))
@@ -452,7 +452,6 @@ def generate_S2M_operators_compressed(order, symbols, M_dict, keep_M, source_ord
 
 def generate_M_shift_operators_compressed(order, symbols, M_dict, keep_M, source_order=0,
                                           dec_M=None, ops=None):
-    _reject_source_order(source_order)
     dec_M = dec_M or decompress_for(M_dict)
     if ops is None:
         ops = generate_M_shift_operators(order, symbols, M_dict, source_order=source_order)
@@ -463,7 +462,6 @@ def generate_M_shift_operators_compressed(order, symbols, M_dict, keep_M, source
 
 def generate_L_operators_compressed(order, symbols, M_dict, L_dict, keep_M, keep_L,
                                     source_order=0, ops=None):
-    _reject_source_order(source_order)
     if ops is None:
         ops = generate_L_operators(order, symbols, M_dict, L_dict, source_order=source_order)
     subs = lift_multipole_subs("M", Nterms(order), len(keep_M), M_dict, keep_M)
@@ -473,7 +471,6 @@ def generate_L_operators_compressed(order, symbols, M_dict, L_dict, keep_M, keep
 
 def generate_L_shift_operators_compressed(order, symbols, L_dict, keep_L, source_order=0,
                                           dec_L=None, ops=None):
-    _reject_source_order(source_order)
     dec_L = dec_L or decompress_for(L_dict)
     if ops is None:
         ops = generate_L_shift_operators(order, symbols, L_dict, source_order=source_order)
@@ -495,7 +492,6 @@ def generate_M2P_operators_compressed(
     order, symbols, M_dict, keep_M, potential=True, field=True,
     source_order=0, harmonic_derivs=False, ops=None,
 ):
-    _reject_source_order(source_order)
     if ops is None:
         ops = generate_M2P_operators(
             order, symbols, M_dict, potential=potential, field=field,
@@ -522,7 +518,6 @@ def generate_M2L_compressed(order, symbols, M_dict, L_dict, keep_M, keep_L,
     earlier slot than the entry that depends on them. Where a target falls
     outside the used set the derivative is computed directly instead.
     """
-    _reject_source_order(source_order)
 
     L_ops = generate_L_operators_compressed(
         order, symbols, M_dict, L_dict, keep_M, keep_L, source_order=source_order, ops=ops
@@ -654,14 +649,14 @@ def Nterms_planar_M(order, source_order, max_nz=None):
 
     max_nz: the largest n_z, source_order by default, and 0 for sources whose moments are in the plane.
     """
-    if order < source_order:
+    s, highest = source_orders(source_order)[0], source_orders(source_order)[-1]
+    if order < highest:
         return 0
-    s = source_order
 
     def tri(k):
         return (k + 1) * (k + 2) // 2 if k >= 0 else 0
 
-    return sum(tri(order - j) - tri(s - j - 1) for j in range((s if max_nz is None else max_nz) + 1))
+    return sum(tri(order - j) - tri(s - j - 1) for j in range((highest if max_nz is None else max_nz) + 1))
 
 
 def _keep_sets_planar(order, symbols, source_order, field=True, in_plane=False, gradient=False):
@@ -674,7 +669,8 @@ def _keep_sets_planar(order, symbols, source_order, field=True, in_plane=False, 
     in_plane: moments, and so the field, are in the plane too. Then nothing has a z part, and n_z = 0 for both,
     besides n_z = 2 of the local array for the gradient of the field.
     """
-    keep_M = _planar_keep(order, symbols, source_order, max_nz=0 if in_plane else source_order)
+    source_order, highest = source_orders(source_order)[0], source_orders(source_order)[-1]
+    keep_M = _planar_keep(order, symbols, source_order, max_nz=0 if in_plane else highest)
     most = 2 if gradient else 1 if field and not in_plane else 0
     keep_L = _planar_keep(order - source_order, symbols, 0, max_nz=most, even=in_plane)
     return keep_M, keep_L

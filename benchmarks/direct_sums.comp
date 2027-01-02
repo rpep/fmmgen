@@ -1,0 +1,135 @@
+#version 450
+// Direct sums of charge / r and of its field in single precision, in emulated double precision, and in double
+// precision. run.py compiles this once for each combination of the macros:
+//   PRECISION  32, 64, or 6432 for doubles emulated by pairs of floats
+//   FAST       for 64, a single precision square root that is then corrected; for 6432, fewer operations where possible
+//   GUARD      for 6432, what keeps the compiler from rearranging sums: 0 nothing, 1 the execution mode
+//              SignedZeroInfNanPreserve, 2 `precise`. Whether one works depends on the driver: see the errors.
+#if GUARD == 1
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+#endif
+#if GUARD == 2
+#define P precise
+#else
+#define P
+#endif
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push { uint first; uint last; uint zero; } pc;
+
+#if PRECISION != 6432
+
+#if PRECISION == 64
+#define REAL double
+#define REAL3 dvec3
+#define REAL4 dvec4
+#else
+#define REAL float
+#define REAL3 vec3
+#define REAL4 vec4
+#endif
+layout(std430, binding = 0) readonly buffer Targets { REAL4 targets[]; };
+layout(std430, binding = 1) readonly buffer Unused { REAL4 unused[]; };
+layout(std430, binding = 2) readonly buffer Sources { REAL4 sources[]; };   // position, charge
+layout(std430, binding = 3) readonly buffer Unused2 { REAL4 unused2[]; };
+layout(std430, binding = 4) writeonly buffer Results { REAL4 results[]; };  // potential, field
+
+REAL reciprocalRoot(REAL r2) {
+#if FAST
+  // The error e of the first guess is about 1e-7, so that leaving out e^3 is exact enough.
+  double u = double(inversesqrt(float(r2))), e = fma(-r2 * u, u, 1.0lf);
+  return fma(u * e, fma(0.375lf, e, 0.5lf), u);
+#else
+  return inversesqrt(r2);
+#endif
+}
+
+void main() {
+  uint t = pc.first + gl_GlobalInvocationID.x;
+  if (t >= pc.last) return;
+  REAL3 x = targets[t].xyz;
+  REAL4 sum = REAL4(0.0);
+  for (uint s = 0u; s < uint(sources.length()); ++s) {
+    REAL4 q = sources[s];
+    REAL3 d = x - q.xyz;
+    REAL r2 = dot(d, d);
+    REAL u = r2 == 0.0 ? REAL(0.0) : reciprocalRoot(r2), p = q.w * u;
+    sum += REAL4(p, (p * (u * u)) * d);
+  }
+  results[t] = sum;
+}
+
+#else
+
+// Each number is a float and the rest of it, a much smaller float. The first floats of positions are on a grid of
+// 2^-22 and at most 1, so that their differences are exact.
+layout(std430, binding = 0) readonly buffer Targets { vec4 targets[]; };
+layout(std430, binding = 1) readonly buffer TargetRest { vec4 targetRest[]; };
+layout(std430, binding = 2) readonly buffer Sources { vec4 sources[]; };
+layout(std430, binding = 3) readonly buffer SourceRest { vec4 sourceRest[]; };
+layout(std430, binding = 4) writeonly buffer Results { vec4 results[]; };   // both parts, one after the other
+
+void pairwise(vec3 a, vec3 aRest, vec2 charge, inout P vec4 sum, inout P vec4 rest) {
+  P vec3 d = a + aRest, dl = aRest - (d - a), p = d * d, pe = fma(d, d, -p);
+  P float h1 = p.x + p.y, w1 = h1 - p.x, e1 = (p.x - (h1 - w1)) + (p.y - w1);
+  P float r2 = h1 + p.z, w2 = r2 - h1, e2 = (h1 - (r2 - w2)) + (p.z - w2);
+  P float rl = (e1 + e2) + (pe.x + pe.y + pe.z) + 2.0 * (d.x * dl.x + d.y * dl.y + d.z * dl.z);
+  P float u = r2 == 0.0 ? 0.0 : inversesqrt(r2), u2 = u * u, u2e = fma(u, u, -u2);
+  P float y = 0.5 * (fma(-r2, u2, 1.0) - r2 * u2e - rl * u2);
+  P float ph = charge.x * u, pl = fma(charge.x, u, -ph) + ph * y + charge.y * u;
+  P float g = ph * u2, gl = fma(ph, u2, -g) + ph * u2e + pl * u2 + 2.0 * g * y;
+  P vec3 f = g * d, fl = fma(vec3(g), d, -f) + (g * dl + gl * d);
+  P vec4 z = vec4(ph, f), zl = vec4(pl, fl), n = sum + z, k = n - sum;
+  rest += ((sum - (n - k)) + (z - k)) + zl;
+  sum = n;
+}
+
+void main() {
+  uint t = pc.first + gl_GlobalInvocationID.x;
+  if (t >= pc.last) return;
+  vec3 x = targets[t].xyz, xl = targetRest[t].xyz;
+  P vec4 sum = vec4(0.0), rest = vec4(0.0);
+  const uint count = uint(sources.length());
+#if FAST
+  // Sums that start from a large constant lose a part that one more operation recovers. Not for close pairs.
+  const float C2 = 16.0, CLOSE = 0.0036;
+  const vec4 C = vec4(2048.0);
+  for (uint first = 0u; first < count; first += 256u) {
+    P vec4 S = C;
+    const uint last = min(first + 256u, count);
+    for (uint s = first; s < last; ++s) {
+      vec4 q = sources[s], ql = sourceRest[s];
+      P vec3 a = x - q.xyz, dl = xl - ql.xyz;
+      P float h1 = fma(a.x, a.x, C2), e1 = fma(a.x, a.x, C2 - h1), h2 = fma(a.y, a.y, h1), e2 = fma(a.y, a.y, h1 - h2);
+      P float h3 = fma(a.z, a.z, h2), e3 = fma(a.z, a.z, h2 - h3), r2 = h3 - C2;
+      if (r2 < CLOSE) {
+        pairwise(a, dl, vec2(q.w, ql.w), sum, rest);
+        continue;
+      }
+      P float rl = e1 + e2 + e3 + 2.0 * (a.x * dl.x + a.y * dl.y + a.z * dl.z), r = r2 + rl, left = rl - (r - r2);
+      P float u = inversesqrt(r), u2 = u * u, u2e = fma(u, u, -u2);
+      P float y = fma(-left, u2, fma(-r, u2e, fma(-r, u2, 1.0)));
+      P float ph = q.w * u, pl = fma(ql.w, u, fma(0.5 * ph, y, fma(q.w, u, -ph)));
+      P float g = ph * u2, gl = fma(g, y, fma(pl, u2, fma(ph, u2e, fma(ph, u2, -g))));
+      P float np = S.x + ph;
+      P vec3 n = fma(vec3(g), a, S.yzw), low = fma(vec3(g), a, S.yzw - n);
+      rest.x += (ph - (np - S.x)) + pl;
+      rest.yzw = fma(vec3(gl), a, fma(vec3(g), dl, rest.yzw + low));
+      S = vec4(np, n);
+    }
+    P vec4 z = S - C, n = sum + z, w = n - sum;
+    rest += (sum - (n - w)) + (z - w);
+    sum = n + rest;
+    rest -= sum - n;
+  }
+#else
+  for (uint s = 0u; s < count; ++s) {
+    vec4 q = sources[s], ql = sourceRest[s];
+    pairwise(x - q.xyz, xl - ql.xyz, vec2(q.w, ql.w), sum, rest);
+  }
+#endif
+  results[2u * t] = sum;
+  results[2u * t + 1u] = rest;
+}
+#endif

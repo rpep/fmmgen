@@ -121,7 +121,7 @@ def test_the_shape_decides(monkeypatch):
     np.testing.assert_array_equal(first, np.column_stack(tree(m)))
     np.testing.assert_allclose(first, np.column_stack(fmm(x, m)), rtol=1e-12)
     assert built == [True, "in-plane"]
-    fmmgen.FMM(3, domain=fmmgen.Plane())
+    fmmgen.FMM(3, domain=fmmgen.Plane(), source_order=0)
     assert built[2:] == ["in-plane"]   # charges have no direction
 
 
@@ -131,7 +131,7 @@ def test_input():
     for sources in m[:5], np.zeros((10, 4)), np.zeros(10):
         with pytest.raises(ValueError, match=r"\(10, 3\), or \(10, 2\) if they lie in the plane"):
             fmm(x, sources)
-    with pytest.raises(ValueError, match=r"\(10, 3\), not"):
+    with pytest.raises(ValueError, match=r"\(10, 3\), or \(10, k, 3\) for k sets"):
         fmmgen.FMM(3, source_order=1)(np.pad(x, ((0, 0), (0, 1))), m)
     with pytest.raises(ValueError, match=r"\(n, 2\) in a Plane"):
         fmm(np.zeros((10, 3)), m)
@@ -155,8 +155,6 @@ def test_sizes(order, source_order):
 @pytest.mark.parametrize("backend, kernel", [("cartesian", power_law(1)), ("cartesian", yukawa(1.0)),
                                              ("spherical", power_law(1))])
 def test_generated_code_takes_two_numbers(tmp_path, backend, kernel, language):
-    if backend == "spherical" and language == "fortran":
-        pytest.skip("this backend writes no Fortran")
     man = fmmgen.generate(kernel, 3, "operators", backend=backend, orders=[3], source_order=1, language=language,
                           planar="in-plane", src_dir=str(tmp_path), include_dir=str(tmp_path))
     assert man.layouts[3]["source"] == man.variants["planar"][3]["source"] == 2

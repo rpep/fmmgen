@@ -62,13 +62,17 @@ def test_against_direct_sums(name, source_order, dim, backend, target):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         tree = fmm.build(x, ncrit=40)
-    assert np.isfinite(fmm._library.lib.fmmgen_shortest_far(tree._handle))   # some pairs do use the far kernel
-    got, exact = tree(q), tree(q, method="direct")
+        got, exact = tree(q), tree(q, method="direct")
+    assert np.isfinite(shortest_far(tree))   # some pairs do use the far kernel
     if name == "softened":
         for a, b in zip(exact, softened(x, x, q)):
             assert error(a, b) < 1e-12
     for a, b in zip(got, exact):
         assert error(a, b) < 1e-4
+
+
+def shortest_far(tree):
+    return min(solver.shortest_far() for solver in tree._solvers.values())
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -102,16 +106,22 @@ def test_periodic(backend):
     *((b, "cpu") for b in BACKENDS), ("kernel-independent", "vulkan"), ("interpolation", "vulkan")])
 def test_warns_if_the_kernels_differ(backend, target):
     skip_without(target)
-    x, _ = particles(n=1500)
+    x, one = particles(n=1500)
     fmm = fmmgen.FMM(6, softened_power(1.0), far_kernel=power_law(1), backend=backend, target=target)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        fmm.build(x[:20])   # direct sums only
+        warnings.filterwarnings("ignore", ".*PR124802")   # GCC 15.2, as this compiles
+        fmm(x[:20], one[:20])   # direct sums only
     with pytest.warns(UserWarning, match="kernel and far_kernel differ by") as caught:
         tree = fmm.build(x, ncrit=20)
+        tree(one)
+        tree(one)
+    assert [w.filename for w in caught] == [__file__]
+    with pytest.warns(UserWarning, match="kernel and far_kernel differ by") as caught:
+        fmm(x, one, ncrit=20)
     assert caught[0].filename == __file__
     # One charge at a time: this softening is far too large, which shows which pairs use the far kernel.
-    shortest = fmm._library.lib.fmmgen_shortest_far(tree._handle)
+    shortest = shortest_far(tree)
     for i in range(5):
         q = np.zeros(len(x))
         q[i] = 1
@@ -161,8 +171,6 @@ def direct_sum_function(folder, language, name):
 @pytest.mark.parametrize("backend,name,source_order", [
     ("cartesian", "softened", 0), ("cartesian", "erf", 1), ("cartesian", "lennard-jones", 1), ("spherical", "erf", 0)])
 def test_generated_code(tmp_path, backend, name, source_order, language):
-    if backend == "spherical" and language == "fortran":
-        pytest.skip("this backend writes no Fortran")
     kernel, far = KERNELS[name]
     texts = []
     cases = {"a": dict(kernel=kernel, far_kernel=far), "b": dict(kernel=far), "c": dict(kernel=kernel)}
