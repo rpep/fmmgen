@@ -8,14 +8,13 @@ are left alone there.
 """
 import os
 import platform
-import shutil
 
 if platform.system() == "Darwin" and "CC" not in os.environ:
-    for gxx in ("g++-15", "g++-14", "g++-13", "g++-12", "g++-11"):
-        if shutil.which(gxx):
-            os.environ["CC"] = gxx
-            os.environ["CXX"] = gxx
-            break
+    from fmmgen.runtime import _versioned_gxx
+
+    for gxx in _versioned_gxx()[:1]:
+        os.environ["CC"] = gxx
+        os.environ["CXX"] = gxx
 
 
 import pytest  # noqa: E402

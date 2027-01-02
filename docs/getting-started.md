@@ -9,6 +9,13 @@ pip install --pre fmmgen
 It needs Python 3.12 or later, and a C++17 compiler to run anything from Python, on Linux or macOS. Without OpenMP it uses a
 single thread: on a Mac, `brew install libomp` provides it.
 
+fmmgen finds a compiler by itself, trying the newest `g++-N` on the `PATH` first, then `g++`, `clang++` and `c++`. To choose
+one, set `CXX`, which may include flags. Only that compiler is then tried:
+
+```bash
+export CXX=g++-13
+```
+
 ## Solve something
 
 ```python

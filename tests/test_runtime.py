@@ -1,4 +1,5 @@
 """fmmgen.FMM: compile and run from Python. Needs a C++ compiler; imports nothing from the source tree."""
+import os
 import subprocess
 import sys
 
@@ -485,3 +486,14 @@ def test_cache_must_be_private(tmp_path, monkeypatch):
 def test_import_does_not_look_for_compilers():
     code = "import fmmgen.runtime as r; assert not r._find_compiler.cache_info().currsize"
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_versioned_compilers_are_tried_newest_first(tmp_path, monkeypatch):
+    first, second = tmp_path / "first", tmp_path / "second"
+    for directory, names in ((first, ["g++", "g++-8", "g++-9", "g++-100", "g++-13-old"]),
+                             (second, ["g++-9", "g++-21", "x86_64-linux-gnu-g++-14"])):
+        directory.mkdir()
+        for name in names:
+            (directory / name).touch()
+    monkeypatch.setenv("PATH", os.pathsep.join([str(first), str(tmp_path / "missing"), str(second)]))
+    assert runtime._versioned_gxx() == ["g++-100", "g++-21", "g++-9"]
